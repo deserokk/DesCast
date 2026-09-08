@@ -1,0 +1,208 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Net.Http;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading.Tasks;
+
+namespace DesCast;
+
+internal sealed class DownloadCache
+{
+    private readonly DirectoryInfo root;
+
+    private const long MaxBytes = 512L * 1024 * 1024;
+
+    private static readonly TimeSpan Freshness = TimeSpan.FromHours(6);
+
+    private sealed class Meta
+    {
+        public string Url = string.Empty;
+        public string? ETag;
+        public string? LastModified;
+        public DateTimeOffset CheckedAt;
+    }
+
+    public DownloadCache(DirectoryInfo configDirectory)
+    {
+        root = new DirectoryInfo(Path.Combine(configDirectory.FullName, "cache"));
+    }
+
+    private static string KeyFor(string url)
+    {
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(url));
+        var sb = new StringBuilder(64);
+        foreach (var b in hash) sb.Append(b.ToString("x2"));
+        return sb.ToString();
+    }
+
+    private string BodyPath(string key) => Path.Combine(root.FullName, key + ".bin");
+    private string MetaPath(string key) => Path.Combine(root.FullName, key + ".json");
+
+    public async Task<byte[]> GetAsync(
+        string url,
+        Func<string?, string?, Task<(byte[]? Body, string? ETag, string? LastModified)>> fetch)
+    {
+        var key = KeyFor(url);
+        var body = BodyPath(key);
+        var meta = ReadMeta(key);
+
+        byte[]? cached = null;
+        if (meta != null && File.Exists(body))
+        {
+            try
+            {
+                cached = await File.ReadAllBytesAsync(body).ConfigureAwait(false);
+            }
+            catch
+            {
+
+                cached = null;
+            }
+        }
+
+        if (cached != null && meta != null && DateTimeOffset.UtcNow - meta.CheckedAt < Freshness)
+        {
+            Touch(body);
+            return cached;
+        }
+
+        var (fresh, etag, lastModified) = await fetch(
+            cached != null ? meta?.ETag : null,
+            cached != null ? meta?.LastModified : null).ConfigureAwait(false);
+
+        if (fresh == null)
+        {
+            if (cached == null)
+                throw new InvalidOperationException(
+                    "The server reported no change, but nothing was cached to show.");
+
+            if (meta != null)
+            {
+                meta.CheckedAt = DateTimeOffset.UtcNow;
+                WriteMeta(key, meta);
+            }
+
+            Touch(body);
+            return cached;
+        }
+
+        Store(key, url, fresh, etag, lastModified);
+        return fresh;
+    }
+
+    private void Store(string key, string url, byte[] bytes, string? etag, string? lastModified)
+    {
+        try
+        {
+            if (!root.Exists) root.Create();
+
+            File.WriteAllBytes(BodyPath(key), bytes);
+            WriteMeta(key, new Meta
+            {
+                Url = url,
+                ETag = etag,
+                LastModified = lastModified,
+                CheckedAt = DateTimeOffset.UtcNow,
+            });
+
+            Trim();
+        }
+        catch (Exception ex)
+        {
+
+            Plugin.Log.Warning($"Could not cache '{url}': {ex.Message}");
+        }
+    }
+
+    private Meta? ReadMeta(string key)
+    {
+        try
+        {
+            var path = MetaPath(key);
+            if (!File.Exists(path)) return null;
+            return Newtonsoft.Json.JsonConvert.DeserializeObject<Meta>(File.ReadAllText(path));
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void WriteMeta(string key, Meta meta)
+    {
+        try
+        {
+            if (!root.Exists) root.Create();
+            File.WriteAllText(MetaPath(key), Newtonsoft.Json.JsonConvert.SerializeObject(meta));
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.Warning($"Could not write cache metadata: {ex.Message}");
+        }
+    }
+
+    private static void Touch(string path)
+    {
+        try { File.SetLastWriteTimeUtc(path, DateTime.UtcNow); } catch { }
+    }
+
+    private void Trim()
+    {
+        try
+        {
+            if (!root.Exists) return;
+
+            var files = new List<FileInfo>(root.GetFiles("*.bin"));
+            long total = 0;
+            foreach (var f in files) total += f.Length;
+            if (total <= MaxBytes) return;
+
+            files.Sort((a, b) => a.LastWriteTimeUtc.CompareTo(b.LastWriteTimeUtc));
+
+            foreach (var f in files)
+            {
+                if (total <= MaxBytes) break;
+                total -= f.Length;
+
+                var key = Path.GetFileNameWithoutExtension(f.Name);
+                try { f.Delete(); } catch { }
+                try { File.Delete(MetaPath(key)); } catch { }
+            }
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.Warning($"Could not trim the download cache: {ex.Message}");
+        }
+    }
+
+    public (long Bytes, int Files) Size()
+    {
+        try
+        {
+            if (!root.Exists) return (0, 0);
+
+            long total = 0;
+            var files = root.GetFiles("*.bin");
+            foreach (var f in files) total += f.Length;
+            return (total, files.Length);
+        }
+        catch
+        {
+            return (0, 0);
+        }
+    }
+
+    public void Clear()
+    {
+        try
+        {
+            if (root.Exists) root.Delete(recursive: true);
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.Warning($"Could not clear the download cache: {ex.Message}");
+        }
+    }
+}
