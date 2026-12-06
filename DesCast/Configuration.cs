@@ -16,68 +16,71 @@ public class Configuration : IPluginConfiguration
 
     public bool Enabled { get; set; } = true;
 
-    public string ManifestUrl { get; set; } = string.Empty;
-
-    [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
-    public List<string> ManifestUrls { get; set; } = new();
-
-    [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
-    public List<string> BuilderEntries { get; set; } = new();
-
     public Dictionary<string, string> RoomNames { get; set; } = new();
-
-    public List<OwnRoom> MyRooms { get; set; } = new();
 
     public Dictionary<string, bool> RoomPaused { get; set; } = new();
 
-    public string NameFor(string code)
-        => RoomNames.TryGetValue(code, out var n) && !string.IsNullOrWhiteSpace(n) ? n : string.Empty;
+    public string NameFor(string id)
+        => RoomNames.TryGetValue(id, out var n) && !string.IsNullOrWhiteSpace(n) ? n : string.Empty;
 
-    public bool IsPaused(string code)
-        => RoomPaused.TryGetValue(code, out var p) && p;
-
-    [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
-    public List<string> CompanyBoardUrls { get; set; } = new();
-
-    public DateTimeOffset? CompanyBoardSeenAt { get; set; }
-
-    public bool MigrateManifestUrls()
-    {
-        if (ManifestUrls.Count > 0 || string.IsNullOrWhiteSpace(ManifestUrl)) return false;
-        ManifestUrls.Add(ManifestUrl.Trim());
-        ManifestUrl = string.Empty;
-        return true;
-    }
+    public bool IsPaused(string id)
+        => RoomPaused.TryGetValue(id, out var p) && p;
 
     public bool DisableOcclusion { get; set; } = false;
 
     public bool AvoidGameUi { get; set; } = true;
 
-    public bool AdminMode { get; set; } = false;
-
     public int MaxImageEdge { get; set; } = ImageDecode.DefaultMaxEdge;
+
+    public int VolumePercent { get; set; } = 100;
+
+    public Dictionary<string, int> ScreenVolume { get; set; } = new();
+
+    public Keybind VolumeUpKey { get; set; } = new();
+
+    public Keybind VolumeDownKey { get; set; } = new();
+
+    public bool ScreenHint { get; set; } = true;
+
+    public Keybind RemoteKey { get; set; } = new() { RepeatMs = 1000 };
+
+    public bool HintLocked { get; set; } = true;
+
+    public float RemoteButtonFx { get; set; } = -1f;
+
+    public float RemoteButtonFy { get; set; } = -1f;
+
+    public float NoteButtonFx { get; set; } = -1f;
+
+    public float NoteButtonFy { get; set; } = -1f;
+
+    public uint UiAccentRgb { get; set; } = 0x00B4FF;
+
+    public float UiScale { get; set; } = 1f;
+
+    public bool RelayEnabled { get; set; } = true;
+
+    public string RelayUrl { get; set; } = string.Empty;
+
+    public string RelayToken { get; set; } = string.Empty;
+
+    public string RelayUid { get; set; } = string.Empty;
+
+    public Dictionary<string, string> MyServerRooms { get; set; } = new();
+
+    public bool RelaySecretAcknowledged { get; set; }
 
     [NonSerialized] private IDalamudPluginInterface? pluginInterface;
 
-    public void Initialise(IDalamudPluginInterface pi) => pluginInterface = pi;
-
-    public void Save() => pluginInterface!.SavePluginConfig(this);
-}
-
-public sealed class OwnRoom
-{
-
-    public int Kind { get; set; }
-
-    public string Code { get; set; } = string.Empty;
-
-    public static readonly string[] Kinds =
+    public void Initialise(IDalamudPluginInterface pi)
     {
-        "My home",
-        "My private chambers",
-        "My apartment",
-        "My venue",
-    };
+        pluginInterface = pi;
+        LogScrub.Watch(RelayUrl, RelayToken);
+    }
 
-    public string Label => Kind >= 0 && Kind < Kinds.Length ? Kinds[Kind] : Kinds[0];
+    public void Save()
+    {
+        LogScrub.Watch(RelayUrl, RelayToken);
+        pluginInterface!.SavePluginConfig(this);
+    }
 }

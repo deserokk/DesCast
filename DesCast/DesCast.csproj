@@ -4,7 +4,7 @@
 	<PropertyGroup>
 		<Product>DesCast</Product>
 		<AssemblyName>DesCast</AssemblyName>
-		<Version>0.5.0</Version>
+		<Version>0.6.0</Version>
 		<Authors>deserokk</Authors>
 		<Description>World-space screens for FFXIV housing.</Description>
 		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
@@ -21,7 +21,11 @@
 	</ItemGroup>
 
 	<ItemGroup>
-		<PackageReference Include="System.Drawing.Common" Version="9.0.0" />
+		<PackageReference Include="System.Drawing.Common" Version="10.0.0" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<PackageReference Include="LibVLCSharp" Version="3.9.0" />
 	</ItemGroup>
 
 	<Target Name="DropDocXmlBeforePackaging" AfterTargets="Build" BeforeTargets="DefaultDalamudPackagerRelease">

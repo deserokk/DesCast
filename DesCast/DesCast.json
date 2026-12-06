@@ -2,7 +2,7 @@
   "Author": "deserokk",
   "Name": "DesCast",
   "InternalName": "DesCast",
-  "Description": "Flat screens placed anywhere in a house, correctly hidden by walls and people. Shows an image or a rotating set, from your PC or a link, and a whole room of them can be shared with your Free Company from one file.",
+  "Description": "Flat screens placed anywhere in a house, correctly hidden by walls and people. Plays images, GIFs, notices, and synced video/audio with a floating remote, 3D gizmo, spatial audio, and automatic room sharing.",
   "ApplicableVersion": "any",
   "Tags": [
     "housing",
@@ -13,5 +13,5 @@
   ],
   "RepoUrl": "https://github.com/deserokk/DesCast",
   "IconUrl": "",
-  "Punchline": "Screens, signage and shared boards for your house"
+  "Punchline": "World-space screens, synced playback, and signage for your house"
 }

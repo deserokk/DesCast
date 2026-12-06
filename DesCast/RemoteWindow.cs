@@ -1,0 +1,748 @@
+using System;
+using System.Globalization;
+using System.Numerics;
+using Dalamud.Bindings.ImGui;
+using Dalamud.Interface;
+using Dalamud.Interface.Windowing;
+using DesCast.UI;
+
+namespace DesCast;
+
+public sealed class RemoteWindow : Window
+{
+    private readonly Plugin plugin;
+
+    private bool driving;
+
+    private ScreenPlacement? device;
+
+    private const double SettleSeconds = 0.40;
+
+    private const long SkipMs = 10_000;
+
+    private bool dragging;
+
+    private long scrubMs;
+
+    private long? pendingSeekMs;
+
+    private double settleLeft;
+
+    private string? problem;
+
+    private string linkBuffer = string.Empty;
+
+    private bool songsWanted;
+
+    public RemoteWindow(Plugin plugin)
+        : base("DesCast remote##descast-remote")
+    {
+        this.plugin = plugin;
+
+        Flags = ImGuiWindowFlags.NoTitleBar
+              | ImGuiWindowFlags.NoResize
+              | ImGuiWindowFlags.NoScrollbar
+              | ImGuiWindowFlags.NoScrollWithMouse
+              | ImGuiWindowFlags.NoCollapse
+              | ImGuiWindowFlags.NoBackground;
+
+        RespectCloseHotkey = true;
+    }
+
+    public override void PreDraw()
+    {
+        Neon.Push();
+
+        ImGui.SetNextWindowSize(Shape(), ImGuiCond.Always);
+    }
+
+    public override void PostDraw() => Neon.Pop();
+
+    public override void OnClose()
+    {
+        Flush(force: true);
+        driving = false;
+        songsWanted = false;
+        plugin.ClearLinkPreview();
+    }
+
+    private readonly record struct RemoteLayout(
+        float Unit, float Gap, float Pad, float Inner,
+        float Col0, float Col1, float Col2,
+        float Line, float StripH, float BezelPad, float BezelH,
+        float YPower, float YBezel, float YTransport, float YAdd,
+        float YRule, float YVol, float YHand, float YStatus,
+        float TotalW, float TotalH);
+
+    private static RemoteLayout ComputeLayout()
+    {
+        var s = Chrome.Scale;
+        var unit = MathF.Round(38f * s);
+        var gap = MathF.Round(8.5f * s);
+        var pad = Chrome.Pad;
+        var inner = unit * 3f + gap * 2f;
+
+        var col0 = pad;
+        var col1 = pad + unit + gap;
+        var col2 = pad + (unit + gap) * 2f;
+
+        var line = MathF.Round(16f * s);
+        var stripH = MathF.Round(17f * s);
+        var bezelPad = MathF.Round(7f * s);
+        var bezelH = bezelPad * 2f + line + MathF.Round(4f * s) + stripH;
+
+        var yPower = pad;
+        var yBezel = yPower + unit + MathF.Round(gap * 1.15f);
+        var yTransport = yBezel + bezelH + MathF.Round(gap * 1.25f);
+        var yAdd = yTransport + unit + gap;
+        var yRule = yAdd + unit + MathF.Round(gap * 0.75f);
+        var yVol = yRule + MathF.Round(gap * 0.75f);
+        var yHand = yVol + unit + gap;
+        var yStatus = yHand + unit + MathF.Round(gap * 0.75f);
+        var totalW = pad * 2f + inner;
+        var totalH = yStatus + line + pad;
+
+        return new RemoteLayout(
+            unit, gap, pad, inner, col0, col1, col2,
+            line, stripH, bezelPad, bezelH,
+            yPower, yBezel, yTransport, yAdd, yRule, yVol, yHand, yStatus,
+            totalW, totalH);
+    }
+
+    private static Vector2 Shape()
+    {
+        var l = ComputeLayout();
+        return new Vector2(l.TotalW, l.TotalH);
+    }
+
+    public override void Draw()
+    {
+        using var surface = Chrome.PushSurface();
+        var cast = plugin.Cast.Current;
+        plugin.TargetHere(out var location, out var screensHere);
+
+        if (cast is null)
+        {
+            pendingSeekMs = null;
+            dragging = false;
+        }
+
+        ResolveDevice(location);
+
+        var holder = cast is null || cast.By.Length == 0 || cast.By == plugin.Relay.Tag;
+        var canDrive = holder || driving;
+
+        var l = ComputeLayout();
+        var size = new Vector2(l.TotalW, l.TotalH);
+
+        var at = ImGui.GetWindowPos();
+        var draw = ImGui.GetWindowDrawList();
+        var accent = Neon.Accent;
+
+        var rounding = Chrome.WindowRounding;
+        draw.AddRectFilled(at, at + size, Neon.U(Neon.Chassis), rounding);
+        draw.AddRect(at, at + size, Neon.U(Neon.EdgeStrong), rounding, ImDrawFlags.None,
+                     MathF.Max(1f, Chrome.Scale));
+
+        var barW = 28f * Chrome.Scale;
+        var barH = MathF.Max(2f, 2f * Chrome.Scale);
+        var barX = at.X + (size.X - barW) * 0.5f;
+        var barY = at.Y + 5f * Chrome.Scale;
+        draw.AddRectFilled(new Vector2(barX, barY), new Vector2(barX + barW, barY + barH),
+                           Neon.U(accent with { W = 0.55f }), 999f);
+
+        DrawPowerRow(l, accent);
+        DrawPosition(l, at, draw, cast, canDrive, accent);
+        DrawTransport(l, cast, canDrive, accent);
+        DrawAddRow(l, cast, canDrive, location, accent);
+        Chrome.Rule(new Vector2(at.X + l.Pad, at.Y + l.YRule), l.Inner);
+        DrawVolumeRow(l, at, draw, accent);
+        DrawHandRow(l, holder, canDrive, accent);
+
+        DrawStatus(l, at, draw, location, screensHere);
+        DrawBodyMenu();
+
+        Flush(force: false);
+        DrawSongs(location, screensHere, canDrive);
+    }
+
+    private void ResolveDevice(GameView.HouseLocation? location)
+    {
+        if (VolumeControl.AimedScreen is { } aimed) { device = aimed; return; }
+
+        if (location is not { } here) { device = null; return; }
+        if (device is not null && here.Matches(device)) return;
+
+        device = null;
+
+        ScreenPlacement? only = null;
+        var count = 0;
+        foreach (var s in plugin.DevicesHere(here))
+        {
+            only = s;
+            if (++count > 1) return;
+        }
+
+        if (count == 1) device = only;
+    }
+
+    private void DrawPowerRow(RemoteLayout l, Vector4 accent)
+    {
+        var on = device?.Powered ?? false;
+
+        ImGui.SetCursorPos(new Vector2(l.Col0, l.YPower));
+        if (Chrome.IconPill("pwr", FontAwesomeIcon.PowerOff, l.Unit, accent,
+                            disabled: device is null, lit: on)
+            && device is not null)
+            plugin.TogglePower(device);
+
+        if (Hovered())
+            ImGui.SetTooltip(device is null
+                ? "Look at a screen first"
+                : on ? $"Switch “{Short(device.Name)}” off"
+                     : $"Switch “{Short(device.Name)}” on");
+
+        ImGui.SetCursorPos(new Vector2(l.Col2, l.YPower));
+        if (Chrome.IconPill("close", FontAwesomeIcon.Times, l.Unit, accent, subtle: true))
+            IsOpen = false;
+        Tip("Close remote");
+    }
+
+    private void DrawPosition(
+        RemoteLayout l, Vector2 at, ImDrawListPtr draw,
+        CastState? cast, bool canDrive, Vector4 accent)
+    {
+        var total = cast is null ? 0 : TotalMs(cast);
+        var room = cast is null ? 0 : pendingSeekMs ?? plugin.Cast.PositionMs;
+
+        if (!dragging) scrubMs = room;
+
+        var bezelMin = new Vector2(at.X + l.Pad, at.Y + l.YBezel);
+        var bezelMax = new Vector2(at.X + l.Pad + l.Inner, at.Y + l.YBezel + l.BezelH);
+        var bezelRound = 8f * Chrome.Scale;
+        draw.AddRectFilled(bezelMin, bezelMax, Neon.U(Neon.Bezel), bezelRound);
+        draw.AddRect(bezelMin, bezelMax, Neon.U(Neon.Edge), bezelRound, ImDrawFlags.None,
+                     MathF.Max(1f, Chrome.Scale));
+
+        var shown = total > 0 ? scrubMs : room;
+        var idle = cast is null;
+        if (clockIdle != idle || clockOf != shown / 1000L || clockTotal != total / 1000L)
+        {
+            clockIdle = idle;
+            clockOf = shown / 1000L;
+            clockTotal = total / 1000L;
+            clock = idle ? "IDLE"
+                  : total > 0 ? Clock(shown) + "  /  " + Clock(total)
+                  : Clock(shown);
+        }
+
+        using (Chrome.PushLabelFont())
+        {
+            var ts = ImGui.CalcTextSize(clock);
+            draw.AddText(
+                new Vector2(at.X + l.Pad + MathF.Max(0f, (l.Inner - ts.X) * 0.5f),
+                            at.Y + l.YBezel + l.BezelPad + (l.Line - ts.Y) * 0.5f),
+                Neon.U(idle ? Neon.Muted : Neon.Body), clock);
+        }
+
+        var stripX = l.Pad + l.BezelPad;
+        var stripY = l.YBezel + l.BezelPad + l.Line + MathF.Round(4f * Chrome.Scale);
+        var stripW = l.Inner - l.BezelPad * 2f;
+        ImGui.SetCursorPos(new Vector2(stripX, stripY));
+
+        var usable = cast is not null && total > 0 && canDrive;
+        var frac = total > 0 ? Math.Clamp((float)(scrubMs / (double)total), 0f, 1f) : 0f;
+
+        Chrome.ScrubStrip("##scrub", stripW, l.StripH, frac, accent, usable,
+                          out var nextFrac, out var stripActive, out var stripReleased);
+
+        if (usable && stripActive)
+        {
+            dragging = true;
+            scrubMs = (long)Math.Round(nextFrac * total);
+        }
+        else if (dragging)
+        {
+            dragging = false;
+            if (stripReleased) Want((long)Math.Round(nextFrac * total), total);
+        }
+
+        Tip(cast is null ? "Nothing is playing"
+            : total <= 0 ? "No length is known for this one"
+            : canDrive ? "Drag to move the room's position"
+            : "Take the remote to move the position");
+    }
+
+    private void DrawTransport(
+        RemoteLayout l, CastState? cast, bool canDrive, Vector4 accent)
+    {
+        var paused = cast?.HeldAtMs is not null;
+        var total = cast is null ? 0 : TotalMs(cast);
+        var live = cast is not null;
+
+        ImGui.SetCursorPos(new Vector2(l.Col0, l.YTransport));
+        if (Chrome.IconPill("back", FontAwesomeIcon.Backward, l.Unit, accent,
+                            disabled: !live || !canDrive))
+            Want((pendingSeekMs ?? plugin.Cast.PositionMs) - SkipMs, total);
+        Tip(!live ? "Nothing is playing"
+            : canDrive ? "Back 10 seconds" : "Take the remote to skip back");
+
+        var needsDrive = paused && !canDrive;
+        var glow = MathF.Round(11f * Chrome.Scale) * Neon.Flicker();
+
+        ImGui.SetCursorPos(new Vector2(l.Col1, l.YTransport));
+        if (Chrome.IconPill("pp", paused ? FontAwesomeIcon.Play : FontAwesomeIcon.Pause,
+                            l.Unit, live && !needsDrive ? Neon.Green : accent,
+                            disabled: !live || needsDrive,
+                            glow: live && !needsDrive ? glow : 0f))
+            Report(paused ? plugin.Cast.ResumeCast() : plugin.Cast.PauseCast());
+
+        Tip(!live ? "Nothing is playing"
+            : paused ? canDrive ? "Play" : "Take the remote to play"
+            : "Pause — everyone can do this");
+
+        ImGui.SetCursorPos(new Vector2(l.Col2, l.YTransport));
+        if (Chrome.IconPill("fwd", FontAwesomeIcon.Forward, l.Unit, accent,
+                            disabled: !live || !canDrive))
+            Want((pendingSeekMs ?? plugin.Cast.PositionMs) + SkipMs, total);
+        Tip(!live ? "Nothing is playing"
+            : canDrive ? "Forward 10 seconds" : "Take the remote to skip forward");
+    }
+
+    private void DrawAddRow(
+        RemoteLayout l, CastState? cast, bool canDrive, GameView.HouseLocation? location,
+        Vector4 accent)
+    {
+        ImGui.SetCursorPos(new Vector2(l.Col1, l.YAdd));
+        var cannotAdd = CannotAdd(location);
+        if (Chrome.IconPill("add", FontAwesomeIcon.Plus, l.Unit, accent,
+                            disabled: cannotAdd is not null))
+            songsWanted = true;
+        Tip(cannotAdd ?? "Put something on — opens the songs window");
+
+        ImGui.SetCursorPos(new Vector2(l.Col2, l.YAdd));
+        if (Chrome.IconPill("next", FontAwesomeIcon.StepForward, l.Unit, accent,
+                            disabled: cast is null || !canDrive))
+            Report(plugin.Cast.NextInQueue());
+        Tip(cast is null ? "Nothing to skip"
+            : canDrive ? "Next in the queue" : "Take the remote to skip");
+    }
+
+    private void DrawVolumeRow(
+        RemoteLayout l, Vector2 at, ImDrawListPtr draw, Vector4 accent)
+    {
+        var dead = device is null;
+
+        ImGui.SetCursorPos(new Vector2(l.Col0, l.YVol));
+        if (Chrome.IconPill("vdn", FontAwesomeIcon.VolumeDown, l.Unit, accent, disabled: dead)
+            && device is not null)
+            VolumeControl.Nudge(device, -1);
+        Tip(dead ? "Look at a screen first" : "Quieter — only for you");
+
+        var volPct = device is null ? -1 : VolumeControl.PercentFor(device);
+        if (volPct != cachedVolPercent)
+        {
+            cachedVolPercent = volPct;
+            volText = volPct < 0 ? "--" : volPct.ToString(CultureInfo.InvariantCulture) + "%";
+        }
+
+        using (Chrome.PushLabelFont())
+        {
+            var ts = ImGui.CalcTextSize(volText);
+            draw.AddText(
+                new Vector2(at.X + l.Col1 + (l.Unit - ts.X) * 0.5f,
+                            at.Y + l.YVol + (l.Unit - ts.Y) * 0.5f),
+                Neon.U(dead ? Neon.Muted : Neon.Dim), volText);
+        }
+
+        ImGui.SetCursorPos(new Vector2(l.Col2, l.YVol));
+        if (Chrome.IconPill("vup", FontAwesomeIcon.VolumeUp, l.Unit, accent, disabled: dead)
+            && device is not null)
+            VolumeControl.Nudge(device, +1);
+        Tip(dead ? "Look at a screen first" : "Louder — only for you");
+    }
+
+    private void DrawHandRow(
+        RemoteLayout l, bool holder, bool canDrive, Vector4 accent)
+    {
+        ImGui.SetCursorPos(new Vector2(l.Col0, l.YHand));
+        if (Chrome.IconPill("take", driving ? FontAwesomeIcon.Undo : FontAwesomeIcon.HandPaper,
+                            l.Unit, accent, disabled: holder, lit: driving && !holder))
+            driving = !driving;
+
+        Tip(holder ? "You are driving"
+                   : driving ? "Hand it back" : "Take the remote — somebody else is driving");
+
+        var ctrl = ImGui.GetIO().KeyCtrl;
+        var armed = ctrl && canDrive;
+
+        ImGui.SetCursorPos(new Vector2(l.Col2, l.YHand));
+        if (Chrome.IconPill("stop", FontAwesomeIcon.Stop, l.Unit, Neon.Red,
+                            disabled: !armed,
+                            glow: armed ? MathF.Round(9.5f * Chrome.Scale) : 0f))
+        {
+            pendingSeekMs = null;
+            Report(plugin.Cast.StopCast());
+            plugin.Cast.Queue.Clear();
+        }
+
+        Tip(!canDrive ? "Take the remote first"
+            : ctrl ? "Clear the queue and stop" : "Hold Ctrl to clear the queue");
+    }
+
+    private void DrawStatus(
+        RemoteLayout l, Vector2 at, ImDrawListPtr draw,
+        GameView.HouseLocation? location, int screensHere)
+    {
+        var said = problem
+                   ?? plugin.Cast.LastSendProblem
+                   ?? plugin.Cast.Queue.Problem
+                   ?? (plugin.QueueReading ? "reading that link…" : null)
+                   ?? (device is null ? WhyNoDevice(location, screensHere) : null)
+                   ?? (plugin.Cast.State == CastSync.Phase.Failed
+                           ? "this one would not play here" : null);
+
+        ImGui.SetCursorPos(new Vector2(l.Pad, l.YStatus));
+        if (said is not { Length: > 0 }) return;
+
+        var fitted = Chrome.Fit(said, l.Inner);
+        var ts = ImGui.CalcTextSize(fitted);
+        draw.AddText(
+            new Vector2(at.X + l.Pad + MathF.Max(0f, (l.Inner - ts.X) * 0.5f),
+                        at.Y + l.YStatus + (l.Line - ts.Y) * 0.5f),
+            Neon.U(Neon.Dim), fitted);
+    }
+
+    private static string? WhyNoDevice(GameView.HouseLocation? location, int screensHere)
+        => location is null ? "not in a house"
+         : screensHere == 0 ? null
+         : "look at a screen";
+
+    private void DrawBodyMenu()
+    {
+        if (!ImGui.BeginPopupContextWindow("##remote-menu")) return;
+
+        if (ImGui.MenuItem("Close")) IsOpen = false;
+
+        var locked = plugin.Config.HintLocked;
+        if (ImGui.MenuItem(locked ? "Move the screen and radio buttons"
+                                  : "Lock the screen and radio buttons"))
+        {
+            plugin.Config.HintLocked = !locked;
+            plugin.Config.Save();
+        }
+
+        ImGui.EndPopup();
+    }
+
+    private void DrawSongs(GameView.HouseLocation? location, int screensHere, bool canDrive)
+    {
+        const string id = "##descast-songs";
+
+        if (songsWanted)
+        {
+            ImGui.OpenPopup(id);
+            songsWanted = false;
+        }
+
+        var centre = ImGui.GetMainViewport().GetCenter();
+        ImGui.SetNextWindowPos(centre, ImGuiCond.Appearing, new Vector2(0.5f, 0.5f));
+        ImGui.SetNextWindowSize(
+            new Vector2(MathF.Min(MathF.Round(460f * Chrome.Scale), ImGui.GetMainViewport().Size.X * 0.90f), 0f),
+            ImGuiCond.Always);
+
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding,
+                           new Vector2(Chrome.Pad, Chrome.Pad));
+
+        if (!ImGui.BeginPopup(id))
+        {
+            ImGui.PopStyleVar();
+            return;
+        }
+
+        var preview = plugin.Preview;
+
+        ImGui.SetNextItemWidth(-1f);
+        var entered = ImGui.InputTextWithHint(
+            "##link", "paste a link", ref linkBuffer, 2048,
+            ImGuiInputTextFlags.EnterReturnsTrue);
+
+        if (entered)
+        {
+            var url = linkBuffer.Trim();
+            if (Plugin.IsWebUrl(url))
+            {
+                plugin.BeginLinkPreview(url, PrefixFor());
+                problem = null;
+            }
+            else
+            {
+                problem = "That does not look like a link. Paste a YouTube address.";
+                plugin.ClearLinkPreview();
+            }
+        }
+
+        ImGui.Spacing();
+
+        if (preview is null)
+            ImGui.TextDisabled("Paste a link and press Enter. Nothing is added until you say so.");
+        else if (preview.Reading)
+
+            ImGui.TextDisabled("reading that link…");
+        else if (preview.Failure is { } failure)
+            Ui.ErrorText(failure);
+        else
+            DrawPreview(preview);
+
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.Spacing();
+
+        var cannotAdd = CannotAdd(location);
+        var ready = preview is { Reading: false, Failure: null, Count: > 0 };
+
+        if (Chrome.NeonButton("Add to queue", Neon.Accent, primary: false,
+                              disabled: !ready || cannotAdd is not null)
+            && preview is not null)
+        {
+            plugin.CommitLinkPreview(preview, start: false, target: string.Empty, house: 0);
+            Finish();
+        }
+
+        ImGui.SameLine();
+
+        var cannotCast = CannotCast(location, screensHere);
+        var playable = ready && canDrive && cannotCast is null;
+
+        if (Chrome.NeonButton(preview is { Count: > 1 } ? "Play the whole list" : "Play it now",
+                              Neon.Green, primary: true, disabled: !playable)
+            && preview is not null && device is not null && location is { } here)
+        {
+            plugin.CommitLinkPreview(preview, start: true, target: device.Name, house: here.Id);
+            Finish();
+        }
+
+        ImGui.SameLine();
+        if (Chrome.NeonButton("Close", Neon.Dim, primary: false)) Finish();
+
+        if ((cannotAdd ?? (canDrive ? cannotCast : null)) is { } why)
+        {
+            ImGui.SameLine();
+            ImGui.TextDisabled(why);
+        }
+
+        ImGui.Spacing();
+        DrawQueue(canDrive);
+
+        ImGui.EndPopup();
+        ImGui.PopStyleVar();
+
+        void Finish()
+        {
+            linkBuffer = string.Empty;
+            plugin.ClearLinkPreview();
+            ImGui.CloseCurrentPopup();
+        }
+    }
+
+    private bool PrefixFor() => device is not null && Plugin.IsSilentSpeaker(device);
+
+    private static void DrawPreview(Plugin.LinkPreview preview)
+    {
+        if (preview.Heading.Length > 0) ImGui.TextWrapped(preview.Heading);
+        ImGui.TextDisabled(preview.Summary);
+
+        if (preview.Count > CastQueue.MaxItems)
+            Ui.ErrorText($"Only the first {CastQueue.MaxItems} will fit in the room's list.");
+
+        if (preview.Rows.Count <= 1) return;
+
+        var rows = Math.Min(preview.Rows.Count, 8);
+        ImGui.BeginChild("##preview-rows",
+                         new Vector2(0f, rows * ImGui.GetTextLineHeightWithSpacing() + 4f * Chrome.Scale),
+                         false);
+
+        foreach (var row in preview.Rows) ImGui.TextUnformatted(row);
+
+        ImGui.EndChild();
+    }
+
+    private void DrawQueue(bool canDrive)
+    {
+        var queue = plugin.Cast.Queue;
+        var count = queue.Items.Count;
+
+        var bucket = queue.Bucket;
+        if (ImGui.Checkbox("Let everyone add", ref bucket)) queue.SetBucket(bucket);
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip(
+                "Everybody in the room gets this window, and can take their own items back "
+                + "out.\nPlay, skip and reordering stay with whoever is holding the remote.\n"
+                + "Pause is everybody's either way.");
+
+        if (count == 0)
+        {
+            ImGui.TextDisabled("Nothing queued.");
+            return;
+        }
+
+        var cast = plugin.Cast.Current;
+        var playing = cast is null ? -1 : queue.IndexOf(cast.Source);
+
+        if (headingFor != playing || headingOf != count)
+        {
+            headingFor = playing;
+            headingOf = count;
+            heading = playing >= 0
+                ? $"Up next — {playing + 1} of {count}"
+                : $"{Ui.Count(count, "item")} queued";
+        }
+
+        ImGui.TextDisabled(heading);
+
+        var rows = Math.Min(count, 6);
+        ImGui.BeginChild("##queue-rows",
+                         new Vector2(0f, rows * ImGui.GetTextLineHeightWithSpacing() + 6f * Chrome.Scale),
+                         false);
+
+        var remove = -1;
+        var moveFrom = -1;
+        var moveBy = 0;
+
+        for (var i = 0; i < count; i++)
+        {
+            var item = queue.Items[i];
+
+            ImGui.PushID(i);
+
+            if (canDrive)
+            {
+                if (ImGui.SmallButton("^")) { moveFrom = i; moveBy = -1; }
+                ImGui.SameLine();
+                if (ImGui.SmallButton("v")) { moveFrom = i; moveBy = +1; }
+                ImGui.SameLine();
+            }
+
+            var mine = item.By.Length > 0 && item.By == plugin.Relay.Tag;
+            if (canDrive || mine)
+            {
+                if (ImGui.SmallButton("x")) remove = i;
+                ImGui.SameLine();
+            }
+
+            ImGui.TextUnformatted(item.Label);
+
+            if (i == playing)
+            {
+                ImGui.SameLine();
+                ImGui.TextDisabled("(on now)");
+            }
+
+            var who = mine ? "you" : plugin.NameForTag(item.By);
+            if (who.Length > 0)
+            {
+
+                ImGui.SameLine();
+                ImGui.TextDisabled("—");
+                ImGui.SameLine();
+                ImGui.TextDisabled(who);
+            }
+
+            ImGui.PopID();
+        }
+
+        ImGui.EndChild();
+
+        if (moveFrom >= 0) queue.Move(moveFrom, moveBy);
+        if (remove >= 0) queue.RemoveAt(remove);
+    }
+
+    private string heading = string.Empty;
+
+    private string clock = "IDLE";
+
+    private bool clockIdle = true;
+    private long clockOf = -1;
+    private long clockTotal = -1;
+
+    private string volText = "--";
+    private int cachedVolPercent = int.MinValue;
+
+    private int headingFor = int.MinValue;
+    private int headingOf = -1;
+
+    private static void Tip(string text)
+    {
+        if (text.Length == 0) return;
+        if (Hovered()) ImGui.SetTooltip(text);
+    }
+
+    private static string Short(string name)
+        => name.Length <= 28 ? name : name[..27] + "…";
+
+    private string? CannotAdd(GameView.HouseLocation? location)
+    {
+        if (location is null) return "(only inside a house)";
+        if (plugin.RelayRoomForHere.Length == 0) return "(share this room first)";
+        if (!plugin.Relay.Live) return "(not connected)";
+        return null;
+    }
+
+    private string? CannotCast(GameView.HouseLocation? location, int screensHere)
+    {
+        if (location is null) return "(only inside a house)";
+        if (screensHere == 0) return "(no screen of yours here)";
+
+        if (plugin.RelayRoomForHere.Length == 0) return "(share this room first)";
+
+        if (!plugin.Relay.Live) return "(not connected)";
+        if (device is null) return "(look at a screen first)";
+        return null;
+    }
+
+    private void Want(long posMs, long totalMs)
+    {
+        var top = totalMs > 0 ? totalMs : long.MaxValue;
+        pendingSeekMs = Math.Clamp(posMs, 0, top);
+        scrubMs = pendingSeekMs.Value;
+        settleLeft = SettleSeconds;
+    }
+
+    private void Flush(bool force)
+    {
+        if (pendingSeekMs is not { } want) return;
+
+        if (!force)
+        {
+
+            if (dragging) { settleLeft = SettleSeconds; return; }
+
+            settleLeft -= Math.Clamp(ImGui.GetIO().DeltaTime, 0f, 0.25f);
+            if (settleLeft > 0.0) return;
+        }
+
+        pendingSeekMs = null;
+        Report(plugin.Cast.SeekCast(want));
+    }
+
+    private long TotalMs(CastState cast)
+    {
+        if (cast.TotalMs > 0) return cast.TotalMs;
+
+        var length = plugin.PlayerFor(cast.Source)?.LengthSeconds ?? 0.0;
+        return length > 0.0 ? (long)(length * 1000.0) : 0;
+    }
+
+    private static bool Hovered() => ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+
+    private void Report(string refused) => problem = refused.Length > 0 ? refused : null;
+
+    private static string Clock(long ms)
+    {
+        var t = TimeSpan.FromMilliseconds(Math.Max(0, ms));
+        return t.TotalHours >= 1.0
+            ? string.Format(CultureInfo.InvariantCulture, "{0}:{1:00}:{2:00}",
+                            (int)t.TotalHours, t.Minutes, t.Seconds)
+            : string.Format(CultureInfo.InvariantCulture, "{0}:{1:00}", t.Minutes, t.Seconds);
+    }
+}

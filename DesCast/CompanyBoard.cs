@@ -9,12 +9,16 @@ internal sealed unsafe class CompanyBoard
 
     private const string Tag = "screens:";
 
-    private readonly Configuration config;
     private string lastSeenRaw = string.Empty;
 
-    public CompanyBoard(Configuration config)
+    private byte[] lastSeenBytes = Array.Empty<byte>();
+
+    public string Announcement { get; private set; } = string.Empty;
+
+    public int Version { get; private set; }
+
+    public CompanyBoard()
     {
-        this.config = config;
         Plugin.Chat.ChatMessage += this.OnChatMessage;
     }
 
@@ -40,66 +44,78 @@ internal sealed unsafe class CompanyBoard
 
     public void Tick()
     {
-        var agent = AgentFreeCompany.Instance();
+        var agent = Agent();
         if (agent is null) return;
 
-        var raw = agent->Board.ToString();
-        if (string.IsNullOrEmpty(raw) || raw == lastSeenRaw) return;
+        var raw = agent->Board.AsSpan();
+        if (raw.IsEmpty || raw.SequenceEqual(lastSeenBytes)) return;
 
-        Accept(raw);
+        lastSeenBytes = raw.ToArray();
+
+        Accept(agent->Board.ToString());
     }
+
+    private AgentFreeCompany* Agent()
+    {
+        try
+        {
+            return AgentFreeCompany.Instance();
+        }
+        catch (Exception ex)
+        {
+
+            if (!loggedAgentFailure)
+            {
+                loggedAgentFailure = true;
+                Plugin.Log.Error(
+                    "[board] The Free Company agent cannot be read, so the board will only be "
+                    + $"picked up from the login message: {ex.GetType().Name}: {ex.Message}. "
+                    + "⚠ This is a game signature that moved — a Dalamud or FFXIVClientStructs "
+                    + "update fixes it. Nothing is wrong with your screens or your company.");
+            }
+
+            return null;
+        }
+    }
+
+    private bool loggedAgentFailure;
 
     private void Accept(string raw)
     {
         if (string.IsNullOrEmpty(raw) || raw == lastSeenRaw) return;
         lastSeenRaw = raw;
 
-        var found = Parse(raw);
-
-        var seenChanged = config.CompanyBoardSeenAt is null;
-        config.CompanyBoardSeenAt = DateTimeOffset.UtcNow;
-
-        if (SameAsStored(found))
+        var readable = Readable(raw);
+        if (!string.Equals(readable, Announcement, StringComparison.Ordinal))
         {
-            if (seenChanged) config.Save();
-            return;
+            Announcement = readable;
+            Version++;
         }
 
-        var removed = config.CompanyBoardUrls.Count > 0 && found.Count == 0;
-
-        config.CompanyBoardUrls = found;
-        config.Save();
-
-        Plugin.Log.Information(removed
-            ? "Company board: the screen link was removed; company screens cleared."
-            : $"Company board: picked up {found.Count} screen link(s).");
     }
 
-    internal static List<string> Parse(string board)
+    private static string Readable(string board)
     {
-        var result = new List<string>();
+        var text = board.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
 
-        var at = board.IndexOf(Tag, StringComparison.OrdinalIgnoreCase);
-        if (at < 0) return result;
+        var firstBreak = text.IndexOf('\n');
+        var firstLine = firstBreak < 0 ? text : text[..firstBreak];
+        var labelAt = firstLine.IndexOf(':');
+        if (labelAt >= 0 && labelAt <= 32
+            && firstLine[..labelAt].Contains("board", StringComparison.OrdinalIgnoreCase))
+            text = text[(labelAt + 1)..];
 
-        var rest = board[(at + Tag.Length)..];
-        foreach (var token in rest.Split(
-                     new[] { ' ', '\t', '\r', '\n', ',', ';' },
-                     StringSplitOptions.RemoveEmptyEntries))
+        var kept = new List<string>();
+        foreach (var line in text.Split('\n'))
         {
-            if (token.EndsWith(':')) break;
-            result.Add(token);
+            var trimmed = line.Trim();
+
+            if (trimmed.Contains(Tag, StringComparison.OrdinalIgnoreCase)) continue;
+
+            kept.Add(trimmed);
         }
 
-        return result;
+        return string.Join("\n", kept).Trim();
     }
 
-    private bool SameAsStored(List<string> found)
-    {
-        var stored = config.CompanyBoardUrls;
-        if (stored.Count != found.Count) return false;
-        for (var i = 0; i < found.Count; i++)
-            if (!string.Equals(stored[i], found[i], StringComparison.Ordinal)) return false;
-        return true;
-    }
 }

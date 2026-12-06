@@ -18,6 +18,7 @@ internal sealed class DownloadCache
 
     private sealed class Meta
     {
+
         public string Url = string.Empty;
         public string? ETag;
         public string? LastModified;
@@ -101,7 +102,7 @@ internal sealed class DownloadCache
             File.WriteAllBytes(BodyPath(key), bytes);
             WriteMeta(key, new Meta
             {
-                Url = url,
+                Url = MediaResolver.Redact(url),
                 ETag = etag,
                 LastModified = lastModified,
                 CheckedAt = DateTimeOffset.UtcNow,
@@ -112,7 +113,8 @@ internal sealed class DownloadCache
         catch (Exception ex)
         {
 
-            Plugin.Log.Warning($"Could not cache '{url}': {ex.Message}");
+            Plugin.Log.Warning(
+                LogScrub.Clean($"Could not cache '{url}': {ex.Message}"));
         }
     }
 

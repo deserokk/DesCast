@@ -155,9 +155,41 @@ public sealed unsafe class GameView : IDisposable
         Matrix4x4 InverseViewProjection,
         Vector3 Position);
 
+    private FFXIVClientStructs.FFXIV.Client.Game.Control.CameraManager* Cameras()
+    {
+        try
+        {
+            return FFXIVClientStructs.FFXIV.Client.Game.Control.CameraManager.Instance();
+        }
+        catch (Exception ex)
+        {
+
+            Error = CameraUnavailable;
+            if (!loggedCameraFailure)
+            {
+                loggedCameraFailure = true;
+                Plugin.Log.Error(
+                    "[view] CameraManager is unavailable, so no screen can be drawn and the "
+                    + $"volume keys cannot tell what you are looking at: {ex.GetType().Name}: "
+                    + $"{ex.Message}. ⚠ This is a game signature that moved — a Dalamud or "
+                    + "FFXIVClientStructs update fixes it. Nothing is wrong with your screens "
+                    + "or your configuration.");
+            }
+
+            return null;
+        }
+    }
+
+    private bool loggedCameraFailure;
+
+    private const string CameraUnavailable =
+        "The game's camera cannot be read, so DesCast cannot work out where a screen is on "
+        + "your display. A game patch has moved a signature; this needs a Dalamud update, not "
+        + "a change here.";
+
     public CameraState? GetCamera()
     {
-        var mgr = FFXIVClientStructs.FFXIV.Client.Game.Control.CameraManager.Instance();
+        var mgr = Cameras();
         if (mgr == null) return null;
 
         var active = mgr->GetActiveCamera();
@@ -178,6 +210,36 @@ public sealed unsafe class GameView : IDisposable
         if (!Matrix4x4.Invert(viewProj, out var inv)) return null;
 
         return new CameraState(viewProj, inv, rc->Origin);
+    }
+
+    public bool TryGetGizmoMatrices(out Matrix4x4 view, out Matrix4x4 proj)
+    {
+        view = Matrix4x4.Identity;
+        proj = Matrix4x4.Identity;
+
+        var mgr = Cameras();
+        if (mgr == null) return false;
+
+        var active = mgr->GetActiveCamera();
+        if (active == null) return false;
+
+        RenderCamera* rc = active->CameraBase.SceneCamera.RenderCamera;
+        if (rc == null) return false;
+
+        view = rc->ViewMatrix;
+        view.M14 = 0f;
+        view.M24 = 0f;
+        view.M34 = 0f;
+        view.M44 = 1f;
+
+        proj = rc->ProjectionMatrix;
+        var near = MathF.Max(rc->NearPlane, 0.05f);
+        var far = MathF.Max(rc->FarPlane, near + 100f);
+        proj.M33 = far / (near - far);
+        proj.M43 = (near * far) / (near - far);
+        proj.M34 = -1f;
+        proj.M44 = 0f;
+        return true;
     }
 
     public readonly record struct HouseLocation(
@@ -203,9 +265,42 @@ public sealed unsafe class GameView : IDisposable
         }
     }
 
+    private HousingManager* Housing()
+    {
+        if (!Dormancy.Awake) return null;
+
+        try
+        {
+            return HousingManager.Instance();
+        }
+        catch (Exception ex)
+        {
+
+            Error = HousingUnavailable;
+            if (!loggedHousingFailure)
+            {
+                loggedHousingFailure = true;
+                Plugin.Log.Error(
+                    "[view] HousingManager is unavailable, so no screen will be found in any "
+                    + $"house: {ex.GetType().Name}: {ex.Message}. ⚠ This is a game signature "
+                    + "that moved — a Dalamud or FFXIVClientStructs update fixes it. Nothing "
+                    + "is wrong with your screens or your configuration.");
+            }
+
+            return null;
+        }
+    }
+
+    private bool loggedHousingFailure;
+
+    private const string HousingUnavailable =
+        "The game's housing manager cannot be read, so DesCast cannot tell which house you "
+        + "are in. A game patch has moved a signature; this needs a Dalamud update, not a "
+        + "change here.";
+
     public HouseLocation? GetLocation()
     {
-        var hm = HousingManager.Instance();
+        var hm = Housing();
         if (hm == null || !hm->IsInside()) return null;
 
         var id = hm->GetCurrentIndoorHouseId();
@@ -218,8 +313,14 @@ public sealed unsafe class GameView : IDisposable
 
     public bool CanPlaceHere()
     {
-        var hm = HousingManager.Instance();
+        var hm = Housing();
         return hm != null && hm->IsInside() && hm->HasHousePermissions();
+    }
+
+    public bool InTheOpen()
+    {
+        var hm = Housing();
+        return hm != null && !hm->IsInside();
     }
 
     public void Dispose()

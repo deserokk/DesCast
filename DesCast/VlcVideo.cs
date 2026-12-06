@@ -1,0 +1,1131 @@
+﻿using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Threading;
+using LibVLCSharp.Shared;
+using Vortice.Direct3D11;
+using Vortice.DXGI;
+using MapFlags = Vortice.Direct3D11.MapFlags;
+
+namespace DesCast;
+
+internal sealed class VlcVideo : IDisposable, ICastPlayer
+{
+
+    private static LibVLC? shared;
+
+    private static readonly object SharedLock = new();
+
+    private sealed class Repeat
+    {
+        public int Count;
+        public readonly Stopwatch Since = Stopwatch.StartNew();
+    }
+
+    private static readonly Dictionary<string, Repeat> spam = new();
+
+    private static readonly object SpamLock = new();
+
+    private static readonly TimeSpan SpamWindow = TimeSpan.FromSeconds(60);
+
+    public static string? Prepare(string nativeDirectory, Action<string> log)
+    {
+        lock (SharedLock)
+        {
+            if (shared is not null) return null;
+
+            try
+            {
+
+                Core.Initialize(nativeDirectory);
+
+                var instance = new LibVLC(
+
+                    "--vout=none",
+
+                    "--no-video-title-show",
+
+                    "--http-reconnect");
+
+                instance.Log += (_, e) =>
+                {
+                    if (e.Level < LogLevel.Error) return;
+
+                    var line = MediaFetch.Scrub($"[{e.Module}] {e.Message}");
+
+                    int burst;
+                    lock (SpamLock)
+                    {
+                        if (!spam.TryGetValue(line, out var seen))
+                            seen = spam[line] = new Repeat();
+
+                        seen.Count++;
+                        if (seen.Count > 1 && seen.Since.Elapsed < SpamWindow) return;
+
+                        burst = seen.Count;
+                        seen.Count = 0;
+                        seen.Since.Restart();
+                    }
+
+                    log("vlc: " + line + (burst > 1 ? $"  (x{burst} in the last minute)" : string.Empty));
+                };
+
+                shared = instance;
+                log($"vlc: LibVLC {instance.Version} loaded from our own folder");
+                return null;
+            }
+            catch (Exception ex)
+            {
+
+                log("vlc: LibVLC would not load: " + ex);
+                return "LibVLC would not load — type /descast deps to check the install";
+            }
+        }
+    }
+
+    public static void Shutdown()
+    {
+        lock (SharedLock)
+        {
+            try { shared?.Dispose(); } catch { }
+            shared = null;
+        }
+    }
+
+    private readonly GameView game;
+    private readonly Action<string> log;
+
+    private readonly MediaPlayer.LibVLCVideoFormatCb formatCb;
+
+    private readonly MediaPlayer.LibVLCVideoLockCb lockCb;
+    private readonly MediaPlayer.LibVLCVideoDisplayCb displayCb;
+    private readonly MediaPlayer.LibVLCVideoCleanupCb cleanupCb;
+
+    private MediaPlayer? player;
+    private Media? media;
+
+    private bool audioOnly;
+
+    public bool AudioOnly => audioOnly;
+
+    private const float SpatialRampSeconds = 0.200f;
+
+    private const double UnaimedGraceMs = 250.0;
+
+    private float spatialGain;
+
+    private bool spatialPrimed;
+
+    private float spatialMuffle;
+
+    private float spatialDull;
+
+    private float aimGain;
+    private float aimMuffle;
+    private float aimDull;
+
+    private float aimUserGain = 1f;
+
+    private float loudnessTrimDb;
+
+    private float appliedTrimDb;
+
+    private bool spatialAimed;
+
+    private int appliedVolume = -1;
+
+    private Equalizer? eq;
+
+    private float[]? bandHz;
+
+    private float[]? appliedAmps;
+
+    private bool eqInstalled;
+
+    private float appliedPreampDb = float.NaN;
+
+    private long audioStartedAt;
+    private bool rampArrivalLogged;
+    private int volumeWrites;
+    private int spatialTicks;
+
+    private const double TraceIntervalMs = 50.0;
+
+    private const int TraceSamples = 40;
+
+    private int traceTaken;
+    private long traceDueAt;
+
+    private long lastSpatialTicks;
+
+    private bool spatialSilenced;
+
+    private readonly object swap = new();
+
+    private nint decodeBuffer;
+
+    private nint readyBuffer;
+
+    private int bufferBytes;
+
+    private uint pitch;
+
+    private uint lines;
+
+    private int codedWidth;
+
+    private int codedHeight;
+
+    private volatile int displayWidth;
+
+    private volatile int displayHeight;
+
+    private long frameCounter;
+
+    private long uploadedCounter;
+
+    private int readyWidth, readyHeight;
+
+    private uint readyPitch;
+
+    private volatile bool stopping;
+    private bool disposed;
+
+    private ID3D11Texture2D? texture;
+    private ID3D11ShaderResourceView? srv;
+    private int texWidth, texHeight;
+
+    private readonly Stopwatch since = Stopwatch.StartNew();
+
+    private volatile bool heardSomething;
+
+    private long firstFrameAtMs = -1;
+    private volatile bool endReached;
+    private volatile string? error;
+
+    public VlcVideo(GameView game, Action<string> log)
+    {
+        this.game = game;
+        this.log = log;
+
+        formatCb = VideoFormat;
+        lockCb = Lock;
+        displayCb = Display;
+        cleanupCb = VideoCleanup;
+    }
+
+    public int Width
+    {
+        get
+        {
+            var d = displayWidth;
+            if (d > 0) return d;
+            lock (swap) return codedWidth;
+        }
+    }
+
+    public int Height
+    {
+        get
+        {
+            var d = displayHeight;
+            if (d > 0) return d;
+            lock (swap) return codedHeight;
+        }
+    }
+
+    public float Aspect
+    {
+        get
+        {
+            var w = Width;
+            var h = Height;
+            return h > 0 ? (float)w / h : 0f;
+        }
+    }
+
+    public string? Error => error;
+
+    public bool Running
+    {
+        get
+        {
+            if (stopping || endReached || error is not null) return false;
+            var p = player;
+            if (p is null) return false;
+
+            return p.State is VLCState.Opening or VLCState.Buffering
+                or VLCState.Playing or VLCState.Paused;
+        }
+    }
+
+    public bool Finished => endReached;
+
+    public long FramesShown => Interlocked.Read(ref frameCounter);
+
+    public bool EverPlayed => audioOnly
+        ? heardSomething || PresentedSeconds > 0.001
+        : Interlocked.Read(ref frameCounter) > 0;
+
+    public TimeSpan Elapsed => since.Elapsed;
+
+    public double PresentedSeconds
+    {
+        get
+        {
+            try { return player is { } p && p.Time > 0 ? p.Time / 1000.0 : 0.0; }
+            catch { return 0.0; }
+        }
+    }
+
+    public double LengthSeconds
+    {
+        get
+        {
+            try { return player is { } p && p.Length > 0 ? p.Length / 1000.0 : 0.0; }
+            catch { return 0.0; }
+        }
+    }
+
+    private static readonly TimeSpan FirstFrameDeadline = TimeSpan.FromSeconds(45);
+
+    public string? WatchdogFailure()
+    {
+
+        if (audioOnly)
+        {
+            if (heardSomething || PresentedSeconds > 0.001) { heardSomething = true; return null; }
+            if (since.Elapsed < FirstFrameDeadline) return null;
+            return $"no first frame after {FirstFrameDeadline.TotalSeconds:F0}s";
+        }
+
+        if (Interlocked.Read(ref frameCounter) > 0) return null;
+        if (since.Elapsed < FirstFrameDeadline) return null;
+        return $"no first frame after {FirstFrameDeadline.TotalSeconds:F0}s";
+    }
+
+    private static readonly TimeSpan StallWindow = TimeSpan.FromSeconds(30);
+
+    private const double StallRatio = 0.25;
+
+    private double stallFromPosition = -1;
+    private readonly Stopwatch stallClock = Stopwatch.StartNew();
+
+    public string? StallFailure()
+    {
+        var p = player;
+        if (p is null || stopping || disposed) return null;
+
+        if (p.State != VLCState.Playing)
+        {
+            stallFromPosition = -1;
+            stallClock.Restart();
+            return null;
+        }
+
+        var now = PresentedSeconds;
+
+        if (stallFromPosition < 0)
+        {
+            stallFromPosition = now;
+            stallClock.Restart();
+            return null;
+        }
+
+        if (stallClock.Elapsed < StallWindow) return null;
+
+        var gained = now - stallFromPosition;
+        var ratio = gained / stallClock.Elapsed.TotalSeconds;
+
+        stallFromPosition = now;
+        stallClock.Restart();
+
+        if (ratio >= StallRatio) return null;
+
+        return $"playback stalled at {now:F0}s — only {gained:F1}s of video in "
+             + $"{StallWindow.TotalSeconds:F0}s of real time";
+    }
+
+    private long beatFrames;
+    private readonly Stopwatch beatClock = Stopwatch.StartNew();
+
+    private long firstBeatMem;
+
+    public string Heartbeat()
+    {
+        var shown = Interlocked.Read(ref frameCounter);
+        var sinceLast = beatClock.Elapsed.TotalSeconds;
+        var delta = shown - beatFrames;
+        beatFrames = shown;
+        beatClock.Restart();
+
+        var fps = sinceLast > 0.01 ? delta / sinceLast : 0.0;
+        var pos = TimeSpan.FromSeconds(PresentedSeconds);
+
+        var state = "gone";
+        var lost = -1;
+        var lostAudio = -1;
+        var disc = -1;
+        var bitrate = 0.0;
+
+        try
+        {
+            var p = player;
+            if (p is not null)
+            {
+                state = p.State.ToString().ToLowerInvariant();
+
+                var stats = p.Media?.Statistics;
+                if (stats is { } s)
+                {
+                    lost = s.LostPictures;
+                    lostAudio = s.LostAudioBuffers;
+                    disc = s.DemuxDiscontinuity;
+                    bitrate = s.InputBitrate * 8.0 / 1000.0;
+                }
+            }
+        }
+        catch { }
+
+        var mem = 0L;
+        try { mem = Process.GetCurrentProcess().WorkingSet64 / (1024 * 1024); } catch { }
+
+        if (firstBeatMem == 0) firstBeatMem = mem;
+        var grown = mem - firstBeatMem;
+
+        return audioOnly
+            ? $"beat {pos:hh\\:mm\\:ss} {state} audio-only"
+              + (lostAudio >= 0 ? $" audio-lost={lostAudio} disc={disc}" : string.Empty)
+              + (bitrate > 0.01 ? $" in={bitrate:F0}kbps" : string.Empty)
+              + $" mem={mem}MB ({grown:+#;-#;0}MB since the first beat)"
+            : $"beat {pos:hh\\:mm\\:ss} {state} {fps:F2}fps shown={shown}"
+              + (lost >= 0 ? $" lost={lost} audio-lost={lostAudio} disc={disc}" : string.Empty)
+              + (bitrate > 0.01 ? $" in={bitrate:F0}kbps" : string.Empty)
+              + $" mem={mem}MB ({grown:+#;-#;0}MB since the first beat)";
+    }
+
+    public bool Start(string mediaPath, bool isUrl, string? audioSlaveUrl,
+                      IReadOnlyDictionary<string, string>? headers, int volumePercent,
+                      bool audioOnly = false, double startAtSeconds = 0)
+    {
+        LibVLC instance;
+        lock (SharedLock)
+        {
+            if (shared is null)
+            {
+                error = "LibVLC is not loaded";
+                return false;
+            }
+
+            instance = shared;
+        }
+
+        this.audioOnly = audioOnly;
+
+        try
+        {
+            media = new Media(instance, mediaPath,
+                isUrl ? FromType.FromLocation : FromType.FromPath);
+
+            if (isUrl)
+            {
+
+                media.AddOption(":network-caching=3000");
+                media.AddOption(":clock-jitter=0");
+
+                if (headers is { Count: > 0 })
+                    foreach (var kv in headers)
+                        if (string.Equals(kv.Key, "User-Agent", StringComparison.OrdinalIgnoreCase))
+                            media.AddOption(":http-user-agent=" + kv.Value);
+
+                if (audioSlaveUrl is { Length: > 0 })
+                    media.AddOption(":input-slave=" + audioSlaveUrl);
+            }
+            else
+            {
+
+                media.AddOption(":file-caching=3000");
+            }
+
+            log($"vlc: handing over {(isUrl ? MediaResolver.Redact(mediaPath) : System.IO.Path.GetFileName(mediaPath))}"
+                + $" ({(isUrl ? "url" : "local file")})");
+
+            media.AddOption(":avcodec-hw=none");
+
+            if (audioOnly)
+            {
+                media.AddOption(":no-video");
+
+                if (startAtSeconds > 0.001)
+                    media.AddOption(":start-time="
+                        + startAtSeconds.ToString("0.000", CultureInfo.InvariantCulture));
+            }
+
+            player = new MediaPlayer(instance);
+
+            if (!audioOnly)
+            {
+
+                player.SetVideoFormatCallbacks(formatCb, cleanupCb);
+                player.SetVideoCallbacks(lockCb, null, displayCb);
+            }
+
+            player.EndReached += (_, _) =>
+            {
+                log("vlc: the media reached its end");
+                endReached = true;
+            };
+
+            player.Opening += (_, _) => log("vlc: opening");
+            player.Playing += (_, _) => log("vlc: playing");
+            player.Stopped += (_, _) => log("vlc: stopped");
+            player.Buffering += (_, e) =>
+            {
+                if (e.Cache >= 100f) log("vlc: buffered");
+            };
+
+            player.EncounteredError += (_, _) =>
+            {
+
+                error ??= "VLC could not play it";
+            };
+
+            player.Volume = Math.Clamp(volumePercent, 0, 100);
+
+            InstallEqualizer(player);
+
+            player.Media = media;
+            audioStartedAt = Stopwatch.GetTimestamp();
+
+            var accepted = player.Play();
+            log($"vlc: Play() returned {accepted}");
+
+            if (!accepted)
+            {
+                error = "VLC refused to start playing it";
+                return false;
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = "could not start the video: " + ex.Message;
+            log("vlc: start failed: " + ex);
+            return false;
+        }
+    }
+
+    private static uint Align32(uint v) => v % 32 == 0 ? v : (v / 32 + 1) * 32;
+
+    private uint VideoFormat(ref nint opaque, nint chroma, ref uint width, ref uint height,
+                             ref uint pitches, ref uint linesOut)
+    {
+        lock (swap)
+        {
+            if (disposed) return 0;
+
+            var rv32 = System.Text.Encoding.ASCII.GetBytes("RV32");
+            Marshal.Copy(rv32, 0, chroma, 4);
+
+            codedWidth = (int)width;
+            codedHeight = (int)height;
+
+            pitch = Align32(width * 4);
+            lines = Align32(height);
+
+            pitches = pitch;
+            linesOut = lines;
+
+            var needed = (int)(pitch * lines);
+            if (needed != bufferBytes)
+            {
+                FreeBuffersLocked();
+
+                try
+                {
+                    decodeBuffer = Marshal.AllocHGlobal(needed);
+                    readyBuffer = Marshal.AllocHGlobal(needed);
+                    bufferBytes = needed;
+                }
+                catch (Exception ex)
+                {
+                    error = "could not allocate a frame buffer: " + ex.Message;
+                    FreeBuffersLocked();
+                    return 0;
+                }
+
+                Zero(decodeBuffer, needed);
+                Zero(readyBuffer, needed);
+            }
+
+            readyWidth = 0;
+            readyHeight = 0;
+
+            log($"vlc: decoder gives {codedWidth}x{codedHeight}, buffer {pitch / 4}x{lines} "
+                + $"({needed / 1024} KB)");
+
+            return 1;
+        }
+    }
+
+    private nint Lock(nint opaque, nint planes)
+    {
+        lock (swap)
+        {
+            if (!disposed && decodeBuffer != 0) Marshal.WriteIntPtr(planes, decodeBuffer);
+        }
+
+        return 0;
+    }
+
+    private void Display(nint opaque, nint picture)
+    {
+        lock (swap)
+        {
+            if (disposed || stopping) return;
+            if (decodeBuffer == 0 || readyBuffer == 0) return;
+
+            (decodeBuffer, readyBuffer) = (readyBuffer, decodeBuffer);
+
+            readyWidth = codedWidth;
+            readyHeight = codedHeight;
+            readyPitch = pitch;
+
+            Interlocked.Increment(ref frameCounter);
+
+            if (firstFrameAtMs < 0)
+            {
+                firstFrameAtMs = since.ElapsedMilliseconds;
+                log($"vlc: first frame after {firstFrameAtMs} ms");
+            }
+        }
+    }
+
+    private void VideoCleanup(ref nint opaque)
+    {
+    }
+
+    public nint PumpOnRenderThread()
+    {
+
+        if (audioOnly) return 0;
+
+        if (stopping) return 0;
+        if (game.Device is not { } dev || game.Context is not { } ctx) return 0;
+
+        RefreshDisplaySize();
+
+        lock (swap)
+        {
+            if (disposed) return 0;
+
+            if (Interlocked.Read(ref frameCounter) == uploadedCounter)
+                return uploadedCounter > 0 ? Handle : 0;
+
+            if (readyBuffer == 0 || readyWidth <= 0 || readyHeight <= 0)
+                return uploadedCounter > 0 ? Handle : 0;
+
+            var dw = displayWidth;
+            var dh = displayHeight;
+            var cropWidth = dw > 0 ? Math.Min(dw, readyWidth) : readyWidth;
+            var cropHeight = dh > 0 ? Math.Min(dh, readyHeight) : readyHeight;
+
+            if (cropWidth <= 0 || cropHeight <= 0)
+                return uploadedCounter > 0 ? Handle : 0;
+
+            if (texture is null || texWidth != cropWidth || texHeight != cropHeight)
+            {
+                if (!CreateTextureLocked(dev, cropWidth, cropHeight))
+                    return uploadedCounter > 0 ? Handle : 0;
+            }
+
+            unsafe
+            {
+
+                var map = ctx.Map(texture!, 0u, MapMode.WriteDiscard, MapFlags.None);
+                try
+                {
+                    var src = (byte*)readyBuffer;
+                    var rowBytes = cropWidth * 4;
+                    var srcPitch = (int)readyPitch;
+                    var dst = (byte*)map.DataPointer;
+                    var dstPitch = (int)map.RowPitch;
+
+                    for (var y = 0; y < cropHeight; y++)
+                        Buffer.MemoryCopy(src + (long)y * srcPitch, dst + (long)y * dstPitch,
+                                          rowBytes, rowBytes);
+                }
+                finally
+                {
+                    ctx.Unmap(texture!, 0u);
+                }
+            }
+
+            uploadedCounter = Interlocked.Read(ref frameCounter);
+            return Handle;
+        }
+    }
+
+    private void RefreshDisplaySize()
+    {
+        if (displayWidth > 0 && displayHeight > 0) return;
+
+        try
+        {
+            if (player is not { } p) return;
+
+            uint w = 0, h = 0;
+            if (!p.Size(0, ref w, ref h)) return;
+            if (w == 0 || h == 0) return;
+
+            displayWidth = (int)w;
+            displayHeight = (int)h;
+
+            int cw, ch;
+            lock (swap)
+            {
+                cw = codedWidth;
+                ch = codedHeight;
+            }
+
+            log($"vlc: display size {w}x{h}"
+                + (cw != (int)w || ch != (int)h
+                    ? $" — cropping the decoder's {cw}x{ch} down to it"
+                    : " — the decoder agreed"));
+        }
+        catch
+        {
+
+        }
+    }
+
+    private nint Handle => srv?.NativePointer ?? 0;
+
+    private bool CreateTextureLocked(ID3D11Device dev, int w, int h)
+    {
+        try
+        {
+            srv?.Dispose();
+            srv = null;
+            texture?.Dispose();
+            texture = null;
+
+            texture = dev.CreateTexture2D(new Texture2DDescription
+            {
+                Width = (uint)w,
+                Height = (uint)h,
+                MipLevels = 1,
+                ArraySize = 1,
+                Format = Format.B8G8R8A8_UNorm,
+                SampleDescription = new SampleDescription(1, 0),
+                Usage = ResourceUsage.Dynamic,
+                BindFlags = BindFlags.ShaderResource,
+
+                CPUAccessFlags = CpuAccessFlags.Write,
+                MiscFlags = ResourceOptionFlags.None,
+            });
+
+            srv = dev.CreateShaderResourceView(texture);
+            texWidth = w;
+            texHeight = h;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error ??= "could not make a texture for the video: " + ex.Message;
+            srv?.Dispose();
+            srv = null;
+            texture?.Dispose();
+            texture = null;
+            texWidth = texHeight = 0;
+            return false;
+        }
+    }
+
+    public void SetWatched(bool watched)
+    {
+        if (stopping) return;
+        var p = player;
+        if (p is null) return;
+
+        try
+        {
+            p.Mute = !watched;
+
+            if (!watched)
+            {
+                if (p.State == VLCState.Playing) p.SetPause(true);
+            }
+            else if (p.State == VLCState.Paused)
+            {
+                p.SetPause(false);
+            }
+        }
+        catch
+        {
+
+        }
+    }
+
+    public bool SeekSeconds(double seconds)
+    {
+        if (stopping) return false;
+        var p = player;
+        if (p is null) return false;
+
+        try
+        {
+            if (!p.IsSeekable) return false;
+            p.Time = (long)Math.Max(0, seconds * 1000.0);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private const float MuffleMaxCutDb = 20f;
+
+    private const float MuffleCornerHz = 600f;
+
+    private const float MuffleFullHz = 3000f;
+
+    private const float DullMaxCutDb = 6f;
+
+    private const float DullFromHz = 2000f;
+
+    private const float AmpEpsilonDb = 0.25f;
+
+    private const int BaselineVolume = 100;
+
+    private const float MuteGain = 1e-3f;
+
+    private const float EqualizerUnityPreampDb = 12.041f;
+
+    private const float PreampFloorDb = -20f - EqualizerUnityPreampDb;
+
+    public void AimSpatial(float gain, float muffle, float dull, float userGain)
+    {
+        if (!spatialAimed)
+        {
+            spatialAimed = true;
+            aimGain = gain;
+            aimMuffle = muffle;
+            aimDull = dull;
+            aimUserGain = userGain;
+            return;
+        }
+
+        if (gain > aimGain) aimGain = gain;
+        if (muffle < aimMuffle) aimMuffle = muffle;
+        if (dull < aimDull) aimDull = dull;
+
+        if (userGain > aimUserGain) aimUserGain = userGain;
+    }
+
+    public void SetLoudnessTrimDb(float db)
+        => loudnessTrimDb = float.IsFinite(db) ? Math.Clamp(db, -20f, 0f) : 0f;
+
+    public void TickSpatial()
+    {
+        if (stopping || spatialSilenced) return;
+        var p = player;
+        if (p is null) return;
+
+        var now = Stopwatch.GetTimestamp();
+        var dt = lastSpatialTicks == 0
+            ? 1f / 60f
+            : (float)((now - lastSpatialTicks) / (double)Stopwatch.Frequency);
+        lastSpatialTicks = now;
+
+        if (dt > 0.25f) dt = 0.25f;
+
+        var step = dt / SpatialRampSeconds;
+
+        var spatialAimedThisTick = spatialAimed;
+        var targetGain = spatialAimedThisTick ? aimGain : 0f;
+        var targetMuffle = spatialAimedThisTick ? aimMuffle : spatialMuffle;
+        var targetDull = spatialAimedThisTick ? aimDull : spatialDull;
+        spatialAimed = false;
+
+        spatialTicks++;
+
+        if (!spatialPrimed && !spatialAimedThisTick)
+        {
+            var waitedMs = (now - audioStartedAt) * 1000.0 / Stopwatch.Frequency;
+            if (waitedMs < UnaimedGraceMs) return;
+
+            spatialPrimed = true;
+        }
+
+        if (!spatialPrimed && spatialAimedThisTick)
+        {
+            spatialPrimed = true;
+            spatialGain = targetGain;
+            spatialMuffle = targetMuffle;
+            spatialDull = targetDull;
+            appliedTrimDb = loudnessTrimDb;
+        }
+        else
+        {
+            spatialGain = Approach(spatialGain, targetGain, step);
+            spatialMuffle = Approach(spatialMuffle, targetMuffle, step);
+            spatialDull = Approach(spatialDull, targetDull, step);
+
+            appliedTrimDb = Approach(appliedTrimDb, loudnessTrimDb, step * 20f);
+        }
+
+        try
+        {
+
+            var roomDb = spatialGain <= 1e-5f ? -120f : 20f * MathF.Log10(spatialGain);
+
+            var userGain = aimUserGain;
+            var baseline = userGain <= MuteGain
+                ? 0
+                : Math.Clamp((int)MathF.Ceiling(BaselineVolume * userGain), 1, BaselineVolume);
+
+            var userRemainderDb = baseline <= 0
+                ? 0f
+                : 20f * MathF.Log10(userGain)
+                  - 20f * MathF.Log10(baseline / (float)BaselineVolume);
+
+            var db = roomDb + userRemainderDb + appliedTrimDb;
+
+            var preampDb = eqInstalled
+                ? Math.Clamp(db + EqualizerUnityPreampDb, PreampFloorDb + EqualizerUnityPreampDb, 20f)
+                : 0f;
+
+            var carriedDb = eqInstalled ? preampDb - EqualizerUnityPreampDb : 0f;
+            var residualDb = db - carriedDb;
+
+            var volume = baseline <= 0
+                ? 0
+                : residualDb >= -0.01f
+                    ? baseline
+                    : (int)MathF.Round(baseline * MathF.Pow(10f, residualDb / 20f));
+
+            if (volume != appliedVolume)
+            {
+                appliedVolume = volume;
+                p.Volume = volume;
+                volumeWrites++;
+            }
+
+            ApplyEqualizer(p, preampDb);
+
+            if (traceTaken < TraceSamples)
+            {
+                var at = Stopwatch.GetTimestamp();
+                if (traceDueAt == 0 || at >= traceDueAt)
+                {
+                    traceDueAt = at + (long)(TraceIntervalMs * Stopwatch.Frequency / 1000.0);
+                    traceTaken++;
+                    var sinceMs = (at - audioStartedAt) * 1000.0 / Stopwatch.Frequency;
+                    var traceDb = spatialGain <= 1e-5f ? -120f : 20f * MathF.Log10(spatialGain);
+                    log($"vlc trace +{sinceMs:0} ms: gain {spatialGain:0.0000} ({traceDb:0.00} dB)"
+                        + $", muffle {spatialMuffle:0.000}, preamp {appliedPreampDb:0.00} dB abs"
+                        + $" ({appliedPreampDb - EqualizerUnityPreampDb:0.00} rel)"
+                        + $", Volume {appliedVolume}, baseline {baseline}"
+                        + $", trim {appliedTrimDb:0.00}/{loudnessTrimDb:0.00} dB"
+                        + $", eq {(eqInstalled ? "in" : "OUT")}, primed {spatialPrimed}");
+                }
+            }
+
+            if (!rampArrivalLogged && spatialGain >= targetGain - 0.001f && targetGain > 0.05f)
+            {
+                rampArrivalLogged = true;
+                var ms = (Stopwatch.GetTimestamp() - audioStartedAt) * 1000.0 / Stopwatch.Frequency;
+                log($"vlc: audio reached its target gain {spatialGain:0.000} at +{ms:0} ms after Play()"
+                    + $"; eq {(eqInstalled ? "in-chain from Start" : "UNAVAILABLE")}"
+                    + $", {volumeWrites} volume writes, {spatialTicks} ticks");
+            }
+        }
+        catch
+        {
+
+        }
+    }
+
+    private static float Approach(float current, float target, float maxStep)
+    {
+        var delta = target - current;
+        if (MathF.Abs(delta) <= maxStep) return target;
+        return current + MathF.Sign(delta) * maxStep;
+    }
+
+    private void InstallEqualizer(MediaPlayer p)
+    {
+        try
+        {
+            eq ??= new Equalizer();
+            var count = (int)eq.BandCount;
+            bandHz = new float[count];
+            appliedAmps = new float[count];
+            for (var i = 0; i < count; i++)
+            {
+                bandHz[i] = eq.BandFrequency((uint)i);
+                eq.SetAmp(0f, (uint)i);
+            }
+
+            eq.SetPreamp(EqualizerUnityPreampDb);
+            appliedPreampDb = EqualizerUnityPreampDb;
+
+            eqInstalled = p.SetEqualizer(eq);
+            log($"vlc: equaliser installed before play: {eqInstalled} ({count} bands)");
+        }
+        catch (Exception ex)
+        {
+
+            eqInstalled = false;
+            log("vlc: equaliser unavailable, so distance uses volume only: " + ex.Message);
+        }
+    }
+
+    private void ApplyEqualizer(MediaPlayer p, float preampDb)
+    {
+
+        if (!eqInstalled || eq is null || bandHz is null || appliedAmps is null) return;
+
+        var changed = false;
+
+        if (MathF.Abs(preampDb - appliedPreampDb) >= AmpEpsilonDb)
+        {
+            appliedPreampDb = preampDb;
+            eq.SetPreamp(preampDb);
+            changed = true;
+        }
+
+        for (var i = 0; i < bandHz.Length; i++)
+        {
+            var want = BandCutDb(bandHz[i], spatialMuffle, spatialDull);
+            if (MathF.Abs(want - appliedAmps[i]) < AmpEpsilonDb) continue;
+            appliedAmps[i] = want;
+            eq.SetAmp(want, (uint)i);
+            changed = true;
+        }
+
+        if (changed) p.SetEqualizer(eq);
+    }
+
+    internal static float BandCutDb(float hz, float muffle, float dull)
+    {
+        var wall = Weight(hz, MuffleCornerHz, MuffleFullHz) * muffle * MuffleMaxCutDb;
+        var air = Weight(hz, DullFromHz, 16000f) * dull * DullMaxCutDb;
+        return -MathF.Min(wall + air, 20f);
+    }
+
+    private static float Weight(float hz, float from, float to)
+    {
+        if (hz <= from) return 0f;
+        if (hz >= to) return 1f;
+        return MathF.Log2(hz / from) / MathF.Log2(to / from);
+    }
+
+    public string DescribeSpatial()
+    {
+        var db = spatialGain <= 0.0001f ? "-inf" : (20f * MathF.Log10(spatialGain)).ToString("0.0", CultureInfo.InvariantCulture);
+
+        var pre = float.IsNaN(appliedPreampDb)
+            ? "--"
+            : (appliedPreampDb - EqualizerUnityPreampDb).ToString("0.0", CultureInfo.InvariantCulture);
+        var muted = player?.Mute == true;
+
+        return $"gain {spatialGain:0.000} ({db} dB) = preamp {pre} dB + vol {appliedVolume}"
+             + $"; local {VolumeControl.Percent}%"
+             + $"; muffle {spatialMuffle:0.00} dull {spatialDull:0.00}"
+             + $" eq {(eqInstalled ? "in-chain" : "pending")}{(muted ? " MUTED" : string.Empty)}";
+    }
+
+    public void StopAudio()
+    {
+
+        spatialSilenced = true;
+
+        try
+        {
+            if (player is { } p)
+            {
+                p.Mute = true;
+                p.Volume = 0;
+                appliedVolume = 0;
+            }
+        }
+        catch { }
+    }
+
+    public string Describe()
+    {
+        var state = error is not null ? "failed" : endReached ? "finished"
+            : Running ? "playing" : "stopped";
+
+        var position = $"at {PresentedSeconds.ToString("F1", CultureInfo.InvariantCulture)}s of "
+                     + $"content in {Elapsed.TotalSeconds.ToString("F0", CultureInfo.InvariantCulture)}s "
+                     + "elapsed";
+
+        if (audioOnly) return $"music {state}, {position}"
+                            + (error is not null ? $" — {error}" : string.Empty);
+
+        return $"{Width}x{Height} {state}, {FramesShown} frames shown, {position}"
+               + (error is not null ? $" — {error}" : string.Empty);
+    }
+
+    public void Dispose()
+    {
+
+        StopAudio();
+
+        stopping = true;
+
+        var p = player;
+        player = null;
+
+        if (p is not null)
+        {
+            try
+            {
+
+                p.Stop();
+            }
+            catch { }
+
+            try { p.Dispose(); } catch { }
+        }
+
+        try { media?.Dispose(); } catch { }
+        media = null;
+
+        try { eq?.Dispose(); } catch { }
+        eq = null;
+
+        lock (swap)
+        {
+            disposed = true;
+
+            srv?.Dispose();
+            srv = null;
+            texture?.Dispose();
+            texture = null;
+            texWidth = texHeight = 0;
+
+            FreeBuffersLocked();
+        }
+
+    }
+
+    private void FreeBuffersLocked()
+    {
+        if (decodeBuffer != 0) { Marshal.FreeHGlobal(decodeBuffer); decodeBuffer = 0; }
+        if (readyBuffer != 0) { Marshal.FreeHGlobal(readyBuffer); readyBuffer = 0; }
+        bufferBytes = 0;
+        readyWidth = 0;
+        readyHeight = 0;
+    }
+
+    private static unsafe void Zero(nint buffer, int bytes)
+        => new Span<byte>((void*)buffer, bytes).Clear();
+}

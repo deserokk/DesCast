@@ -1,68 +1,184 @@
-using System;
+﻿using System;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface;
 using Dalamud.Interface.Windowing;
+using DesCast.UI;
 
 namespace DesCast;
 
 public sealed class SettingsWindow : Window
 {
     private readonly Plugin plugin;
+    private readonly Chrome.WindowScaler scaler = new(new Vector2(640, 420), new Vector2(720, 540), new Vector2(1100, 1200));
     private Section section = Section.General;
+    private string restoreBuffer = string.Empty;
+    private bool startOverOpen;
+    private float? pendingScale;
+    private DateTimeOffset copiedAt = DateTimeOffset.MinValue;
+    private string copiedWhat = string.Empty;
 
     private enum Section
     {
         General,
         Interface,
-        Company,
-        Storage,
-        Trouble,
+        Sound,
+        Server,
+        Diagnostics,
     }
 
-    private static readonly (Section Id, string Label)[] Sections =
+    private static readonly (Section Id, string NavId, FontAwesomeIcon Icon, string Label)[] Sections =
     {
-        (Section.General,   "General"),
-        (Section.Interface, "Interface"),
-        (Section.Company,   "Company"),
-        (Section.Storage,   "Storage"),
-        (Section.Trouble,   "Something looks wrong"),
+        (Section.General,     "nav_0", FontAwesomeIcon.SlidersH,    "General"),
+        (Section.Interface,   "nav_1", FontAwesomeIcon.Palette,     "Interface"),
+        (Section.Sound,       "nav_2", FontAwesomeIcon.VolumeUp,    "Sound"),
+        (Section.Server,      "nav_3", FontAwesomeIcon.Server,      "Server & Privacy"),
+        (Section.Diagnostics, "nav_4", FontAwesomeIcon.Stethoscope, "Diagnostics"),
     };
 
+    private static readonly int[] EdgeValues = { 0, 4096, 2048, 1536, 1024 };
+    private static readonly string[] EdgeLabels =
+    {
+        "Original",
+        "Very High (~35 MB)",
+        "High (~9 MB)",
+        "Medium (~5 MB)",
+        "Low (~2 MB)",
+    };
+
+    private static readonly string[] SwatchIds = CreateSwatchIds();
+
+    private static string[] CreateSwatchIds()
+    {
+        var ids = new string[Neon.Presets.Length];
+        for (var i = 0; i < ids.Length; i++)
+            ids[i] = $"sw_{i}";
+        return ids;
+    }
+
     public SettingsWindow(Plugin plugin)
-        : base("DesCast settings##descast-settings")
+        : base("DesCast Settings##descast-settings")
     {
         this.plugin = plugin;
-        SizeConstraints = new WindowSizeConstraints
-        {
-            MinimumSize = new Vector2(560, 360),
-            MaximumSize = new Vector2(1100, 1200),
-        };
+        RespectCloseHotkey = true;
+        Flags = ImGuiWindowFlags.NoTitleBar
+              | ImGuiWindowFlags.NoCollapse
+              | ImGuiWindowFlags.NoBackground
+              | ImGuiWindowFlags.NoScrollbar
+              | ImGuiWindowFlags.NoScrollWithMouse;
     }
+
+    internal void ShowTrouble() => section = Section.Diagnostics;
+
+    public override void PreDraw()
+    {
+        Neon.Push();
+        scaler.PreDraw();
+    }
+
+    public override void PostDraw() => Neon.Pop();
 
     public override void Draw()
     {
+        using var surface = Chrome.PushSurface();
+        var pos = ImGui.GetWindowPos();
+        var size = ImGui.GetWindowSize();
+        scaler.Record(size);
+        Chrome.PaintShell(pos, size);
 
-        ImGui.BeginChild("nav", new Vector2(170f, 0f), true);
+        var draw = ImGui.GetWindowDrawList();
+        var railW = Chrome.RailWidth;
+        var stroke = MathF.Max(1f, Chrome.Scale);
 
-        foreach (var (id, label) in Sections)
+        draw.AddRectFilled(
+            pos + new Vector2(stroke, stroke),
+            new Vector2(pos.X + railW, pos.Y + size.Y - stroke),
+            Neon.U(Neon.Panel),
+            MathF.Max(0f, Chrome.WindowRounding - stroke),
+            ImDrawFlags.RoundCornersLeft);
+        draw.AddRectFilled(
+            new Vector2(pos.X + railW, pos.Y + stroke),
+            new Vector2(pos.X + railW + stroke, pos.Y + size.Y - stroke),
+            Neon.U(Neon.Edge));
+
+        ImGui.SetCursorPos(Vector2.Zero);
+        var railOpen = ImGui.BeginChild(
+            "##rail",
+            new Vector2(railW, size.Y),
+            false,
+            ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse);
+        if (railOpen)
         {
-            if (ImGui.Selectable(label, section == id)) section = id;
-        }
+            var pad = Chrome.Pad;
+            var railPadX = pad * 0.75f;
+            var railRowW = railW - railPadX * 2f;
+            var y = pos.Y + pad;
 
+            using (Chrome.PushTitleFont())
+            {
+                Chrome.TrackedCaps(new Vector2(pos.X + pad, y), "DESCAST", Neon.Accent, tracking: 0.08f);
+                y += ImGui.GetTextLineHeight() + 2f * Chrome.Scale;
+            }
+
+            using (Chrome.PushLabelFont())
+            {
+                Chrome.TrackedCaps(new Vector2(pos.X + pad, y), "SETTINGS", Neon.Dim, tracking: 0.12f);
+                y += ImGui.GetTextLineHeight() + 10f * Chrome.Scale;
+            }
+
+            Chrome.Rule(new Vector2(pos.X + railPadX, y), railRowW);
+            ImGui.SetCursorScreenPos(new Vector2(pos.X + railPadX, y + 10f * Chrome.Scale));
+
+            foreach (var (id, navId, icon, label) in Sections)
+            {
+                ImGui.SetCursorPosX(railPadX);
+                if (Chrome.NavRow(navId, icon, label, section == id, railRowW))
+                    section = id;
+            }
+        }
         ImGui.EndChild();
 
-        ImGui.SameLine();
-        ImGui.BeginChild("content", new Vector2(0f, 0f), false);
+        var padR = Chrome.Pad;
+        var rightLocalX = railW + stroke;
+        var rightW = MathF.Max(100f, size.X - rightLocalX);
+        var headerH = Chrome.HeaderHeight;
+        var rightPos = new Vector2(pos.X + rightLocalX, pos.Y);
 
-        switch (section)
+        var activeLabel = Sections[(int)section].Label;
+        using (Chrome.PushTitleFont())
         {
-            case Section.General: DrawGeneral(); break;
-            case Section.Interface: DrawInterface(); break;
-            case Section.Company: DrawCompany(); break;
-            case Section.Storage: DrawStorage(); break;
-            case Section.Trouble: DrawTrouble(); break;
+            var titleSize = ImGui.CalcTextSize(activeLabel);
+            var titleY = pos.Y + (headerH - titleSize.Y) * 0.5f;
+            draw.AddText(new Vector2(rightPos.X + padR, titleY), Neon.U(Neon.Body), activeLabel);
         }
 
+        var btnBox = Chrome.HeaderButtonBox;
+        var closeLocalX = size.X - padR - btnBox;
+        var closeLocalY = MathF.Round((headerH - btnBox) * 0.5f);
+        ImGui.SetCursorPos(new Vector2(closeLocalX, closeLocalY));
+        if (Chrome.IconPill("##win_close", FontAwesomeIcon.Times, btnBox, Neon.Accent, subtle: true))
+            IsOpen = false;
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Close");
+
+        Chrome.Rule(new Vector2(rightPos.X + padR, pos.Y + headerH), rightW - padR * 2f);
+
+        ImGui.SetCursorPos(new Vector2(rightLocalX + padR, headerH + padR * 0.75f));
+        var contentOpen = ImGui.BeginChild(
+            "##content",
+            new Vector2(MathF.Max(60f, rightW - padR * 2f), MathF.Max(60f, size.Y - headerH - padR * 1.5f)),
+            false);
+        if (contentOpen)
+        {
+            switch (section)
+            {
+                case Section.General: DrawGeneral(); break;
+                case Section.Interface: DrawInterface(); break;
+                case Section.Sound: DrawSound(); break;
+                case Section.Server: DrawServer(); break;
+                case Section.Diagnostics: DrawDiagnostics(); break;
+            }
+        }
         ImGui.EndChild();
     }
 
@@ -70,200 +186,458 @@ public sealed class SettingsWindow : Window
     {
         var cfg = plugin.Config;
 
-        Heading("General");
-
-        var enabled = cfg.Enabled;
-        if (ImGui.Checkbox("Screens are on", ref enabled)) { cfg.Enabled = enabled; cfg.Save(); }
-
+        Chrome.BeginCard();
+        Chrome.SectionLabel("Screens");
         ImGui.Spacing();
 
-        var edges = new[] { 0, 4096, 2048, 1536, 1024 };
-        var edgeLabels = new[]
+        var enabled = cfg.Enabled;
+        if (ToggleRow("##enabled", "Enable DesCast", ref enabled, "Master switch for all screens and audio."))
         {
-            "Original size (whatever the file is)",
-            "Very high — about 35 MB a picture",
-            "High — about 9 MB a picture",
-            "Medium — about 5 MB a picture",
-            "Low — about 2 MB a picture",
-        };
+            cfg.Enabled = enabled;
+            cfg.Save();
+        }
 
-        var edgeIndex = Array.IndexOf(edges, cfg.MaxImageEdge);
+        var avoidUi = cfg.AvoidGameUi;
+        if (ToggleRow("##avoidui", "Avoid Game UI", ref avoidUi, "Keep screens from drawing over hotbars and chat."))
+        {
+            cfg.AvoidGameUi = avoidUi;
+            cfg.Save();
+        }
+
+        ImGui.Spacing();
+        ImGui.TextUnformatted("Image Quality");
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Maximum image resolution in VRAM.");
+
+        var edgeIndex = Array.IndexOf(EdgeValues, cfg.MaxImageEdge);
         if (edgeIndex < 0) edgeIndex = 3;
 
-        ImGui.SetNextItemWidth(300f);
-        if (ImGui.Combo("Picture detail", ref edgeIndex, edgeLabels, edgeLabels.Length))
+        ImGui.SetNextItemWidth(MathF.Min(260f * Chrome.Scale, Chrome.CardInnerWidth));
+        if (ImGui.Combo("##img-quality", ref edgeIndex, EdgeLabels, EdgeLabels.Length))
         {
-            cfg.MaxImageEdge = edges[edgeIndex];
+            cfg.MaxImageEdge = EdgeValues[edgeIndex];
             cfg.Save();
             plugin.ForgetAllContent();
         }
-
-        ImGui.TextWrapped(
-            "The file format makes no difference to what a picture costs. A JPEG and a PNG " +
-            "of the same photograph are identical once decoded — compression is undone before " +
-            "the graphics card sees them. Size is the only lever.");
+        Chrome.EndCard();
     }
 
     private void DrawInterface()
     {
         var cfg = plugin.Config;
 
-        Heading("Interface");
+        Chrome.BeginCard();
+        Chrome.SectionLabel("Theme & Scale");
+        ImGui.Spacing();
 
-        var avoidUi = cfg.AvoidGameUi;
-        if (ImGui.Checkbox("Never cover my hotbars and chat", ref avoidUi))
+        Chrome.SectionLabel("Accent Colour");
+        var swatchSize = 26f * Chrome.Scale;
+        var swatchGap = 8f * Chrome.Scale;
+        for (var i = 0; i < Neon.Presets.Length; i++)
         {
-            cfg.AvoidGameUi = avoidUi;
+            var (name, rgb) = Neon.Presets[i];
+            if (i > 0) ImGui.SameLine(0f, swatchGap);
+            if (Chrome.ColorSwatch(SwatchIds[i], rgb, cfg.UiAccentRgb == rgb, swatchSize))
+            {
+                cfg.UiAccentRgb = rgb;
+                cfg.Save();
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip(name);
+        }
+
+        ImGui.Spacing();
+        ImGui.TextUnformatted("UI Scale");
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Scales all DesCast windows, remote, buttons, and text. World screens are unaffected. Applied on release.");
+
+        var scale = pendingScale ?? Math.Clamp(cfg.UiScale, 0.70f, 2.00f);
+        ImGui.SetNextItemWidth(MathF.Min(240f * Chrome.Scale, Chrome.CardInnerWidth));
+        if (ImGui.SliderFloat("##ui-scale", ref scale, 0.70f, 2.00f, "%.2f x"))
+            pendingScale = scale;
+
+        if (ImGui.IsItemDeactivatedAfterEdit())
+        {
+            cfg.UiScale = Math.Clamp(pendingScale ?? scale, 0.70f, 2.00f);
+            cfg.Save();
+            pendingScale = null;
+        }
+        else if (pendingScale.HasValue && !ImGui.IsItemActive())
+        {
+            pendingScale = null;
+        }
+
+        if (MathF.Abs(cfg.UiScale - 1f) > 0.01f)
+        {
+            ImGui.SameLine(0f, 8f * Chrome.Scale);
+            if (Chrome.NeonButton("Reset##ui-scale-rst", Neon.Dim))
+            {
+                cfg.UiScale = 1f;
+                cfg.Save();
+                pendingScale = null;
+            }
+        }
+        Chrome.EndCard();
+
+        Chrome.BeginCard();
+        Chrome.SectionLabel("Quick Buttons & Keybind");
+        ImGui.Spacing();
+
+        var hint = cfg.ScreenHint;
+        if (ToggleRow("##hint", "Show Screen & Radio Buttons", ref hint, "Show quick-open buttons near screens and radios."))
+        {
+            cfg.ScreenHint = hint;
             cfg.Save();
         }
 
-        ImGui.TextWrapped(
-            "Stops screens drawing over the game's own interface. It works from each panel's " +
-            "rectangle, so it takes a slightly larger bite out of a picture than the buttons " +
-            "strictly occupy.");
+        if (cfg.ScreenHint)
+        {
+            var unlocked = !cfg.HintLocked;
+            if (ToggleRow("##unlock", "Unlock Buttons to Move", ref unlocked))
+            {
+                cfg.HintLocked = !unlocked;
+                cfg.Save();
+            }
+
+            if (unlocked)
+                ImGui.TextDisabled("Drag either button, then lock them again.");
+
+            if (Chrome.NeonButton("Reset Positions", Neon.Accent))
+            {
+                cfg.RemoteButtonFx = -1f;
+                cfg.RemoteButtonFy = -1f;
+                cfg.NoteButtonFx = -1f;
+                cfg.NoteButtonFy = -1f;
+                cfg.Save();
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Reset both quick buttons to their default positions.");
+        }
+
+        ImGui.Spacing();
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted("Open Remote");
+        ImGui.SameLine(MathF.Max(140f * Chrome.TextScale, ImGui.CalcTextSize("Open Remote").X + 18f * Chrome.Scale));
+        if (KeybindPicker.Draw("descast-remote-key", cfg.RemoteKey))
+            cfg.Save();
+        Chrome.EndCard();
     }
 
-    private void DrawCompany()
+    private void DrawSound()
     {
         var cfg = plugin.Config;
 
-        Heading("Company");
+        Chrome.BeginCard();
+        Chrome.SectionLabel("Volume");
+        ImGui.Spacing();
 
-        var admin = cfg.AdminMode;
-        if (ImGui.Checkbox("I look after my company's rooms", ref admin))
+        var filled = VolumeControl.Segments;
+        var total = VolumeControl.SegmentCount;
+        var readout = VolumeControl.Aimed is { } aimed
+            ? $"{aimed.Name} — {aimed.Percent}%"
+            : $"Default — {VolumeControl.Percent}%";
+
+        ImGui.TextUnformatted(readout);
+        ImGui.SameLine(0f, 12f * Chrome.Scale);
+        ImGui.TextDisabled(new string('|', filled) + new string('.', total - filled));
+
+        ImGui.Spacing();
+        var labelCol = MathF.Max(120f * Chrome.TextScale, ImGui.CalcTextSize("Volume Down").X + 18f * Chrome.Scale);
+
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted("Volume Up");
+        ImGui.SameLine(labelCol);
+        if (KeybindPicker.Draw("descast-vol-up", cfg.VolumeUpKey))
+            cfg.Save();
+
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted("Volume Down");
+        ImGui.SameLine(labelCol);
+        if (KeybindPicker.Draw("descast-vol-down", cfg.VolumeDownKey))
+            cfg.Save();
+
+        if (cfg.VolumeUpKey.IsBound || cfg.VolumeDownKey.IsBound)
         {
-            cfg.AdminMode = admin;
+            ImGui.Spacing();
+            ImGui.TextUnformatted("Hold Repeat");
+            var seconds = Math.Max(50, cfg.VolumeUpKey.RepeatMs) / 1000f;
+            ImGui.SetNextItemWidth(MathF.Min(220f * Chrome.Scale, Chrome.CardInnerWidth));
+            if (ImGui.SliderFloat("##vol-repeat", ref seconds, 0.05f, 1f, "%.2f s"))
+            {
+                var ms = (int)Math.Round(seconds * 1000f);
+                cfg.VolumeUpKey.RepeatMs = ms;
+                cfg.VolumeDownKey.RepeatMs = ms;
+            }
+            if (ImGui.IsItemDeactivatedAfterEdit())
+                cfg.Save();
+        }
+        Chrome.EndCard();
+    }
+
+    private void DrawServer()
+    {
+        var cfg = plugin.Config;
+        var relay = plugin.Relay;
+
+        Chrome.BeginCard();
+        Chrome.SectionLabel("Server Connection");
+        ImGui.Spacing();
+
+        ImGui.TextUnformatted("Server URL");
+        ImGui.SetNextItemWidth(MathF.Min(360f * Chrome.Scale, Chrome.CardInnerWidth));
+        var url = cfg.RelayUrl;
+        if (ImGui.InputTextWithHint("##relay-url", "https://...", ref url, 256))
+        {
+            cfg.RelayUrl = url;
             cfg.Save();
         }
 
-        ImGui.TextWrapped(
-            "Turn this on if you are the officer who publishes the company's room list. " +
-            "It is off for everybody else because they never need it.");
-
-        if (!admin) return;
+        DrawPlaintextWarning();
 
         ImGui.Spacing();
-        ImGui.Separator();
-        ImGui.Spacing();
-
-        ImGui.TextWrapped(
-            "List each member's own room code here. They keep editing theirs; you only own " +
-            "who is on the list. Removing someone is deleting a line and republishing.");
-
-        ImGui.Spacing();
-
-        var removeAt = -1;
-        for (var i = 0; i < cfg.BuilderEntries.Count; i++)
+        var (statusLabel, statusColour) = relay.State switch
         {
-            ImGui.PushID(2000 + i);
-            var entry = cfg.BuilderEntries[i];
-            ImGui.SetNextItemWidth(220f);
-            if (ImGui.InputTextWithHint("##be", "room code", ref entry, 512))
-            {
-                cfg.BuilderEntries[i] = Plugin.CollapseToCode(entry);
-                cfg.Save();
-            }
-            ImGui.SameLine();
-            if (ImGui.SmallButton("Remove")) removeAt = i;
-            ImGui.PopID();
+            RelayClient.Status.Live => ("Connected", Neon.Green),
+            RelayClient.Status.Connecting => ("Connecting…", Neon.Amber),
+            RelayClient.Status.Retrying => ("Reconnecting…", Neon.Amber),
+            RelayClient.Status.Refused => ("Identity refused", Neon.Red),
+            _ => ("Disconnected", Neon.Dim),
+        };
+
+        var dotPos = ImGui.GetCursorScreenPos();
+        var lineH = ImGui.GetTextLineHeight();
+        var dotR = 4f * Chrome.Scale;
+        ImGui.GetWindowDrawList().AddCircleFilled(
+            new Vector2(dotPos.X + dotR, dotPos.Y + lineH * 0.5f),
+            dotR,
+            Neon.U(statusColour));
+        ImGui.Dummy(new Vector2(dotR * 2f, lineH));
+        ImGui.SameLine(0f, 8f * Chrome.Scale);
+        ImGui.TextColored(statusColour, statusLabel);
+
+        if (relay.ClockMeasuredUtc is not null)
+        {
+            var cached = relay.ClockFromCache ? " (cached)" : string.Empty;
+            ImGui.TextUnformatted(
+                $"Clock offset {relay.ClockOffsetMs:+0;-0;0} ms (~{relay.RoundTripMs / 2} ms accuracy){cached}");
         }
 
-        if (removeAt >= 0) { cfg.BuilderEntries.RemoveAt(removeAt); cfg.Save(); }
-
-        if (ImGui.Button("Add a room")) { cfg.BuilderEntries.Add(string.Empty); cfg.Save(); }
-
-        if (cfg.BuilderEntries.Count > 0)
+        var joined = plugin.RelayRoomForHere;
+        if (joined.Length == 0)
         {
-            ImGui.SameLine();
-            if (ImGui.Button("Copy the list"))
-                ImGui.SetClipboardText(plugin.BuildCompanyManifest(cfg.BuilderEntries));
-
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip(
-                    "Paste this into the file your company board points at.\n\n" +
-                    "It contains codes, not copies — so a member changing their own room\n" +
-                    "shows up for everyone without you touching this again.");
-        }
-    }
-
-    private void DrawStorage()
-    {
-        Heading("Storage");
-
-        var mem = plugin.ContentMemory;
-        if (mem.Bytes > 0)
-        {
-            var mb = mem.Bytes / (1024.0 * 1024.0);
-            var what = mem.Animations > 0
-                ? $"{Ui.Count(mem.Images, "image")} and {Ui.Count(mem.Animations, "GIF")}"
-                : Ui.Count(mem.Images, "image");
-
-            if (mem.Bytes >= Plugin.MemoryWarnBytes)
-            {
-                ImGui.TextColored(new Vector4(1f, 0.75f, 0.35f, 1f),
-                    $"In video memory: {mb:N0} MB — {what}");
-                ImGui.TextWrapped("That is a lot to ask of a guest on weaker hardware.");
-            }
-            else
-            {
-                ImGui.Text($"In video memory: {mb:N0} MB — {what}");
-            }
-
-            ImGui.TextDisabled("Released a couple of minutes after you leave a room.");
+            ImGui.TextDisabled("Room: none");
         }
         else
         {
-            ImGui.TextDisabled("Nothing loaded right now.");
+            var roomLabel = cfg.NameFor(joined);
+            if (roomLabel.Length == 0)
+                foreach (var r in plugin.Rooms.Rooms)
+                    if (r.Id == joined && r.Name.Length > 0) { roomLabel = r.Name; break; }
+
+            ImGui.TextDisabled("Room: " + (roomLabel.Length > 0 ? roomLabel : joined));
+        }
+
+        ImGui.TextDisabled($"{relay.EventsReceived} in · {relay.EventsPublished} out");
+        if (relay.PublishRetries > 0 || relay.PublishesDropped > 0)
+            ImGui.TextDisabled($"{relay.PublishRetries} retried · {relay.PublishesDropped} dropped");
+
+        if (relay.LastError is { } err)
+        {
+            ImGui.Spacing();
+            Ui.ErrorText(err);
         }
 
         ImGui.Spacing();
+        if (Chrome.NeonButton("Test Ping", Neon.Accent))
+            relay.Publish("ping");
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Sends one test ping to everyone connected to the current room.");
+        Chrome.EndCard();
 
-        var cache = Plugin.Cache.Size();
-        ImGui.Text(cache.Files > 0
-            ? $"Saved downloads: {cache.Bytes / (1024.0 * 1024.0):N0} MB — {Ui.Count(cache.Files, "file")}"
-            : "Saved downloads: nothing yet");
+        Chrome.BeginCard();
+        Chrome.SectionLabel("Identity & Privacy");
+        ImGui.Spacing();
+        DrawIdentity();
+        Chrome.EndCard();
+    }
 
-        ImGui.TextDisabled("Kept so a picture is never downloaded twice.");
+    private void DrawPlaintextWarning()
+    {
+        var url = plugin.Config.RelayUrl.Trim();
+        if (url.Length == 0 || !LooksPlaintextAndRemote(url)) return;
 
-        if (cache.Files > 0)
+        ImGui.Spacing();
+        Ui.ErrorText("Unencrypted http:// address sends your recovery key in plaintext. Use https:// over the internet.");
+    }
+
+    private static bool LooksPlaintextAndRemote(string url)
+    {
+        if (!url.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) return false;
+
+        var rest = url.Substring("http://".Length);
+        var cut = rest.IndexOfAny(new[] { '/', ':', '?' });
+        var host = (cut < 0 ? rest : rest.Substring(0, cut)).Trim().ToLowerInvariant();
+        if (host.Length == 0) return false;
+
+        if (host == "localhost" || host.StartsWith("127.") || host == "::1") return false;
+        if (host.EndsWith(".local") || !host.Contains('.')) return false;
+        if (host.StartsWith("10.") || host.StartsWith("192.168.")) return false;
+
+        if (host.StartsWith("172."))
         {
-            if (ImGui.Button("Clear saved downloads")) Plugin.Cache.Clear();
+            var parts = host.Split('.');
+            if (parts.Length > 1 && int.TryParse(parts[1], out var second)
+                && second >= 16 && second <= 31) return false;
+        }
+
+        return true;
+    }
+
+    private void DrawIdentity()
+    {
+        var cfg = plugin.Config;
+        var id = plugin.Identity;
+
+        if (!id.Have)
+        {
+            ImGui.TextDisabled(id.Busy ? "Registering sharing ID…" : "No sharing ID yet");
+
+            if (id.Message is { } waiting)
+            {
+                if (id.MessageIsError) Ui.ErrorText(waiting);
+                else ImGui.TextDisabled(waiting);
+            }
+
+            if (!id.Busy && id.MessageIsError && cfg.RelayUrl.Trim().Length > 0)
+            {
+                ImGui.Spacing();
+                if (Chrome.NeonButton("Retry", Neon.Accent))
+                    id.RetryNow(cfg.RelayUrl);
+            }
+
+            DrawRestoreBox();
+        }
+        else
+        {
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextUnformatted("Sharing ID:");
+            ImGui.SameLine(0f, 8f * Chrome.Scale);
+            ImGui.TextColored(Neon.Accent, id.Uid);
+            ImGui.SameLine(0f, 10f * Chrome.Scale);
+            if (Chrome.NeonButton("Copy##uid", Neon.Accent))
+            {
+                ImGui.SetClipboardText(id.Uid);
+                Copied("Sharing ID");
+            }
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Costs nothing but downloading them again.");
+                ImGui.SetTooltip("Copy your anonymous sharing ID.");
+            DrawCopiedNote();
+
+            ImGui.TextDisabled("Anonymous ID — safe to share with friends so they can whitelist you.");
+
+            if (id.FreshToken is { } fresh && !cfg.RelaySecretAcknowledged)
+            {
+                ImGui.Spacing();
+                Ui.ErrorText("Save this recovery key now. It is shown once and cannot be recovered if lost.");
+
+                ImGui.SetNextItemWidth(MathF.Min(420f * Chrome.Scale, Chrome.CardInnerWidth));
+                var shown = fresh;
+                ImGui.InputText("##fresh-token", ref shown, 160, ImGuiInputTextFlags.ReadOnly);
+
+                if (Chrome.NeonButton("Copy Key", Neon.Accent))
+                {
+                    ImGui.SetClipboardText(fresh);
+                    Copied("Recovery key");
+                }
+                DrawCopiedNote();
+                ImGui.SameLine();
+                if (Chrome.NeonButton("I've Saved It", Neon.Green, primary: true))
+                {
+                    id.Acknowledge();
+                    startOverOpen = false;
+                }
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Hides the key from screen while keeping it saved locally.");
+            }
+            else if (id.Message is { } msg)
+            {
+                if (id.MessageIsError) Ui.ErrorText(msg);
+                else ImGui.TextDisabled(msg);
+            }
+
+            DrawRestoreBox();
+
+            if (plugin.Relay.State == RelayClient.Status.Refused)
+            {
+                ImGui.Spacing();
+                if (!startOverOpen)
+                {
+                    if (Chrome.NeonButton("Start Over", Neon.Red))
+                        startOverOpen = true;
+                    if (ImGui.IsItemHovered())
+                        ImGui.SetTooltip("Only if restoring your saved recovery key failed.");
+                }
+                else
+                {
+                    Ui.ErrorText(
+                        "Starting over creates a new sharing ID and abandons your old rooms and whitelists. " +
+                        "This cannot be undone.");
+                    if (Chrome.NeonButton("Confirm New Identity", Neon.Red, primary: true))
+                    {
+                        plugin.Identity.StartOverDeliberately(cfg.RelayUrl);
+                        startOverOpen = false;
+                    }
+                    ImGui.SameLine();
+                    if (Chrome.NeonButton("Cancel##startover", Neon.Accent))
+                        startOverOpen = false;
+                }
+            }
         }
     }
 
-    private void DrawTrouble()
+    private void DrawRestoreBox()
+    {
+        var cfg = plugin.Config;
+        var id = plugin.Identity;
+
+        ImGui.Spacing();
+        if (ImGui.TreeNode("Restore Recovery Key"))
+        {
+            ImGui.TextDisabled("Paste a saved recovery key to restore an existing identity.");
+            ImGui.SetNextItemWidth(MathF.Min(420f * Chrome.Scale, Chrome.CardInnerWidth));
+            ImGui.InputTextWithHint("##restore", "Paste recovery key...", ref restoreBuffer, 160);
+
+            var blank = restoreBuffer.Trim().Length == 0;
+            if (Chrome.NeonButton("Use This Identity", Neon.Accent, disabled: blank || id.Busy))
+            {
+                id.Restore(cfg.RelayUrl, restoreBuffer);
+                restoreBuffer = string.Empty;
+            }
+
+            ImGui.TreePop();
+        }
+    }
+
+    private void DrawDiagnostics()
     {
         var cfg = plugin.Config;
 
-        Heading("Something looks wrong");
-
-        ImGui.TextWrapped("A screen you placed is nowhere to be seen:");
+        Chrome.BeginCard();
+        Chrome.SectionLabel("Troubleshooting");
         ImGui.Spacing();
 
         var noOcclude = cfg.DisableOcclusion;
-        if (ImGui.Checkbox("Show screens through walls and people", ref noOcclude))
+        if (ToggleRow("##noocclude", "Show Screens Through Walls", ref noOcclude, "Bypass depth occlusion to locate hidden screens."))
         {
             cfg.DisableOcclusion = noOcclude;
             cfg.Save();
         }
 
-        ImGui.TextWrapped(
-            "If it appears with this on and vanishes with it off, the panel is exactly where " +
-            "you put it and something is standing in front of it.");
-
         ImGui.Spacing();
-        ImGui.Separator();
-        ImGui.Spacing();
-
-        ImGui.TextWrapped("Pictures are not appearing or look out of date:");
-        ImGui.Spacing();
-
-        if (ImGui.Button("Check for new pictures now"))
+        if (Chrome.NeonButton("Refresh All", Neon.Accent))
         {
             plugin.Albums.RefreshNow();
-            plugin.Manifest.RefreshNow();
+            plugin.Rooms.RefreshNow();
             plugin.ForgetAllContent();
         }
         if (ImGui.IsItemHovered())
@@ -280,12 +654,179 @@ public sealed class SettingsWindow : Window
             ImGui.Spacing();
             Ui.ErrorText(rerr);
         }
+        Chrome.EndCard();
+
+        Chrome.BeginCard();
+        Chrome.SectionLabel("Storage");
+        ImGui.Spacing();
+
+        var mem = plugin.ContentMemory;
+        if (mem.Bytes > 0)
+        {
+            var mb = mem.Bytes / (1024.0 * 1024.0);
+            var what = mem.Animations > 0
+                ? $"{Ui.Count(mem.Images, "image")}, {Ui.Count(mem.Animations, "GIF")}"
+                : Ui.Count(mem.Images, "image");
+
+            if (mem.Bytes >= Plugin.MemoryWarnBytes)
+            {
+                ImGui.TextColored(Neon.Amber, $"VRAM: {mb:N0} MB ({what}) — high");
+                ImGui.TextDisabled("High video memory usage for guests on weaker hardware.");
+            }
+            else
+            {
+                ImGui.TextUnformatted($"VRAM: {mb:N0} MB ({what})");
+            }
+        }
+        else
+        {
+            ImGui.TextDisabled("VRAM: nothing loaded");
+        }
+
+        var cache = Plugin.Cache.Size();
+        ImGui.TextUnformatted(cache.Files > 0
+            ? $"Disk Cache: {cache.Bytes / (1024.0 * 1024.0):N0} MB ({Ui.Count(cache.Files, "file")})"
+            : "Disk Cache: empty");
+
+        if (cache.Files > 0)
+        {
+            ImGui.Spacing();
+            if (Chrome.NeonButton("Clear Cache", Neon.Accent))
+                Plugin.Cache.Clear();
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Deletes cached downloads; images will re-download if needed.");
+        }
+        Chrome.EndCard();
+
+        Chrome.BeginCard();
+        Chrome.SectionLabel("Log Export");
+        ImGui.Spacing();
+        DrawLogUpload();
+        Chrome.EndCard();
     }
 
-    private static void Heading(string text)
+    private void DrawLogUpload()
     {
-        ImGui.TextColored(new Vector4(0.6f, 0.8f, 1f, 1f), text);
-        ImGui.Separator();
-        ImGui.Spacing();
+        var cfg = plugin.Config;
+        var bytes = LogUpload.ReadyBytes;
+
+        if (bytes == 0)
+        {
+            if (Chrome.NeonButton("Prepare Log", Neon.Accent))
+                LogUpload.Build(cfg, plugin.ConfigDirectory);
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Same as /descast log. Nothing is sent until you confirm.");
+
+            ImGui.SameLine();
+            if (Chrome.NeonButton("Open Folder", Neon.Accent))
+                Ui.OpenLink(plugin.ConfigDirectory);
+
+            ImGui.Spacing();
+            ImGui.TextDisabled("Builds a local preview first. Excludes Windows username, character names, housing plot/ward, and URLs.");
+        }
+        else
+        {
+            ImGui.TextUnformatted($"Ready ({bytes / 1024} KB). Includes:");
+            foreach (var line in LogUpload.Describes())
+            {
+                ImGui.Bullet();
+                ImGui.TextUnformatted(line);
+            }
+
+            ImGui.TextDisabled("Privacy: no Windows username, no character names, no housing plot/ward, scrubbed URLs.");
+            ImGui.Spacing();
+
+            var logOpen = ImGui.BeginChild(
+                "descast-log-head",
+                new Vector2(-1f, 180f * Chrome.Scale),
+                true,
+                ImGuiWindowFlags.HorizontalScrollbar);
+            if (logOpen)
+            {
+                foreach (var line in LogUpload.Head.Split('\n'))
+                    ImGui.TextUnformatted(line.Length == 0 ? " " : line);
+                if (LogUpload.HiddenLines > 0)
+                {
+                    ImGui.Spacing();
+                    ImGui.TextDisabled($"... {LogUpload.HiddenLines} more lines. Use Open Preview to inspect all.");
+                }
+            }
+            ImGui.EndChild();
+
+            ImGui.Spacing();
+
+            if (LogUpload.PreviewPath is { Length: > 0 } preview)
+            {
+                if (Chrome.NeonButton("Open Preview", Neon.Accent))
+                    Ui.OpenLink(preview);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Opens the exact scrubbed file that will be sent.");
+                ImGui.SameLine();
+            }
+
+            if (Chrome.NeonButton("Open Folder", Neon.Accent))
+                Ui.OpenLink(plugin.ConfigDirectory);
+
+            ImGui.Spacing();
+
+            var ready = cfg.RelayUrl.Trim().Length > 0 && cfg.RelayToken.Trim().Length > 0;
+            if (Chrome.NeonButton(LogUpload.Busy ? "Sending…" : "Send Log", Neon.Green, primary: true, disabled: !ready || LogUpload.Busy))
+                LogUpload.Send(cfg);
+            if (!ready && !LogUpload.Busy)
+            {
+                ImGui.SameLine();
+                ImGui.TextDisabled("(Server URL & ID required)");
+            }
+
+            ImGui.SameLine();
+            if (Chrome.NeonButton("Copy", Neon.Accent))
+            {
+                ImGui.SetClipboardText(LogUpload.Ready ?? string.Empty);
+                Copied("Log");
+            }
+            DrawCopiedNote();
+
+            ImGui.SameLine();
+            if (Chrome.NeonButton("Discard", Neon.Red))
+                LogUpload.Forget();
+
+            if (LogUpload.Message.Length > 0)
+            {
+                ImGui.Spacing();
+                if (LogUpload.MessageIsError) Ui.ErrorText(LogUpload.Message);
+                else ImGui.TextUnformatted(LogUpload.Message);
+            }
+        }
+    }
+
+    private static bool ToggleRow(string id, string label, ref bool value, string? tooltip = null)
+    {
+        var changed = Chrome.Toggle(id, ref value);
+        if (tooltip is not null && ImGui.IsItemHovered())
+            ImGui.SetTooltip(tooltip);
+
+        ImGui.SameLine(0f, 10f * Chrome.Scale);
+        var lineH = MathF.Max(20f * Chrome.TextScale, ImGui.GetTextLineHeight());
+        var offsetY = (lineH - ImGui.GetTextLineHeight()) * 0.5f;
+        if (offsetY > 0.5f)
+            ImGui.SetCursorPosY(ImGui.GetCursorPosY() + offsetY);
+        ImGui.TextUnformatted(label);
+        if (tooltip is not null && ImGui.IsItemHovered())
+            ImGui.SetTooltip(tooltip);
+
+        return changed;
+    }
+
+    private void Copied(string what)
+    {
+        copiedAt = DateTimeOffset.UtcNow;
+        copiedWhat = what;
+    }
+
+    private void DrawCopiedNote()
+    {
+        if (DateTimeOffset.UtcNow - copiedAt > TimeSpan.FromSeconds(2)) return;
+        ImGui.SameLine();
+        ImGui.TextColored(Neon.Green, $"{copiedWhat} copied");
     }
 }

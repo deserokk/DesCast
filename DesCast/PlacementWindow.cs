@@ -1,444 +1,722 @@
 ﻿using System;
-using System.Linq;
+using System.Collections.Generic;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
-using Dalamud.Interface.Components;
 using Dalamud.Interface.Windowing;
+using DesCast.UI;
 
 namespace DesCast;
 
 public sealed class PlacementWindow : Window
 {
     private readonly Plugin plugin;
+    private readonly Chrome.WindowScaler scaler = new(new Vector2(390, 320), new Vector2(430, 520), new Vector2(720, 1100));
+
     private DateTimeOffset copiedAt = DateTimeOffset.MinValue;
-    private string copiedWhat = string.Empty;
+    private string copiedMessage = string.Empty;
 
-    private bool addingRoom;
-    private int newRoomKind;
-    private string newRoomCode = string.Empty;
-
-    private string addBuffer = string.Empty;
+    private string urlBuffer = string.Empty;
+    private string lastConfigUrl = string.Empty;
 
     private string renaming = string.Empty;
     private string renameBuffer = string.Empty;
+
+    private bool focusRename;
+
+    private string expanded = string.Empty;
+    private string grantBuffer = string.Empty;
+    private string confirmDelete = string.Empty;
+
+    private bool sharing;
+    private string shareName = string.Empty;
+    private int shareVisibility;
+
+    private static readonly string[] VisibilityLabels =
+    {
+        "Private",
+        "Public",
+        "Whitelist",
+    };
+
+    private static readonly RoomVisibility[] VisibilityValues =
+    {
+        RoomVisibility.Private,
+        RoomVisibility.Public,
+        RoomVisibility.Whitelist,
+    };
+
+    private static readonly string[] NameSuggestions =
+    {
+        "My Home",
+        "Private Chambers",
+        "Apartment",
+        "Venue",
+    };
 
     public PlacementWindow(Plugin plugin)
         : base("DesCast##descast-main")
     {
         this.plugin = plugin;
-        SizeConstraints = new WindowSizeConstraints
-        {
-            MinimumSize = new Vector2(360, 300),
-            MaximumSize = new Vector2(800, 1200),
-        };
+        RespectCloseHotkey = true;
+        Flags = ImGuiWindowFlags.NoTitleBar
+              | ImGuiWindowFlags.NoCollapse
+              | ImGuiWindowFlags.NoBackground
+              | ImGuiWindowFlags.NoScrollbar
+              | ImGuiWindowFlags.NoScrollWithMouse;
+
+        lastConfigUrl = plugin.Config.RelayUrl;
+        urlBuffer = lastConfigUrl;
     }
+
+    public override void PreDraw()
+    {
+        Neon.Push();
+        scaler.PreDraw();
+    }
+
+    public override void PostDraw() => Neon.Pop();
 
     public override void Draw()
     {
-        var cfg = plugin.Config;
+        using var surface = Chrome.PushSurface();
+        var pos = ImGui.GetWindowPos();
+        var size = ImGui.GetWindowSize();
+        scaler.Record(size);
+        Chrome.PaintShell(pos, size);
 
-        DrawFeaturedCode();
-        DrawMyRooms();
-        ImGui.Spacing();
-        DrawRoomList();
-
-        ImGui.Spacing();
-        ImGui.Separator();
-        DrawFooter();
-    }
-
-    private void DrawFeaturedCode()
-    {
-        var cfg = plugin.Config;
-
-        if (cfg.CompanyBoardUrls.Count == 0)
-        {
-            ImGui.PushStyleColor(ImGuiCol.Text, new Vector4(0.65f, 0.8f, 1f, 1f));
-            ImGui.TextWrapped(cfg.CompanyBoardSeenAt is null
-                ? "Your company's rooms arrive next time you log in."
-                : "Your company has not put a room code on its board yet.");
-            ImGui.PopStyleColor();
-
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip(cfg.CompanyBoardSeenAt is null
-                    ? "The game announces the company board in chat when you log in, and it\n" +
-                      "is read from there. Opening your Free Company window once also does it."
-                    : "An officer can add a line to the company board like:\n\n    Screens: 0GzA4vpc");
-            return;
-        }
-
-        foreach (var code in cfg.CompanyBoardUrls)
-        {
-            var label = cfg.NameFor(code);
-            if (label.Length == 0) label = "Your company";
-
-            Centred(label, 1.55f, TitleColour);
-            if (Centred(code, 1.25f, CodeColour, asButton: true))
-            {
-                ImGui.SetClipboardText(code);
-                Copied("code");
-            }
-
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip(
-                    "Click to copy.\n\nGive this to anyone you want to see your company's\n" +
-                    "screens — they paste it into their own DesCast and that is all.");
-        }
-    }
-
-    private void DrawMyRooms()
-    {
-        var cfg = plugin.Config;
-
-        var removeAt = -1;
-        for (var i = 0; i < cfg.MyRooms.Count; i++)
-        {
-            var room = cfg.MyRooms[i];
-            ImGui.PushID(3000 + i);
-
-            var name = cfg.NameFor(room.Code);
-            if (name.Length == 0) name = room.Label;
-
-            Centred(name, 1.25f, TitleColour);
-            if (Centred(room.Code, 1.1f, CodeColour, asButton: true))
-            {
-                ImGui.SetClipboardText(room.Code);
-                Copied("code");
-            }
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Click to copy.\n\nRight-click for more.");
-
-            if (ImGui.IsItemClicked(ImGuiMouseButton.Right)) ImGui.OpenPopup("my-room-menu");
-
-            if (ImGui.BeginPopup("my-room-menu"))
-            {
-                if (ImGui.MenuItem("Copy code")) { ImGui.SetClipboardText(room.Code); Copied("code"); }
-                if (ImGui.MenuItem("Give it a name"))
-                {
-                    renaming = room.Code;
-                    renameBuffer = cfg.NameFor(room.Code);
-                }
-                ImGui.Separator();
-                if (ImGui.MenuItem("Forget this room")) removeAt = i;
-                ImGui.EndPopup();
-            }
-
-            if (renaming == room.Code)
-            {
-                ImGui.SetNextItemWidth(180f);
-                ImGui.SetKeyboardFocusHere();
-                if (ImGui.InputText("##myrename", ref renameBuffer, 64,
-                                    ImGuiInputTextFlags.EnterReturnsTrue))
-                {
-                    var typed = renameBuffer.Trim();
-                    if (typed.Length == 0) cfg.RoomNames.Remove(room.Code);
-                    else cfg.RoomNames[room.Code] = typed;
-                    cfg.Save();
-                    renaming = string.Empty;
-                }
-                ImGui.SameLine();
-                if (ImGui.SmallButton("Cancel")) renaming = string.Empty;
-            }
-
-            ImGui.PopID();
-        }
-
-        if (removeAt >= 0)
-        {
-            cfg.MyRooms.RemoveAt(removeAt);
-            cfg.Save();
-        }
-
-        if (!addingRoom)
-        {
-            if (ImGui.SmallButton("+ one of my rooms")) addingRoom = true;
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip(
-                    "After you publish a room, paste its code here so you have\n" +
-                    "something to hand people. Nothing is checked — it only decides\n" +
-                    "whether the code sits up here or down in the list.");
-            return;
-        }
-
-        ImGui.SetNextItemWidth(150f);
-        ImGui.Combo("##kind", ref newRoomKind, OwnRoom.Kinds, OwnRoom.Kinds.Length);
-
-        ImGui.SameLine();
-        ImGui.SetNextItemWidth(130f);
-        var submitted = ImGui.InputTextWithHint(
-            "##mycode", "room code", ref newRoomCode, 512, ImGuiInputTextFlags.EnterReturnsTrue);
-
-        ImGui.SameLine();
-        if (ImGuiComponents.IconButton(FontAwesomeIcon.Check)) submitted = true;
-
-        ImGui.SameLine();
-        if (ImGuiComponents.IconButton(FontAwesomeIcon.Times))
-        {
-            addingRoom = false;
-            newRoomCode = string.Empty;
-        }
-
-        if (!submitted) return;
-
-        var code = Plugin.CollapseToCode(newRoomCode);
-        if (code.Length > 0)
-        {
-            cfg.MyRooms.Add(new OwnRoom { Kind = newRoomKind, Code = code });
-            cfg.Save();
-        }
-
-        addingRoom = false;
-        newRoomCode = string.Empty;
-    }
-
-    private void DrawRoomList()
-    {
-        var cfg = plugin.Config;
         var here = plugin.Game.GetLocation();
+        var sub = here is { } w
+            ? (w.RoomNumber > 0
+                ? $"W{w.WardNumber} · P{w.PlotNumber} · R{w.RoomNumber}"
+                : $"W{w.WardNumber} · P{w.PlotNumber}")
+            : null;
 
-        var addWidth = ImGui.GetContentRegionAvail().X - ImGui.GetFrameHeight()
-                       - ImGui.GetStyle().ItemSpacing.X;
+        if (Chrome.WindowHeader("DesCast", sub, out var closeLocalX, out var bodyTopY))
+            IsOpen = false;
 
-        ImGui.SetNextItemWidth(MathF.Max(120f, addWidth));
-        var submitted = ImGui.InputTextWithHint(
-            "##add", "paste a room code", ref addBuffer, 512,
-            ImGuiInputTextFlags.EnterReturnsTrue);
+        var rooms = plugin.Rooms;
+        var btnBox = Chrome.HeaderButtonBox;
+        var btnLocalY = MathF.Round((Chrome.HeaderHeight - btnBox) * 0.5f);
+        ImGui.SetCursorPos(new Vector2(closeLocalX - btnBox - 6f * Chrome.Scale, btnLocalY));
+        if (Chrome.IconPill("##refresh", FontAwesomeIcon.Sync, btnBox, Neon.Accent,
+                disabled: rooms.Busy, subtle: true))
+            rooms.RefreshNow();
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip("Refresh rooms");
 
-        ImGui.SameLine();
-        if (ImGuiComponents.IconButton(FontAwesomeIcon.Plus)) submitted = true;
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip(
-                "An eight-character code for a room — like a Mare code.\n\n" +
-                "Everyone using the same one sees the same room, and it stays there\n" +
-                "whether or not whoever placed it is online.\n\n" +
-                "Paste the whole link if that is what you were given; it will be\n" +
-                "shortened to the code for you.");
+        var pad = Chrome.Pad;
+        var footerH = 44f * Chrome.TextScale;
+        var bodyH = MathF.Max(80f, size.Y - bodyTopY - footerH - pad);
 
-        if (submitted)
+        ImGui.SetCursorPos(new Vector2(pad, bodyTopY));
+        if (ImGui.BeginChild("##rooms-body", new Vector2(size.X - pad * 2f, bodyH), false))
         {
-            var code = Plugin.CollapseToCode(addBuffer);
-
-            if (code.Length > 0 && !cfg.ManifestUrls.Contains(code, StringComparer.OrdinalIgnoreCase))
+            var cfg = plugin.Config;
+            if (cfg.RelayUrl.Trim().Length == 0 || !plugin.Identity.Have)
             {
-                cfg.ManifestUrls.Add(code);
-                cfg.Save();
+                DrawSetupPrompt();
             }
+            else
+            {
+                DrawRoomList(here);
+                DrawShare(here);
+            }
+        }
+        ImGui.EndChild();
 
-            addBuffer = string.Empty;
+        DrawFooter(pos, size, pad, footerH, btnBox, here);
+    }
+
+    private void DrawSetupPrompt()
+    {
+        var cfg = plugin.Config;
+        if (!string.Equals(cfg.RelayUrl, lastConfigUrl, StringComparison.Ordinal))
+        {
+            lastConfigUrl = cfg.RelayUrl;
+            urlBuffer = cfg.RelayUrl;
         }
 
-        ImGui.Spacing();
+        Chrome.BeginCard();
 
-        var status = plugin.Manifest.Status();
-        if (status.Count == 0 && cfg.CompanyBoardUrls.Count == 0)
+        if (cfg.RelayUrl.Trim().Length == 0)
         {
-            ImGui.TextDisabled("No rooms yet.");
+            ImGui.TextWrapped("Enter your DesCast server URL to see shared rooms automatically:");
+            ImGui.Spacing();
+
+            ImGui.SetNextItemWidth(Chrome.CardInnerWidth);
+            var submitted = ImGui.InputTextWithHint("##relay-url", "https://...", ref urlBuffer,
+                256, ImGuiInputTextFlags.EnterReturnsTrue);
+
+            ImGui.Spacing();
+            var trimmed = urlBuffer.Trim();
+            if (Chrome.NeonButton("Connect", Neon.Green, primary: true, disabled: trimmed.Length == 0))
+                submitted = true;
+
+            if (submitted && trimmed.Length > 0)
+            {
+                cfg.RelayUrl = trimmed;
+                cfg.RelayEnabled = true;
+                cfg.Save();
+                lastConfigUrl = trimmed;
+            }
+        }
+        else
+        {
+            ImGui.TextWrapped(plugin.Identity.Message ?? "Connecting to server…");
+            ImGui.Spacing();
+
+            if (Chrome.NeonButton("Open Settings", Neon.Accent))
+                plugin.SettingsWindowOpen = true;
+        }
+
+        Chrome.EndCard();
+    }
+
+    private void DrawRoomList(GameView.HouseLocation? here)
+    {
+        var rooms = plugin.Rooms;
+        var hereId = here is { } loc ? loc.Id.ToString() : string.Empty;
+
+        var hadStatus = false;
+        if (rooms.Progress is { } progress)
+        {
+            ImGui.TextDisabled(progress);
+            hadStatus = true;
+        }
+
+        if (rooms.LastError is { } error)
+        {
+            Ui.ErrorText(error);
+            hadStatus = true;
+        }
+        else if (rooms.FromCache)
+        {
+            ImGui.TextDisabled("Offline cache — showing last saved rooms");
+            hadStatus = true;
+        }
+
+        if (hadStatus) ImGui.Spacing();
+
+        var held = rooms.Rooms;
+        if (held.Count == 0)
+        {
+            ImGui.TextDisabled(rooms.LoadedAt is null ? "Asking server…" : "No shared rooms yet.");
             return;
         }
 
-        var anyHere = here is not null && plugin.AnyScreensFrom(here.Value);
+        var inThisHouse = hereId.Length == 0 ? 0 : CountIn(held, hereId);
+        var split = inThisHouse > 0 && inThisHouse < held.Count;
 
-        if (anyHere)
+        if (split)
         {
-            ImGui.TextDisabled("Here");
-            ImGui.Indent(8f);
-            ImGui.TextUnformatted(plugin.DescribeLocation(here!.Value));
-            ImGui.Unindent(8f);
+            Chrome.SectionLabel("THIS HOUSE");
+            ImGui.Spacing();
+            for (var i = 0; i < held.Count; i++)
+                if (held[i].HouseId == hereId) DrawRoom(i, held[i], hereId);
+
+            ImGui.Spacing();
+            Chrome.SectionLabel("OTHER ROOMS");
             ImGui.Spacing();
         }
 
-        ImGui.TextDisabled(anyHere ? "Rooms you follow" : "Rooms");
-
-        var removeAt = -1;
-        for (var i = 0; i < status.Count; i++)
-        {
-            var row = status[i];
-            ImGui.PushID(1000 + i);
-
-            if (DrawRoomRow(i, row.Url, row.Count, row.Error, row.LoadedAt, row.Fetching))
-                removeAt = i;
-
-            ImGui.PopID();
-        }
-
-        if (removeAt >= 0 && removeAt < cfg.ManifestUrls.Count)
-        {
-            cfg.ManifestUrls.RemoveAt(removeAt);
-            cfg.Save();
-        }
-
-        var inc = 0;
-        foreach (var (iurl, icount, ierr) in plugin.Manifest.IncludedStatus())
-        {
-            if (inc++ == 0)
-            {
-                ImGui.Spacing();
-                ImGui.TextDisabled("Listed by those rooms");
-            }
-
-            var nick = plugin.Config.NameFor(iurl);
-            ImGui.TextDisabled($"   {(nick.Length > 0 ? nick : iurl)}  —  {Ui.Count(icount, "screen")}");
-            if (ierr is not null) Ui.ErrorText(ierr, 20f);
-        }
+        for (var i = 0; i < held.Count; i++)
+            if (!split || held[i].HouseId != hereId) DrawRoom(i, held[i], hereId);
     }
 
-    private bool DrawRoomRow(
-        int index, string code, int count, string? error, DateTimeOffset? loadedAt, bool fetching)
+    private static int CountIn(IReadOnlyList<ServerRoom> rooms, string houseId)
+    {
+        var n = 0;
+        foreach (var room in rooms)
+            if (room.HouseId == houseId) n++;
+        return n;
+    }
+
+    private void DrawRoom(int index, ServerRoom room, string hereId)
     {
         var cfg = plugin.Config;
-        var remove = false;
-        var paused = cfg.IsPaused(code);
+        var paused = cfg.IsPaused(room.Id);
+        var highlighted = !paused && hereId.Length > 0 && room.HouseId == hereId;
 
-        if (renaming == code)
+        ImGui.PushID(1000 + index);
+        Chrome.BeginCard();
+
+        if (renaming == room.Id)
         {
-            ImGui.SetNextItemWidth(200f);
-            ImGui.SetKeyboardFocusHere();
-            if (ImGui.InputText("##rename", ref renameBuffer, 64, ImGuiInputTextFlags.EnterReturnsTrue))
+            DrawRenameBox(room.Id);
+        }
+        else
+        {
+            var label = cfg.NameFor(room.Id);
+            if (label.Length == 0) label = room.Name;
+            if (label.Length == 0) label = "Unnamed Room";
+
+            var innerW = Chrome.CardInnerWidth;
+            var btnBox = MathF.Round(26f * Chrome.Scale);
+            var gap = 6f * Chrome.Scale;
+            var btnsW = btnBox * 2f + gap;
+            var labelW = MathF.Max(60f, innerW - btnsW - gap);
+
+            var rowOrigin = ImGui.GetCursorScreenPos();
+            ImGui.Selectable("##row", false, ImGuiSelectableFlags.None, new Vector2(labelW, btnBox));
+            if (ImGui.IsItemClicked(ImGuiMouseButton.Right)) StartRename(room.Id);
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip("Right-click to rename locally");
+
+            var rowMin = ImGui.GetItemRectMin();
+            var fitted = Chrome.Fit(label, MathF.Max(40f, labelW - 8f * Chrome.Scale));
+            var textH = ImGui.GetTextLineHeight();
+            ImGui.GetWindowDrawList().AddText(
+                new Vector2(rowMin.X + 4f * Chrome.Scale, rowMin.Y + (btnBox - textH) * 0.5f),
+                Neon.U(paused ? Neon.Dim : Neon.Body), fitted);
+
+            ImGui.SetCursorScreenPos(new Vector2(rowOrigin.X + innerW - btnsW, rowOrigin.Y));
+            if (Chrome.IconPill("##pause", paused ? FontAwesomeIcon.Play : FontAwesomeIcon.Pause,
+                    btnBox, Neon.Accent, lit: paused))
             {
-                var name = renameBuffer.Trim();
-                if (name.Length == 0) cfg.RoomNames.Remove(code);
-                else cfg.RoomNames[code] = name;
+                cfg.RoomPaused[room.Id] = !paused;
                 cfg.Save();
-                renaming = string.Empty;
+                plugin.Rooms.RefreshFlattened();
             }
-            ImGui.SameLine();
-            if (ImGui.SmallButton("Cancel")) renaming = string.Empty;
-            return false;
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip(paused ? "Resume showing screens" : "Pause screens locally");
+
+            ImGui.SetCursorScreenPos(new Vector2(rowOrigin.X + innerW - btnBox, rowOrigin.Y));
+            if (Chrome.IconPill("##menu", FontAwesomeIcon.Bars, btnBox, Neon.Accent))
+                ImGui.OpenPopup("row-menu");
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Room options");
+
+            var metaPos = ImGui.GetCursorScreenPos();
+            var metaText = paused ? "Paused" : Ui.Count(room.Placements.Count, "screen");
+            var metaSize = ImGui.CalcTextSize(metaText);
+
+            float pillH;
+            using (Chrome.PushLabelFont())
+                pillH = ImGui.GetTextLineHeight() + 5f * Chrome.Scale;
+
+            var lineH = MathF.Max(metaSize.Y, pillH);
+            var textOffsetX = 4f * Chrome.Scale;
+            ImGui.GetWindowDrawList().AddText(
+                new Vector2(metaPos.X + textOffsetX, metaPos.Y + (lineH - metaSize.Y) * 0.5f),
+                Neon.U(Neon.Dim), metaText);
+
+            var pillX = metaPos.X + textOffsetX + metaSize.X + 8f * Chrome.Scale;
+            var pillY = metaPos.Y + (lineH - pillH) * 0.5f;
+            var pillGap = 6f * Chrome.Scale;
+            var maxPillX = metaPos.X + innerW;
+
+            if (room.Mine)
+            {
+                pillX = DrawTagIfFits(pillX, pillY, maxPillX, pillGap, "Owner");
+                var visTag = room.Visibility switch
+                {
+                    RoomVisibility.Public => "Public",
+                    RoomVisibility.Whitelist => "Whitelist",
+                    _ => "Private",
+                };
+                pillX = DrawTagIfFits(pillX, pillY, maxPillX, pillGap, visTag);
+            }
+
+            if (paused)
+                DrawTagIfFits(pillX, pillY, maxPillX, pillGap, "Paused");
+
+            ImGui.Dummy(new Vector2(innerW, lineH));
+
+            if (room.Unplaceable > 0)
+            {
+                ImGui.Spacing();
+                Ui.ErrorText($"{Ui.Count(room.Unplaceable, "screen")} could not be placed in any known house.");
+            }
+
+            if (expanded == room.Id)
+                DrawAccessPanel(room);
         }
 
-        var label = cfg.NameFor(code);
-        if (label.Length == 0) label = code;
-
-        var style = ImGui.GetStyle();
-        var iconWidth = ImGui.GetFrameHeight();
-        var buttonsWidth = iconWidth * 2f + style.ItemSpacing.X;
-
-        var labelWidth = MathF.Max(80f,
-            ImGui.GetContentRegionAvail().X - buttonsWidth - style.ItemSpacing.X);
-
-        if (paused) ImGui.PushStyleColor(ImGuiCol.Text, new Vector4(0.55f, 0.55f, 0.6f, 1f));
-        ImGui.Selectable($"{(paused ? "|| " : "")}{label}##row", false, ImGuiSelectableFlags.None,
-            new Vector2(labelWidth, 0f));
-        if (paused) ImGui.PopStyleColor();
-
-        if (ImGui.IsItemClicked(ImGuiMouseButton.Left))
-        {
-            ImGui.SetClipboardText(code);
-            Copied("code");
-        }
-        if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
-        {
-            renaming = code;
-            renameBuffer = cfg.NameFor(code);
-        }
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip(
-                $"{code}\n\nClick to copy the code.\nRight-click to give it a name.");
-
-        ImGui.SameLine();
-        if (ImGuiComponents.IconButton(paused ? FontAwesomeIcon.Play : FontAwesomeIcon.Pause))
-        {
-            cfg.RoomPaused[code] = !paused;
-            cfg.Save();
-            plugin.Manifest.RefreshFlattened();
-        }
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip(paused
-                ? "Start showing this room's screens again."
-                : "Stop showing this room's screens without forgetting the code.");
-
-        ImGui.SameLine();
-        if (ImGuiComponents.IconButton(FontAwesomeIcon.Bars)) ImGui.OpenPopup("row-menu");
-        if (ImGui.IsItemHovered()) ImGui.SetTooltip("Rename, copy, refresh, remove.");
-
-        if (ImGui.BeginPopup("row-menu"))
-        {
-            if (ImGui.MenuItem("Copy code")) { ImGui.SetClipboardText(code); Copied("code"); }
-            if (ImGui.MenuItem("Give it a name")) { renaming = code; renameBuffer = cfg.NameFor(code); }
-            if (ImGui.MenuItem("Check for new pictures")) plugin.Manifest.RefreshNow();
-            ImGui.Separator();
-            if (ImGui.MenuItem("Remove this room")) remove = true;
-            ImGui.EndPopup();
-        }
-
-        ImGui.Indent(12f);
-        if (error is not null)
-            Ui.ErrorText(error);
-        else if (fetching)
-            ImGui.TextDisabled("checking...");
-        else if (paused)
-            ImGui.TextDisabled("paused");
-        else if (loadedAt is { } at)
-            ImGui.TextDisabled(Ui.Count(count, "screen"));
-        ImGui.Unindent(12f);
-
-        return remove;
+        Chrome.EndCard(highlighted: highlighted);
+        DrawRoomMenu(room);
+        ImGui.PopID();
     }
 
-    private void DrawFooter()
+    private static float DrawTagIfFits(float x, float y, float maxRight, float gap, string text)
     {
-        ImGui.Spacing();
-        ImGui.Separator();
+        var w = Chrome.MeasureTagPill(text);
+        if (x + w > maxRight) return x;
+        Chrome.TagPill(new Vector2(x, y), text);
+        return x + w + gap;
+    }
 
-        var canPlace = plugin.Game.CanPlaceHere();
-        if (!canPlace) ImGui.BeginDisabled();
-        if (ImGui.Button("Arrange screens in this room")) plugin.BuildWindowOpen = true;
-        if (!canPlace) ImGui.EndDisabled();
+    private void DrawRoomMenu(ServerRoom room)
+    {
+        if (!ImGui.BeginPopup("row-menu")) return;
 
-        if (!canPlace)
+        if (ImGui.MenuItem("Rename locally")) StartRename(room.Id);
+
+        if (plugin.Config.NameFor(room.Id).Length > 0 && ImGui.MenuItem("Reset to owner's name"))
         {
-            ImGui.SameLine();
-            ImGui.TextDisabled(plugin.Game.GetLocation() is null
-                ? "(only inside a house)"
-                : "(you cannot build here)");
+            plugin.Config.RoomNames.Remove(room.Id);
+            plugin.Config.Save();
+            plugin.ForgetTagNames();
         }
 
-        ImGui.SameLine();
-        if (ImGuiComponents.IconButton(FontAwesomeIcon.Cog)) plugin.SettingsWindowOpen = true;
-        if (ImGui.IsItemHovered()) ImGui.SetTooltip("Settings");
+        if (ImGui.MenuItem("Copy room ID"))
+        {
+            ImGui.SetClipboardText(room.Id);
+            Copied("Room ID");
+        }
+
+        if (room.Mine)
+        {
+            ImGui.Separator();
+            if (ImGui.MenuItem("Access & sharing"))
+            {
+                expanded = expanded == room.Id ? string.Empty : room.Id;
+                grantBuffer = string.Empty;
+            }
+
+            if (ImGui.MenuItem("Delete room"))
+            {
+                expanded = room.Id;
+                confirmDelete = room.Id;
+            }
+        }
+
+        ImGui.EndPopup();
+    }
+
+    private void DrawAccessPanel(ServerRoom room)
+    {
+        var cfg = plugin.Config;
+        var rooms = plugin.Rooms;
+        var innerW = Chrome.CardInnerWidth;
+
+        ImGui.Spacing();
+        Chrome.Rule(ImGui.GetCursorScreenPos(), innerW);
+        ImGui.Dummy(new Vector2(0f, 6f * Chrome.Scale));
+
+        var current = Array.IndexOf(VisibilityValues, room.Visibility);
+        if (current < 0) current = 0;
+
+        ImGui.SetNextItemWidth(MathF.Min(220f * Chrome.Scale, innerW));
+        if (ImGui.Combo("##who", ref current, VisibilityLabels, VisibilityLabels.Length))
+            rooms.Replace(room, visibility: VisibilityValues[current]);
+
+        if (room.Visibility == RoomVisibility.Whitelist)
+        {
+            ImGui.Spacing();
+
+            if (room.Grants.Count == 0)
+                ImGui.TextDisabled("No one added yet.");
+
+            var smallBox = MathF.Round(24f * Chrome.Scale);
+            var uidGap = 6f * Chrome.Scale;
+            var uidLabelW = MathF.Max(60f, innerW - smallBox - uidGap);
+
+            foreach (var uid in room.Grants)
+            {
+                ImGui.PushID(uid);
+
+                if (renaming == uid)
+                {
+                    DrawRenameBox(uid);
+                }
+                else
+                {
+                    var rowOrigin = ImGui.GetCursorScreenPos();
+                    ImGui.Selectable("##uid", false, ImGuiSelectableFlags.None,
+                        new Vector2(uidLabelW, smallBox));
+                    if (ImGui.IsItemClicked(ImGuiMouseButton.Right)) StartRename(uid);
+                    if (ImGui.IsItemHovered()) ImGui.SetTooltip("Right-click to rename locally");
+
+                    var nick = cfg.NameFor(uid);
+                    var display = nick.Length > 0 ? $"{nick} ({uid})" : uid;
+                    var fitted = Chrome.Fit(display, MathF.Max(40f, uidLabelW - 8f * Chrome.Scale));
+                    var itemMin = ImGui.GetItemRectMin();
+                    ImGui.GetWindowDrawList().AddText(
+                        new Vector2(itemMin.X + 4f * Chrome.Scale,
+                            itemMin.Y + (smallBox - ImGui.GetTextLineHeight()) * 0.5f),
+                        Neon.U(Neon.Body), fitted);
+
+                    ImGui.SetCursorScreenPos(new Vector2(rowOrigin.X + innerW - smallBox, rowOrigin.Y));
+                    if (Chrome.IconPill("##revoke", FontAwesomeIcon.Times, smallBox, Neon.Red))
+                        rooms.Revoke(room.Id, uid);
+                    if (ImGui.IsItemHovered()) ImGui.SetTooltip("Remove access");
+                }
+
+                ImGui.PopID();
+            }
+
+            ImGui.Spacing();
+            var addBox = MathF.Round(ImGui.GetFrameHeight());
+            ImGui.SetNextItemWidth(MathF.Max(80f, innerW - addBox - uidGap));
+            var add = ImGui.InputTextWithHint("##grant", "User ID", ref grantBuffer, 32,
+                ImGuiInputTextFlags.EnterReturnsTrue);
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("8-character DesCast ID (must have connected at least once).");
+
+            ImGui.SameLine(0f, uidGap);
+            if (Chrome.IconPill("##addgrant", FontAwesomeIcon.Plus, addBox, Neon.Green))
+                add = true;
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip("Grant access");
+
+            if (add)
+            {
+                if (grantBuffer.Trim().Length > 0) rooms.Grant(room.Id, grantBuffer);
+                grantBuffer = string.Empty;
+            }
+        }
+
+        if (confirmDelete == room.Id)
+        {
+            ImGui.Spacing();
+            Ui.ErrorText("Delete this room and its whitelist? This cannot be undone.");
+            if (Chrome.NeonButton("Delete Room", Neon.Red, primary: true))
+            {
+                rooms.DeleteDeliberately(room.Id);
+                confirmDelete = string.Empty;
+                expanded = string.Empty;
+            }
+            ImGui.SameLine();
+            if (Chrome.NeonButton("Keep Room", Neon.Dim))
+                confirmDelete = string.Empty;
+        }
+    }
+
+    private void DrawShare(GameView.HouseLocation? here)
+    {
+        if (here is not { } location || !plugin.Game.CanPlaceHere()) return;
+
+        var rooms = plugin.Rooms;
+        var houseId = location.Id.ToString();
+        var existing = rooms.MyRoomIdFor(houseId);
+        var count = CountScreensIn(location);
+
+        ImGui.Spacing();
+        Chrome.BeginCard();
+
+        if (existing is { } held && rooms.LoadedAt is not null && !Holds(rooms.Rooms, held))
+        {
+            Ui.ErrorText("This house's published room is no longer on the server.");
+            if (Chrome.NeonButton("Reset Room Link", Neon.Accent))
+                rooms.ForgetMyRoomId(houseId);
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Unlinks the missing room so you can publish a new one.");
+        }
+        else if (count == 0)
+        {
+            ImGui.TextDisabled("Add a screen to publish this room.");
+        }
+        else if (!sharing)
+        {
+            var btnLabel = existing is null
+                ? "Publish Room"
+                : $"Update Room ({Ui.Count(count, "screen")})";
+
+            if (Chrome.NeonButton(btnLabel, Neon.Green, primary: true))
+            {
+                sharing = true;
+                shareName = NameOf(existing);
+                shareVisibility = VisibilityOf(existing, rooms);
+            }
+
+            if (rooms.Message is { } said)
+            {
+                ImGui.SameLine();
+                ImGui.TextColored(Neon.Green, said);
+            }
+        }
+        else
+        {
+            var innerW = Chrome.CardInnerWidth;
+            var gap = 6f * Chrome.Scale;
+            var comboW = MathF.Min(120f * Chrome.Scale, innerW * 0.42f);
+            var nameW = MathF.Max(80f, innerW - comboW - gap);
+
+            ImGui.SetNextItemWidth(nameW);
+            var go = ImGui.InputTextWithHint("##sharename", "Room name", ref shareName,
+                RoomService.MaxNameChars, ImGuiInputTextFlags.EnterReturnsTrue);
+
+            ImGui.SameLine(0f, gap);
+            ImGui.SetNextItemWidth(comboW);
+            ImGui.Combo("##sharewho", ref shareVisibility, VisibilityLabels, VisibilityLabels.Length);
+
+            if (shareName.Trim().Length == 0)
+            {
+                ImGui.Spacing();
+                var curX = 0f;
+                for (var i = 0; i < NameSuggestions.Length; i++)
+                {
+                    var suggestion = NameSuggestions[i];
+                    var btnW = ImGui.CalcTextSize(suggestion).X + 24f * Chrome.Scale;
+                    if (i > 0 && curX + btnW <= innerW)
+                        ImGui.SameLine(0f, gap);
+                    else
+                        curX = 0f;
+
+                    if (Chrome.NeonButton(suggestion, Neon.Accent))
+                        shareName = suggestion;
+                    curX += btnW + gap;
+                }
+            }
+
+            ImGui.Spacing();
+            if (Chrome.NeonButton(existing is null ? "Publish" : "Update", Neon.Green,
+                    primary: true, disabled: rooms.Busy))
+                go = true;
+
+            ImGui.SameLine();
+            if (Chrome.NeonButton("Cancel", Neon.Dim))
+            {
+                sharing = false;
+                shareName = string.Empty;
+            }
+
+            var payload = ScreensIn(location);
+            if (RoomService.WhyUnpublishable(payload) is { } problem)
+                Ui.ErrorText(problem);
+
+            if (go && !rooms.Busy)
+            {
+                plugin.Rooms.Publish(houseId, shareName, VisibilityValues[shareVisibility], payload);
+                sharing = false;
+            }
+        }
+
+        Chrome.EndCard();
+    }
+
+    private int CountScreensIn(GameView.HouseLocation location)
+    {
+        var n = 0;
+        foreach (var s in plugin.Config.Screens)
+            if (location.Matches(s)) n++;
+        return n;
+    }
+
+    private List<ManifestScreen> ScreensIn(GameView.HouseLocation location)
+    {
+        var screens = new List<ManifestScreen>();
+        foreach (var s in plugin.Config.Screens)
+            if (location.Matches(s)) screens.Add(ManifestScreen.From(s, string.Empty));
+        return screens;
+    }
+
+    private static bool Holds(IReadOnlyList<ServerRoom> rooms, string id)
+    {
+        foreach (var room in rooms)
+            if (room.Id == id) return true;
+        return false;
+    }
+
+    private string NameOf(string? roomId)
+    {
+        if (roomId is null) return string.Empty;
+        foreach (var room in plugin.Rooms.Rooms)
+            if (room.Id == roomId) return room.Name;
+        return string.Empty;
+    }
+
+    private static int VisibilityOf(string? roomId, RoomService rooms)
+    {
+        if (roomId is null) return 0;
+        foreach (var room in rooms.Rooms)
+        {
+            if (room.Id != roomId) continue;
+            var at = Array.IndexOf(VisibilityValues, room.Visibility);
+            return at < 0 ? 0 : at;
+        }
+        return 0;
+    }
+
+    private void DrawFooter(
+        Vector2 pos, Vector2 size, float pad, float footerH, float btnBox,
+        GameView.HouseLocation? here)
+    {
+        var footerY = size.Y - footerH - pad * 0.5f;
+        Chrome.Rule(new Vector2(pos.X + pad, pos.Y + footerY - 6f * Chrome.Scale), size.X - pad * 2f);
+
+        var btnH = MathF.Max(ImGui.GetFrameHeight(), ImGui.GetTextLineHeight() + 12f * Chrome.Scale);
+        var rowY = footerY + MathF.Max(0f, (footerH - btnH) * 0.5f);
+
+        ImGui.SetCursorPos(new Vector2(pad, rowY));
+        if (Chrome.NeonButton("Remote", Neon.Accent))
+            plugin.RemoteWindowOpen = true;
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Playback and volume controls");
+
+        ImGui.SameLine(0f, 8f * Chrome.Scale);
+        var canPlace = plugin.Game.CanPlaceHere();
+        if (Chrome.NeonButton("Edit Screens", Neon.Accent, disabled: !canPlace))
+            plugin.BuildWindowOpen = true;
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+        {
+            ImGui.SetTooltip(canPlace
+                ? "Place or adjust screens in this room"
+                : (here is null ? "Step inside a house to edit screens" : "No build permission here"));
+        }
 
         if (DateTimeOffset.UtcNow - copiedAt < TimeSpan.FromSeconds(2))
         {
-            ImGui.SameLine();
-            ImGui.TextColored(new Vector4(0.5f, 0.9f, 0.6f, 1f), $"{copiedWhat} copied");
+            ImGui.SameLine(0f, 10f * Chrome.Scale);
+            var textPos = ImGui.GetCursorScreenPos();
+            var textH = ImGui.GetTextLineHeight();
+            ImGui.GetWindowDrawList().AddText(
+                new Vector2(textPos.X, pos.Y + rowY + (btnH - textH) * 0.5f),
+                Neon.U(Neon.Green), copiedMessage);
         }
+
+        ImGui.SetCursorPos(new Vector2(
+            size.X - pad - btnBox,
+            footerY + MathF.Max(0f, (footerH - btnBox) * 0.5f)));
+        if (Chrome.IconPill("##settings", FontAwesomeIcon.Cog, btnBox, Neon.Accent, subtle: true))
+            plugin.SettingsWindowOpen = true;
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Settings");
+    }
+
+    private void StartRename(string id)
+    {
+        renaming = id;
+        renameBuffer = plugin.Config.NameFor(id);
+        focusRename = true;
+    }
+
+    private void DrawRenameBox(string id)
+    {
+        var cfg = plugin.Config;
+        var gap = 6f * Chrome.Scale;
+        var cancelW = ImGui.CalcTextSize("Cancel").X + 24f * Chrome.Scale;
+        ImGui.SetNextItemWidth(MathF.Max(80f, Chrome.CardInnerWidth - cancelW - gap));
+
+        if (focusRename)
+        {
+            ImGui.SetKeyboardFocusHere();
+            focusRename = false;
+        }
+
+        if (ImGui.IsKeyPressed(ImGuiKey.Escape))
+        {
+            renaming = string.Empty;
+            return;
+        }
+
+        if (ImGui.InputText("##rename", ref renameBuffer, 64, ImGuiInputTextFlags.EnterReturnsTrue))
+        {
+            var name = renameBuffer.Trim();
+            if (name.Length == 0) cfg.RoomNames.Remove(id);
+            else cfg.RoomNames[id] = name;
+            cfg.Save();
+            plugin.ForgetTagNames();
+            renaming = string.Empty;
+        }
+
+        ImGui.SameLine(0f, gap);
+        if (Chrome.NeonButton("Cancel", Neon.Dim))
+            renaming = string.Empty;
     }
 
     private void Copied(string what)
     {
         copiedAt = DateTimeOffset.UtcNow;
-        copiedWhat = char.ToUpperInvariant(what[0]) + what[1..];
+        copiedMessage = $"{what} copied";
     }
-
-    private static bool Centred(string text, float scale, Vector4 colour, bool asButton = false)
-    {
-        ImGui.SetWindowFontScale(scale);
-
-        var width = ImGui.CalcTextSize(text).X;
-        var offset = (ImGui.GetContentRegionAvail().X - width) * 0.5f;
-        if (offset > 0f) ImGui.SetCursorPosX(ImGui.GetCursorPosX() + offset);
-
-        var clicked = false;
-
-        if (asButton)
-        {
-            ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0f, 0f, 0f, 0f));
-            ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(1f, 1f, 1f, 0.08f));
-            ImGui.PushStyleColor(ImGuiCol.ButtonActive, new Vector4(1f, 1f, 1f, 0.14f));
-            ImGui.PushStyleColor(ImGuiCol.Text, colour);
-            clicked = ImGui.Button(text);
-            ImGui.PopStyleColor(4);
-        }
-        else
-        {
-            ImGui.TextColored(colour, text);
-        }
-
-        ImGui.SetWindowFontScale(1f);
-        return clicked;
-    }
-
-    private static readonly Vector4 TitleColour = new(0.62f, 0.82f, 1f, 1f);
-    private static readonly Vector4 CodeColour = new(0.45f, 0.68f, 0.95f, 1f);
 }

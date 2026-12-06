@@ -57,6 +57,7 @@ public sealed class ScreenRenderer : IDisposable
         public Vector4 Uv;
         public Vector4 Edge;
         public Vector4 Change;
+        public Vector4 Osd;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -85,8 +86,36 @@ cbuffer Params : register(b0)
     float4 Uv;
     float4 Edge;
     float4 Change;
+    float4 Osd;
     float4 UiRects[64];
 };
+
+static const uint2 OsGlyphs[16] = {
+    uint2(14u | (17u<<5) | (19u<<10) | (21u<<15) | (25u<<20) | (17u<<25), 14u), // 0
+    uint2( 4u | (12u<<5) | ( 4u<<10) | ( 4u<<15) | ( 4u<<20) | ( 4u<<25), 14u), // 1
+    uint2(14u | (17u<<5) | ( 1u<<10) | ( 6u<<15) | ( 8u<<20) | (16u<<25), 31u), // 2
+    uint2(30u | ( 1u<<5) | ( 1u<<10) | (14u<<15) | ( 1u<<20) | ( 1u<<25), 30u), // 3
+    uint2(17u | (17u<<5) | (17u<<10) | (31u<<15) | ( 1u<<20) | ( 1u<<25),  1u), // 4
+    uint2(31u | (16u<<5) | (30u<<10) | ( 1u<<15) | ( 1u<<20) | (17u<<25), 14u), // 5
+    uint2(14u | (16u<<5) | (16u<<10) | (30u<<15) | (17u<<20) | (17u<<25), 14u), // 6
+    uint2(31u | ( 1u<<5) | ( 2u<<10) | ( 4u<<15) | ( 8u<<20) | ( 8u<<25),  8u), // 7
+    uint2(14u | (17u<<5) | (17u<<10) | (14u<<15) | (17u<<20) | (17u<<25), 14u), // 8
+    uint2(14u | (17u<<5) | (17u<<10) | (15u<<15) | ( 1u<<20) | ( 1u<<25), 14u), // 9
+    uint2(17u | (17u<<5) | (17u<<10) | (17u<<15) | (17u<<20) | (10u<<25),  4u), // V
+    uint2(14u | (17u<<5) | (17u<<10) | (17u<<15) | (17u<<20) | (17u<<25), 14u), // O
+    uint2(16u | (16u<<5) | (16u<<10) | (16u<<15) | (16u<<20) | (16u<<25), 31u), // L
+    uint2(17u | (17u<<5) | (17u<<10) | (17u<<15) | (17u<<20) | (17u<<25), 14u), // U
+    uint2(17u | (27u<<5) | (21u<<10) | (21u<<15) | (17u<<20) | (17u<<25), 17u), // M
+    uint2(31u | (16u<<5) | (16u<<10) | (30u<<15) | (16u<<20) | (16u<<25), 31u)  // E
+};
+
+bool SampleOsdGlyph(uint2 g, float gx, float gy)
+{
+    int col = clamp((int)floor(gx * 5.0), 0, 4);
+    int row = clamp((int)floor(gy * 7.0), 0, 6);
+    uint rowBits = (row < 6) ? ((g.x >> (row * 5)) & 31u) : (g.y & 31u);
+    return ((rowBits >> (4 - col)) & 1u) != 0u;
+}
 
 Texture2D<float4> Content     : register(t0);
 Texture2D<float4> NextContent : register(t2);
@@ -269,6 +298,92 @@ float4 PSMain(VSOut i) : SV_Target
 
     c.rgb = saturate(c.rgb);
 
+    // Classic television volume OSD on the bottom of the glass itself, inside the fiction.
+    if (Osd.y > 0.001)
+    {
+        float px = u * 0.5 + 0.5;
+        float py = 0.5 - v * 0.5;
+
+        float asp = max(Osd.w, 0.35);
+        float boxH = 0.125;
+        float boxW = min(0.82, boxH * 5.6 / asp);
+        float x0 = 0.5 - boxW * 0.5;
+        float x1 = 0.5 + boxW * 0.5;
+        float y1 = 0.93;
+        float y0 = y1 - boxH;
+
+        if (px >= x0 && px <= x1 && py >= y0 && py <= y1)
+        {
+            float bx = (px - x0) / boxW;
+            float by = (py - y0) / boxH;
+            float osdAlpha = saturate(Osd.y);
+            float boxPhysAsp = max((boxW * asp) / boxH, 2.2);
+
+            float3 panelRgb = float3(0.03, 0.04, 0.05);
+            float panelA = 0.84 * osdAlpha;
+
+            float bwY = 0.022;
+            float bwX = bwY / boxPhysAsp;
+            if (bx < bwX || bx > 1.0 - bwX || by < bwY || by > 1.0 - bwY)
+            {
+                float borderA = 0.24 + 0.65 * saturate(Osd.z);
+                panelRgb = lerp(panelRgb, float3(0.88, 0.94, 1.0), borderA);
+            }
+
+            float3 inkRgb = float3(0.92, 0.96, 1.0);
+
+            if (by >= 0.15 && by <= 0.44)
+            {
+                float gy = (by - 0.15) / 0.29;
+                float glyphW = 0.29 * (5.0 / 7.0) / boxPhysAsp;
+                float adv = glyphW * 1.35;
+
+                // VOLUME
+                float lx = (bx - 0.045) / adv;
+                if (lx >= 0.0 && lx < 6.0)
+                {
+                    int idx = (int)floor(lx);
+                    float gx = (bx - (0.045 + idx * adv)) / glyphW;
+                    if (gx >= 0.0 && gx < 1.0 && SampleOsdGlyph(OsGlyphs[10 + idx], gx, gy))
+                        panelRgb = inkRgb;
+                }
+
+                // Right-aligned 0..100 readout
+                int pct = clamp((int)round(Osd.x * 100.0), 0, 100);
+                int digits = (pct >= 100) ? 3 : ((pct >= 10) ? 2 : 1);
+                float rx0 = 0.955 - (digits * adv - (adv - glyphW));
+                float rx = (bx - rx0) / adv;
+                if (rx >= 0.0 && rx < (float)digits)
+                {
+                    int dIdx = (int)floor(rx);
+                    float gx = (bx - (rx0 + dIdx * adv)) / glyphW;
+                    if (gx >= 0.0 && gx < 1.0)
+                    {
+                        int place = digits - 1 - dIdx;
+                        int val = (place == 2) ? (pct / 100)
+                                : (place == 1) ? ((pct / 10) % 10)
+                                               : (pct % 10);
+                        if (SampleOsdGlyph(OsGlyphs[val], gx, gy))
+                            panelRgb = inkRgb;
+                    }
+                }
+            }
+            else if (by >= 0.55 && by <= 0.84 && bx >= 0.045 && bx <= 0.955)
+            {
+                float segF = ((bx - 0.045) / (0.955 - 0.045)) * 20.0;
+                int seg = (int)floor(segF);
+                if (frac(segF) < 0.76)
+                {
+                    int filled = (int)round(Osd.x * 20.0);
+                    float3 segCol = (seg < filled) ? inkRgb : float3(0.20, 0.24, 0.28);
+                    panelRgb = lerp(panelRgb, segCol, (seg < filled) ? 0.95 : 0.70);
+                }
+            }
+
+            c.rgb = lerp(c.rgb, panelRgb, panelA);
+        }
+    }
+
     // Soften the panel edge in panel space, not image space, so the fade stays put when
     // the picture is cropped or letterboxed.
     if (Grade.z > 0.0001)
@@ -439,7 +554,8 @@ float4 PSMain(VSOut i) : SV_Target
         nint NextSrv,
         Vector2 NextUvScale,
         float ChangeProgress,
-        int ChangeMode);
+        int ChangeMode,
+        Vector4 Osd = default);
 
     public bool Render(
         int width, int height,
@@ -523,6 +639,7 @@ float4 PSMain(VSOut i) : SV_Target
                         panel.ChangeMode,
                         panel.NextUvScale.X,
                         panel.NextUvScale.Y),
+                    Osd = panel.Osd,
                 };
 
                 if (!TryGetScissor(panel, cam, width, height, out var sx, out var sy, out var sw, out var sh))

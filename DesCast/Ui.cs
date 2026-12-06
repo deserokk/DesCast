@@ -19,9 +19,6 @@ internal static class Ui
     public static string Count(int n, string noun)
         => n == 1 ? $"1 {noun}" : $"{n} {noun}s";
 
-    public static string Shorten(string url)
-        => url.Length <= 46 ? url : url[..28] + "..." + url[^12..];
-
     public static void OpenLink(string url)
     {
         try
@@ -31,7 +28,8 @@ internal static class Ui
         }
         catch (Exception ex)
         {
-            Plugin.Log.Warning($"Could not open {url}: {ex.Message}");
+
+            Plugin.Log.Warning(LogScrub.Clean($"Could not open {url}: {ex.Message}"));
         }
     }
 }

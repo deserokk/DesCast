@@ -11,9 +11,6 @@ public sealed class Manifest
 
     [JsonProperty("screens", ObjectCreationHandling = ObjectCreationHandling.Replace)]
     public List<ManifestScreen> Screens { get; set; } = new();
-
-    [JsonProperty("include", ObjectCreationHandling = ObjectCreationHandling.Replace)]
-    public List<string> Include { get; set; } = new();
 }
 
 public sealed class ManifestScreen

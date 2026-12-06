@@ -25,6 +25,8 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService] internal static IGameGui GameGui { get; private set; } = null!;
     [PluginService] internal static IChatGui Chat { get; private set; } = null!;
 
+    [PluginService] internal static IKeyState Keys { get; private set; } = null!;
+
     private ulong locationLabelFor;
     private string? locationLabel;
 
@@ -54,11 +56,27 @@ public sealed class Plugin : IDalamudPlugin
     private const string CommandName = "/descast";
 
     internal Configuration Config { get; }
+
+    internal static Configuration? UiConfig { get; private set; }
     internal GameView Game { get; }
     internal ScreenRenderer Renderer { get; }
-    internal ManifestService Manifest { get; }
+
+    internal VideoProbe Probe { get; }
+
+    private readonly System.Threading.CancellationTokenSource videoShutdown = new();
+
+    internal RoomService Rooms { get; }
+
     internal Albums Albums { get; }
     internal CompanyBoard Board { get; }
+
+    internal Dependencies Deps { get; }
+
+    internal RelayClient Relay { get; }
+
+    internal RelayIdentity Identity { get; }
+
+    internal CastSync Cast { get; }
 
     internal static DownloadCache Cache { get; private set; } = null!;
 
@@ -66,11 +84,29 @@ public sealed class Plugin : IDalamudPlugin
     private readonly PlacementWindow placementWindow;
     private readonly BuildWindow buildWindow;
     private readonly SettingsWindow settingsWindow;
+    private readonly RemoteWindow remoteWindow;
 
     internal bool SettingsWindowOpen
     {
         get => settingsWindow.IsOpen;
         set => settingsWindow.IsOpen = value;
+    }
+
+    internal bool RemoteWindowOpen
+    {
+        get => remoteWindow.IsOpen;
+        set => remoteWindow.IsOpen = value;
+    }
+
+    internal VlcVideo? PlayerFor(string source)
+        => content.TryGetValue(source, out var entry) ? entry.Video : null;
+
+    internal string ConfigDirectory => PluginInterface.ConfigDirectory.FullName;
+
+    internal void ShowTroubleshooting()
+    {
+        settingsWindow.ShowTrouble();
+        settingsWindow.IsOpen = true;
     }
 
     internal bool BuildWindowOpen
@@ -84,6 +120,33 @@ public sealed class Plugin : IDalamudPlugin
         public IDalamudTextureWrap? Wrap;
 
         public AnimatedImage? Animation;
+
+        public VlcVideo? Video;
+
+        public void ReleaseContent()
+        {
+            Wrap?.Dispose();
+            Wrap = null;
+            Animation?.Dispose();
+            Animation = null;
+
+            Video?.StopAudio();
+
+            Video?.Dispose();
+            Video = null;
+        }
+
+        public volatile bool VideoSupervised;
+
+        public volatile bool VideoFinal;
+
+        public volatile bool VideoGaveUp;
+
+        public volatile bool Dropped;
+
+        public string? VideoState;
+
+        public DateTimeOffset VideoRevivedAt = DateTimeOffset.MinValue;
 
         public string? Error;
         public bool Loading;
@@ -99,6 +162,18 @@ public sealed class Plugin : IDalamudPlugin
 
     private readonly Dictionary<string, ContentEntry> content = new();
     private IDalamudTextureWrap? testCard;
+
+    private IDalamudTextureWrap?[]? idleFrames;
+
+    private bool idleFramesBuilt;
+
+    private const int IdleFrameCount = 9;
+
+    private static readonly TimeSpan StandbyPulsePeriod = TimeSpan.FromSeconds(2.4);
+
+    private const byte StandbyPeakGrey = 30;
+
+    private const int IdleFrameEdge = 4;
 
     private const int MaxConcurrentLoads = 1;
 
@@ -122,6 +197,8 @@ public sealed class Plugin : IDalamudPlugin
             var notes = new Dictionary<string, string>();
             foreach (var (path, entry) in content)
                 if (entry.Note is { } n) notes[path] = n;
+
+            CollectTextNotes(notes);
             return notes;
         }
     }
@@ -143,6 +220,14 @@ public sealed class Plugin : IDalamudPlugin
                 else images++;
             }
 
+            foreach (var notice in textPlates.Values)
+            {
+                if (notice.Bytes <= 0) continue;
+
+                bytes += notice.Bytes;
+                images++;
+            }
+
             return (bytes, images, animations);
         }
     }
@@ -153,7 +238,7 @@ public sealed class Plugin : IDalamudPlugin
 
     internal float AspectOf(ScreenPlacement s)
     {
-        var path = NormalisePath(s.CurrentSource(DateTimeOffset.UtcNow));
+        var path = NormalisePath(s.CurrentSource(RelayNow()));
         return !string.IsNullOrWhiteSpace(path)
                && content.TryGetValue(path, out var e) && e.Wrap is not null
             ? e.Aspect
@@ -162,7 +247,7 @@ public sealed class Plugin : IDalamudPlugin
 
     internal float HeightOf(ScreenPlacement s)
     {
-        var path = NormalisePath(s.CurrentSource(DateTimeOffset.UtcNow));
+        var path = NormalisePath(s.CurrentSource(RelayNow()));
         var aspect = !string.IsNullOrWhiteSpace(path)
                      && content.TryGetValue(path, out var e) && e.Wrap is not null
             ? e.Aspect
@@ -172,35 +257,70 @@ public sealed class Plugin : IDalamudPlugin
 
     private readonly List<ScreenRenderer.Panel> drawList = new();
 
+    internal UI.Fonts Fonts { get; }
+
+    private readonly Action openRemote;
+
+    private void OpenRemote() => remoteWindow.IsOpen = true;
+
     public Plugin()
     {
         Config = PluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
         Config.Initialise(PluginInterface);
 
-        var migratedAtLoad = Config.MigrateManifestUrls();
+        UiConfig = Config;
+
+        openRemote = OpenRemote;
+        VolumeControl.Initialise(Config, openRemote);
+
+        var migratedAtLoad = false;
         foreach (var s in Config.Screens) migratedAtLoad |= s.MigrateSources();
         if (migratedAtLoad) Config.Save();
 
         Game = new GameView();
         Renderer = new ScreenRenderer(Game);
-        Manifest = new ManifestService(Config);
+
+        Rooms = new RoomService(Config, PluginInterface.ConfigDirectory);
         Albums = new Albums();
         Cache = new DownloadCache(PluginInterface.ConfigDirectory);
-        Board = new CompanyBoard(Config);
+        Board = new CompanyBoard();
+
+        Relay = new RelayClient(new System.IO.FileInfo(
+            System.IO.Path.Combine(PluginInterface.ConfigDirectory.FullName, "relay-clock.json")));
+        Identity = new RelayIdentity(Config);
+
+        Cast = new CastSync(Relay, LogVideo, DropCastContent);
+        Probe = new VideoProbe(Game, PluginInterface.ConfigDirectory.FullName);
+
+        try { MediaFetch.TidyAtStartup(VideoCacheDirectory, LogVideo); } catch { }
+        Deps = new Dependencies(PluginInterface.ConfigDirectory);
+
+        Fonts = new UI.Fonts();
+        UI.Chrome.Attach(Fonts);
 
         placementWindow = new PlacementWindow(this);
         buildWindow = new BuildWindow(this);
         settingsWindow = new SettingsWindow(this);
+        remoteWindow = new RemoteWindow(this);
         windows.AddWindow(placementWindow);
         windows.AddWindow(buildWindow);
         windows.AddWindow(settingsWindow);
+        windows.AddWindow(remoteWindow);
 
         Commands.AddHandler(CommandName, new CommandInfo(OnCommand)
         {
-            HelpMessage = "Open the DesCast placement editor. /descast refresh checks for new pictures now.",
+            HelpMessage = "Open the DesCast placement editor. /descast play <link> puts a video "
+                          + "on the selected screen, /descast music <link> plays sound with no "
+                          + "picture, /descast cast <link> plays it for everybody in the room, "
+                          + "/descast volume up|down|<0-100> sets how loud it is for "
+                          + "you, /descast on|off|power switches a screen on and off, "
+                          + "/descast remote opens the remote — pause, seek and volume — and "
+                          + "/descast refresh checks for new pictures now.",
         });
 
         PluginInterface.UiBuilder.Draw += OnDraw;
+
+        Framework.Update += OnUpdate;
 
         PluginInterface.UiBuilder.DisableUserUiHide = true;
         PluginInterface.UiBuilder.DisableAutomaticUiHide = true;
@@ -214,14 +334,120 @@ public sealed class Plugin : IDalamudPlugin
     private void OnCommand(string command, string args)
     {
 
+        if (args.Trim().StartsWith("play", StringComparison.OrdinalIgnoreCase))
+        {
+            PlayCommand(args.Trim()[4..].Trim(), music: false);
+            return;
+        }
+
+        if (args.Trim().StartsWith("music", StringComparison.OrdinalIgnoreCase))
+        {
+            PlayCommand(args.Trim()[5..].Trim(), music: true);
+            return;
+        }
+
+        if (args.Trim().StartsWith("volume", StringComparison.OrdinalIgnoreCase)
+            || args.Trim().StartsWith("vol", StringComparison.OrdinalIgnoreCase))
+        {
+            var rest = args.Trim();
+            rest = rest[(rest.StartsWith("volume", StringComparison.OrdinalIgnoreCase) ? 6 : 3)..]
+                .Trim();
+
+            var aimed = AimedVolume();
+            if (aimed is null)
+            {
+                Chat.Print("DesCast: look at a screen first — the volume follows whichever "
+                           + "television you are facing, because a venue has several.");
+                return;
+            }
+
+            var at = aimed.Value.Screen;
+            if (rest.Equals("up", StringComparison.OrdinalIgnoreCase)) VolumeControl.Nudge(at, +1);
+            else if (rest.Equals("down", StringComparison.OrdinalIgnoreCase)) VolumeControl.Nudge(at, -1);
+            else if (int.TryParse(rest, out var level)) VolumeControl.SetPercent(at, level);
+            else if (rest.Length == 0)
+
+                VolumeControl.Reveal(at);
+            else
+                Chat.Print("DesCast: /descast volume up, /descast volume down, or "
+                           + "/descast volume 60.");
+            return;
+        }
+
+        if (args.Trim().Equals("remote", StringComparison.OrdinalIgnoreCase))
+        {
+            remoteWindow.IsOpen = true;
+            return;
+        }
+
+        if (args.Trim().StartsWith("cast", StringComparison.OrdinalIgnoreCase))
+        {
+            CastCommand(args.Trim()[4..].Trim());
+            return;
+        }
+
+        var trimmed = args.Trim();
+        if (trimmed.Equals("off", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("on", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("power", StringComparison.OrdinalIgnoreCase))
+        {
+            PowerCommand(trimmed);
+            return;
+        }
+
         if (args.Trim().Equals("refresh", StringComparison.OrdinalIgnoreCase))
         {
             Albums.RefreshNow();
-            Manifest.RefreshNow();
+            Rooms.RefreshNow();
 
             ForgetAllContent();
 
             Chat.Print("DesCast: checking for new pictures.");
+            return;
+        }
+
+        if (args.Trim().Equals("probe", StringComparison.OrdinalIgnoreCase))
+        {
+            Chat.Print(Probe.Arm()
+                ? "DesCast: video probe armed. The next frame will stall for about half a "
+                  + "second while it measures — that is the measurement, not a fault."
+                : "DesCast: the video probe is already running.");
+            return;
+        }
+
+        if (args.Trim().Equals("cost", StringComparison.OrdinalIgnoreCase))
+        {
+            if (FrameCost.Armed)
+            {
+                Chat.Print($"DesCast: already measuring, {FrameCost.Remaining:0} seconds left.");
+                return;
+            }
+
+            FrameCost.Arm(FrameCost.DefaultWindowSeconds);
+            Chat.Print($"DesCast: measuring frame cost for {FrameCost.DefaultWindowSeconds} "
+                       + "seconds, then writing cost.log. Go and stand wherever you want the "
+                       + "answer for.");
+            return;
+        }
+
+        if (args.Trim().Equals("deps", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var line in Deps.Begin()) Chat.Print(line);
+            return;
+        }
+
+        if (args.Trim().Equals("log", StringComparison.OrdinalIgnoreCase))
+        {
+            var size = LogUpload.Build(Config, PluginInterface.ConfigDirectory.FullName);
+            ShowTroubleshooting();
+            Chat.Print($"DesCast: {size / 1024} KB of log is ready. Nothing has been sent — "
+                       + "read it in the window that just opened, then press \"Send it\".");
+            return;
+        }
+
+        if (args.Trim().Equals("audio", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var line in DescribeSpatialAudio()) Chat.Print(line);
             return;
         }
 
@@ -233,7 +459,8 @@ public sealed class Plugin : IDalamudPlugin
             try
             {
                 if (!PluginInterface.ConfigDirectory.Exists) PluginInterface.ConfigDirectory.Create();
-                System.IO.File.AppendAllText(path, text + Environment.NewLine);
+
+                System.IO.File.AppendAllText(path, LogScrub.Clean(text) + Environment.NewLine);
                 Chat.Print($"DesCast: interface dumped to {path}");
             }
             catch (Exception ex)
@@ -250,64 +477,418 @@ public sealed class Plugin : IDalamudPlugin
     {
         foreach (var s in Config.Screens)
             if (s.Enabled && location.Matches(s)) return true;
-        foreach (var s in Manifest.Screens)
+        foreach (var s in Rooms.Screens)
             if (s.Enabled && location.Matches(s)) return true;
         return false;
     }
-
-    internal bool AnyScreensFrom(GameView.HouseLocation location) => AnyScreensHere(location);
 
     private IEnumerable<ScreenPlacement> ScreensHere(GameView.HouseLocation location)
     {
         foreach (var s in Config.Screens)
             if (s.Enabled && location.Matches(s)) yield return s;
-        foreach (var s in Manifest.Screens)
+        foreach (var s in Rooms.Screens)
             if (s.Enabled && location.Matches(s)) yield return s;
     }
 
-    private void OnDraw()
+    private IEnumerable<ScreenPlacement> PoweredScreensHere(GameView.HouseLocation location)
+    {
+        foreach (var s in ScreensHere(location))
+            if (s.Powered) yield return s;
+    }
+
+    internal VolumeControl.Target? AimedVolume() => VolumeControl.Aimed;
+
+    private void RefreshVolumeTarget()
     {
 
-        if (!GameGui.GameUiHidden) windows.Draw();
+        if (!Config.Enabled || !ClientState.IsLoggedIn) { Unaim(); return; }
 
-        SweepContent();
+        if (Game.GetLocation() is not { } location) { Unaim(); return; }
+        if (Game.GetCamera() is not { } camera) { Unaim(); return; }
 
-        FollowLayoutMode();
+        try
+        {
+
+            VolumeControl.Aim(ScreenAim.Pick(camera, ScreensHere(location)));
+        }
+        catch (InvalidOperationException)
+        {
+
+        }
+
+        try
+        {
+            ScreenHint.Near(NearestRadio(location), AnyScreensHere(location));
+        }
+        catch (InvalidOperationException)
+        {
+
+        }
+    }
+
+    private static void Unaim()
+    {
+        VolumeControl.Aim(null);
+        ScreenHint.Near(null, false);
+    }
+
+    private ScreenPlacement? NearestRadio(GameView.HouseLocation location)
+    {
+        ScreenPlacement? best = null;
+        var bestDistance = float.MaxValue;
+        Vector3? ear = null;
+
+        foreach (var s in ScreensHere(location))
+        {
+            if (!IsSilentSpeaker(s)) continue;
+
+            ear ??= SpatialAudio.Ear();
+            if (ear is not { } at) return null;
+
+            var distance = Vector3.Distance(at, s.Position);
+            if (distance > ScreenHint.NearYalms || distance >= bestDistance) continue;
+
+            bestDistance = distance;
+            best = s;
+        }
+
+        return best;
+    }
+
+    internal IEnumerable<ScreenPlacement> DevicesHere(GameView.HouseLocation location)
+        => ScreensHere(location);
+
+    internal bool SetPower(ScreenPlacement screen, bool on)
+    {
+        if (screen.Powered == on) return false;
+        screen.Powered = on;
+        Config.Save();
+
+        if (on) RetryGivenUpSources(screen);
+
+        return true;
+    }
+
+    private void RetryGivenUpSources(ScreenPlacement screen)
+    {
+        foreach (var src in screen.Sources)
+        {
+            var path = NormalisePath(src);
+            if (path.Length == 0) continue;
+            if (!content.TryGetValue(path, out var e) || !e.VideoGaveUp) continue;
+
+            LogVideo("switched on again, so the link that was given up on gets another go");
+            ForgetContent(path);
+        }
+    }
+
+    internal bool TogglePower(ScreenPlacement screen) => SetPower(screen, !screen.Powered);
+
+    internal static bool IsSilentSpeaker(ScreenPlacement s)
+    {
+        if (s.Sources.Count == 0) return false;
+
+        foreach (var src in s.Sources)
+            if (!IsMusicSource(src)) return false;
+
+        return true;
+    }
+
+    private void RelayTick()
+    {
+
+        Identity.Pump();
+
+        if (!string.IsNullOrWhiteSpace(Config.RelayUrl))
+        {
+
+            Identity.MintIfMissing(Config.RelayUrl);
+
+            if (!Identity.Busy)
+            {
+                var room = RelayRoomHere();
+                if (room.Length > 0) Relay.Connect(Config.RelayUrl, room, Config.RelayToken);
+
+                else if (Relay.State != RelayClient.Status.Off) Relay.Disconnect();
+            }
+        }
+        else if (Relay.State != RelayClient.Status.Off) Relay.Disconnect();
+
+        Rooms.Tick();
+
+        if (Relay.Room != castRoom)
+        {
+            castRoom = Relay.Room;
+            Cast.OnRoomChanged();
+        }
+
+        if (Relay.ConsumeRelayRestarted()) Cast.OnRelayRestarted();
+
+        while (Relay.TryDequeue(out var ev) && ev is not null)
+        {
+
+            Log.Debug($"[relay] {ev.Type} #{ev.Id} stamped {ev.RelayStampMs}");
+            Cast.Handle(ev);
+        }
+
+        Cast.Tick(Config.Enabled && ClientState.IsLoggedIn
+                      ? Game.GetLocation()?.Id ?? 0
+                      : 0);
+    }
+
+    private string? castRoom;
+
+    internal string RelayRoomForHere { get; private set; } = string.Empty;
+
+    private string RelayRoomHere()
+    {
+        if (Game.GetLocation() is { } location)
+        {
+
+            var houseId = location.Id.ToString();
+
+            if (Rooms.MyRoomIdFor(houseId) is { Length: > 0 } mine && !Config.IsPaused(mine))
+                RelayRoomForHere = mine;
+            else if (RoomFollowedHere(houseId) is { } followed)
+                RelayRoomForHere = followed;
+        }
+
+        return RelayRoomForHere;
+    }
+
+    private string? RoomFollowedHere(string houseId)
+    {
+        string? first = null;
+
+        foreach (var room in Rooms.Rooms)
+        {
+            if (room.HouseId != houseId) continue;
+            if (Config.IsPaused(room.Id)) continue;
+            if (room.Mine) return room.Id;
+            first ??= room.Id;
+        }
+
+        return first;
+    }
+
+    private void DropCastContent(string source)
+    {
+        var path = NormalisePath(source);
+        if (path.Length == 0 || !content.Remove(path, out var stale)) return;
+
+        stale.Dropped = true;
+        stale.Video?.StopAudio();
+
+        var corpse = stale.Video;
+        stale.Video = null;
+        stale.ReleaseContent();
+
+        if (corpse is not null) _ = System.Threading.Tasks.Task.Run(() => corpse.Dispose());
+    }
+
+    private void OnUpdate(IFramework framework)
+    {
+        if (!FrameCost.Armed)
+        {
+            UpdateFrame();
+            return;
+        }
+
+        FrameCost.BeginUpdate();
+
+        var opened = FrameCost.Open();
+        try
+        {
+            UpdateFrame();
+        }
+        finally
+        {
+            FrameCost.Span(FrameCost.Slot.UpdateTotal, opened.Ticks, opened.Bytes);
+        }
+    }
+
+    private void UpdateFrame()
+    {
+
+        RefreshVolumeTarget();
+        VolumeControl.TickKeys();
+
+        FrameCost.Mark(FrameCost.Slot.Keys);
+
+        if (System.Threading.Volatile.Read(ref videosWithAudio) == 0) return;
 
         if (!Config.Enabled) return;
         if (!ClientState.IsLoggedIn) return;
 
-        Board.Tick();
-        Manifest.Tick();
-
         var location = Game.GetLocation();
         if (location is null) return;
-        if (!AnyScreensHere(location.Value)) return;
 
-        if (!Game.Ready && !Game.Initialise()) return;
-        if (!Renderer.Initialised && !Renderer.Initialise()) return;
+        var ear = SpatialAudio.Ear();
+        if (ear is null) return;
 
-        Game.CaptureDepth();
+        try
+        {
 
-        var cam = Game.GetCamera();
-        if (cam is null) return;
+            Spatial.Tick(ear.Value, PoweredScreensHere(location.Value), Game.InTheOpen());
+        }
+        catch (InvalidOperationException)
+        {
+
+        }
+
+        FrameCost.Mark(FrameCost.Slot.Spatial);
+    }
+
+    internal readonly SpatialAudio Spatial = new();
+
+    private void OnDraw()
+    {
+
+        Dormancy.Observe();
+
+        if (!FrameCost.Armed)
+        {
+            DrawFrame();
+            return;
+        }
+
+        var measuredAt = Game.GetLocation();
+
+        FrameCost.BeginDraw(
+            (ushort)Dormancy.Territory,
+            measuredAt is not null,
+            measuredAt is not null && AnyScreensHere(measuredAt.Value),
+            Dormancy.PlaceName);
+
+        var opened = FrameCost.Open();
+        try
+        {
+            DrawFrame();
+        }
+        finally
+        {
+            FrameCost.Span(FrameCost.Slot.DrawTotal, opened.Ticks, opened.Bytes);
+        }
+    }
+
+    private void DrawFrame()
+    {
+
+        Probe.TickOnRenderThread();
+        FrameCost.Mark(FrameCost.Slot.Probe);
+
+        Fonts.Tick();
+        VolumeControl.Tick(GameGui.GameUiHidden);
+
+        ScreenHint.Tick(Config, GameGui.GameUiHidden, openRemote);
+
+        FrameCost.Mark(FrameCost.Slot.Volume);
+
+        if (!GameGui.GameUiHidden) windows.Draw();
+        FrameCost.Mark(FrameCost.Slot.Windows);
+
+        SweepContent();
+        FrameCost.Mark(FrameCost.Slot.Sweep);
+
+        SilenceUnwatchedAudio();
+        FrameCost.Mark(FrameCost.Slot.Silence);
+
+        FollowLayoutMode();
+        FrameCost.Mark(FrameCost.Slot.Layout);
+
+        if (!Config.Enabled) return;
+        if (!ClientState.IsLoggedIn) return;
+
+        if (Dormancy.Awake)
+        {
+            Board.Tick();
+            FrameCost.Mark(FrameCost.Slot.Board);
+        }
+
+        RelayTick();
+        FrameCost.Mark(FrameCost.Slot.Relay);
+
+        var location = Game.GetLocation();
+        if (location is null)
+        {
+            FrameCost.Mark(FrameCost.Slot.Location);
+            return;
+        }
+
+        var screensHere = AnyScreensHere(location.Value);
+        FrameCost.Mark(FrameCost.Slot.Location);
+        if (!screensHere) return;
+
+        var built = FrameCost.Open();
+        var anyPanels = BuildPanels(location.Value);
+        FrameCost.Span(FrameCost.Slot.BuildPanels, built.Ticks, built.Bytes);
+        if (anyPanels)
+        {
+            var composed = FrameCost.Open();
+            Composite();
+            FrameCost.Span(FrameCost.Slot.Render, composed.Ticks, composed.Bytes);
+        }
+
+        if (!GameGui.GameUiHidden) buildWindow.DrawGizmo();
+    }
+
+    private bool BuildPanels(GameView.HouseLocation location)
+    {
+        if (!Game.Ready && !Game.Initialise()) return false;
+        if (!Renderer.Initialised && !Renderer.Initialise()) return false;
 
         drawList.Clear();
         var migrated = false;
         foreach (var s in Config.Screens)
-            if (s.Enabled && location.Value.Matches(s))
-                migrated |= location.Value.MigrateIdentity(s);
+            if (s.Enabled && location.Matches(s))
+                migrated |= location.MigrateIdentity(s);
         if (migrated) Config.Save();
 
-        foreach (var s in ScreensHere(location.Value))
+        var relayNow = RelayNow();
+
+        foreach (var s in ScreensHere(location))
         {
-            var now = DateTimeOffset.UtcNow;
+            var now = relayNow;
+
+            if (!s.Powered)
+            {
+
+                if (IsSilentSpeaker(s)) continue;
+
+                var offHandle = IdleHandle(waiting: false);
+                if (offHandle == 0) continue;
+
+                var offPanelAspect = s.Width / MathF.Max(s.HeightFor(0f), 0.0001f);
+                var (offUv, offClip) = FitUv(s.Fit, offPanelAspect, 0f);
+
+                drawList.Add(new ScreenRenderer.Panel(
+                    s.Position,
+                    s.AxisX,
+                    s.AxisYFor(0f),
+
+                    s.Opacity,
+                    1f, 1f, 1f, Vector3.One,
+                    s.EdgeSoftness,
+                    offUv,
+                    offClip,
+                    s.Thickness,
+                    s.EdgeColour,
+                    offHandle,
+
+                    0, offUv, 0f, (int)ScreenPlacement.Transition.Cut));
+                continue;
+            }
 
             var slides = ExpandSources(s);
 
             foreach (var slide in slides) TouchContent(slide);
 
-            var handle = GetContentHandle(SlideAt(slides, s, now, 0), out var imageAspect);
+            AimScreenAudio(s, slides);
+
+            var blankAspect = s.Width / MathF.Max(s.HeightFor(0f), 0.0001f);
+
+            var handle = GetContentHandle(
+                SlideAt(slides, s, now, 0), out var imageAspect, blankAspect);
             if (handle == 0) continue;
 
             var panelAspect = s.Width / MathF.Max(s.HeightFor(imageAspect), 0.0001f);
@@ -315,7 +896,9 @@ public sealed class Plugin : IDalamudPlugin
 
             var next = SlideAt(slides, s, now, 1);
             var nextAspect = 0f;
-            var nextHandle = next.Length > 0 ? GetContentHandle(next, out nextAspect) : 0;
+            var nextHandle = next.Length > 0
+                ? GetContentHandle(next, out nextAspect, blankAspect)
+                : 0;
 
             var progress = s.ChangeProgressAt(now, slides.Count);
             var (nextUv, _) = FitUv(s.Fit, panelAspect, nextAspect);
@@ -338,9 +921,20 @@ public sealed class Plugin : IDalamudPlugin
                 nextHandle,
                 nextUv,
                 progress,
-                (int)s.Change));
+                (int)s.Change,
+                VolumeControl.OsdFor(s, panelAspect)));
         }
-        if (drawList.Count == 0) return;
+
+        return drawList.Count > 0;
+    }
+
+    private void Composite()
+    {
+
+        Game.CaptureDepth();
+
+        var cam = Game.GetCamera();
+        if (cam is null) return;
 
         var viewport = ImGui.GetMainViewport();
         var size = viewport.Size;
@@ -365,6 +959,9 @@ public sealed class Plugin : IDalamudPlugin
 
     private List<string> ExpandSources(ScreenPlacement s)
     {
+
+        if (Cast.SourcesFor(s.Name) is { Count: > 0 } cast) return cast;
+
         var anyAlbum = false;
         foreach (var src in s.Sources)
             if (Albums.IsAlbum(src)) { anyAlbum = true; break; }
@@ -407,20 +1004,69 @@ public sealed class Plugin : IDalamudPlugin
             : (ratio > 1f ? new Vector2(ratio, 1f) : new Vector2(1f, 1f / ratio), true);
     }
 
-    private nint GetContentHandle(string rawPath, out float aspect)
+    private static readonly TimeSpan VideoRevivalFloor = TimeSpan.FromSeconds(30);
+
+    private static bool VideoEntryNeedsRevival(string path, ContentEntry e)
+    {
+
+        if (!IsPlayableMedia(path)) return false;
+
+        if (e.VideoSupervised || e.VideoFinal || e.Loading) return false;
+
+        if (DateTimeOffset.UtcNow - e.VideoRevivedAt < VideoRevivalFloor) return false;
+
+        return e.Video is not { } v || v.Error is not null || !v.Running;
+    }
+
+    private nint GetContentHandle(string rawPath, out float aspect, float panelAspect = 0f)
     {
         aspect = 0f;
-        var testCardHandle = (nint)(EnsureTestCard()?.Handle.Handle ?? 0);
 
         var path = NormalisePath(rawPath);
         if (string.IsNullOrWhiteSpace(path))
         {
 
-            return testCardHandle;
+            return NoSourceHandle(panelAspect);
+        }
+
+        if (IsTextSource(path)) return TextHandle(path, panelAspect);
+
+        if (content.TryGetValue(path, out var dead) && VideoEntryNeedsRevival(path, dead))
+        {
+            dead.VideoRevivedAt = DateTimeOffset.UtcNow;
+            dead.Dropped = true;
+            content.Remove(path);
+
+            LogVideo("the stream is dead and nothing is supervising it; "
+                     + $"dropping the entry so it starts again — last error: {dead.Error ?? "(none)"}");
+
+            dead.Video?.StopAudio();
+
+            var corpse = dead.Video;
+            dead.Video = null;
+            if (corpse is not null)
+                _ = System.Threading.Tasks.Task.Run(() => corpse.Dispose());
         }
 
         if (content.TryGetValue(path, out var entry))
         {
+
+            if (entry.Video is { } vid)
+            {
+
+                if (vid.AudioOnly) return PlacementCardHandle();
+
+                var handle = vid.PumpOnRenderThread();
+                if (handle != 0)
+                {
+                    aspect = vid.Aspect;
+                    return handle;
+                }
+
+                return IdleHandle(waiting: !entry.VideoFinal);
+            }
+
+            if (IsMusicSource(path)) return PlacementCardHandle();
 
             if (entry.Animation is { Frames.Length: > 0 } anim)
             {
@@ -428,16 +1074,25 @@ public sealed class Plugin : IDalamudPlugin
                 return anim.HandleAt(DateTimeOffset.UtcNow);
             }
 
-            if (entry.Wrap is not { } w) return testCardHandle;
+            if (entry.VideoGaveUp) return NoSourceHandle(panelAspect);
+
+            var stillComing = IsPlayableMedia(path) ? !entry.VideoFinal : entry.Error is null;
+            if (entry.Wrap is not { } w) return IdleHandle(waiting: stillComing);
             aspect = entry.Aspect;
             return (nint)w.Handle.Handle;
         }
 
-        if (loadsInFlight >= MaxConcurrentLoads) return testCardHandle;
+        if (loadsInFlight >= MaxConcurrentLoads) return IdleHandle(waiting: true);
 
         entry = new ContentEntry { Loading = true };
         content[path] = entry;
         System.Threading.Interlocked.Increment(ref loadsInFlight);
+
+        if (IsPlayableMedia(path))
+        {
+            BeginVideo(path, entry);
+            return IsMusicSource(path) ? PlacementCardHandle() : IdleHandle(waiting: true);
+        }
 
         _ = System.Threading.Tasks.Task.Run(async () =>
         {
@@ -504,9 +1159,10 @@ public sealed class Plugin : IDalamudPlugin
             }
             catch (Exception ex)
             {
-                entry.Error = ex.Message;
+
+                entry.Error = LogScrub.Clean(ex.Message);
                 entry.Loading = false;
-                Log.Warning($"Could not load screen image '{path}': {ex.Message}");
+                Log.Warning(LogScrub.Clean($"Could not load screen image '{path}': {ex.Message}"));
             }
             finally
             {
@@ -514,7 +1170,7 @@ public sealed class Plugin : IDalamudPlugin
             }
         });
 
-        return testCardHandle;
+        return IdleHandle(waiting: true);
     }
 
     private static readonly System.Net.Http.HttpClient Http = new()
@@ -527,6 +1183,54 @@ public sealed class Plugin : IDalamudPlugin
     internal static bool IsWebUrl(string s)
         => s.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
         || s.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+
+    internal const string VideoPrefix = "video:";
+
+    internal const string MusicPrefix = "music:";
+
+    internal const string TextPrefix = "text:";
+
+    internal const string BoardToken = "@board";
+
+    internal static bool IsTextSource(string s)
+        => s.StartsWith(TextPrefix, StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsBoardSource(string s)
+        => s.Length == TextPrefix.Length + BoardToken.Length
+           && IsTextSource(s)
+           && s.AsSpan(TextPrefix.Length).Equals(BoardToken, StringComparison.OrdinalIgnoreCase);
+
+    private string NoticeFrom(string source)
+    {
+        var body = source.Length > TextPrefix.Length
+            ? source[TextPrefix.Length..].Trim()
+            : string.Empty;
+
+        return body.Equals(BoardToken, StringComparison.OrdinalIgnoreCase)
+            ? Board.Announcement
+            : body;
+    }
+
+    internal static bool IsVideoSource(string s)
+        => s.StartsWith(VideoPrefix, StringComparison.OrdinalIgnoreCase);
+
+    internal static bool IsMusicSource(string s)
+        => s.StartsWith(MusicPrefix, StringComparison.OrdinalIgnoreCase);
+
+    internal static bool IsPlayableMedia(string s) => IsVideoSource(s) || IsMusicSource(s);
+
+    internal static string MediaPageUrl(string source)
+    {
+        if (IsVideoSource(source))
+            return source.Length > VideoPrefix.Length
+                ? source[VideoPrefix.Length..].Trim() : string.Empty;
+
+        if (IsMusicSource(source))
+            return source.Length > MusicPrefix.Length
+                ? source[MusicPrefix.Length..].Trim() : string.Empty;
+
+        return string.Empty;
+    }
 
     internal static string ResolveImageUrl(string url)
     {
@@ -554,24 +1258,6 @@ public sealed class Plugin : IDalamudPlugin
         return Newtonsoft.Json.JsonConvert.SerializeObject(manifest, Newtonsoft.Json.Formatting.Indented);
     }
 
-    internal static string CollapseToCode(string input)
-    {
-        var text = (input ?? string.Empty).Trim().Trim('"');
-        if (text.Length == 0) return text;
-
-        if (IsPasteId(text)) return text;
-
-        var probe = text.Contains("://") ? text : "https://" + text;
-        if (!Uri.TryCreate(probe, UriKind.Absolute, out var uri)) return text;
-
-        if (!uri.Host.EndsWith("pastebin.com", StringComparison.OrdinalIgnoreCase)) return text;
-
-        var seg = uri.AbsolutePath.Trim('/').Split('/');
-        var last = seg.Length > 0 ? seg[^1] : string.Empty;
-
-        return IsPasteId(last) ? last : text;
-    }
-
     internal static bool IsPasteId(string s)
     {
         if (s.Length != 8) return false;
@@ -585,17 +1271,6 @@ public sealed class Plugin : IDalamudPlugin
             else return false;
         }
         return hasDigit && hasLetter;
-    }
-
-    internal string BuildCompanyManifest(IReadOnlyList<string> memberFiles)
-    {
-        var manifest = new Manifest();
-        foreach (var raw in memberFiles)
-        {
-            var url = raw.Trim();
-            if (url.Length > 0) manifest.Include.Add(url);
-        }
-        return Newtonsoft.Json.JsonConvert.SerializeObject(manifest, Newtonsoft.Json.Formatting.Indented);
     }
 
     internal static System.Threading.Tasks.Task<string> FetchTextAsync(
@@ -710,8 +1385,9 @@ public sealed class Plugin : IDalamudPlugin
         var path = NormalisePath(rawPath);
         if (!content.Remove(path, out var entry)) return;
 
-        entry.Wrap?.Dispose();
-        entry.Animation?.Dispose();
+        entry.Dropped = true;
+
+        entry.ReleaseContent();
     }
 
     private static readonly string[] LayoutAddons =
@@ -724,17 +1400,9 @@ public sealed class Plugin : IDalamudPlugin
 
     private void FollowLayoutMode()
     {
-        var inLayout = false;
-        foreach (var name in LayoutAddons)
-        {
+        var inLayout = Dormancy.Awake && Game.CanPlaceHere() && AnyLayoutAddonVisible();
 
-            var addon = GameGui.GetAddonByName(name, 1);
-            if (addon.Address == nint.Zero || !addon.IsVisible) continue;
-            inLayout = true;
-            break;
-        }
-
-        if (inLayout && !BuildWindowOpen && Game.CanPlaceHere())
+        if (inLayout && !BuildWindowOpen)
         {
             BuildWindowOpen = true;
             buildOpenedByLayout = true;
@@ -746,6 +1414,19 @@ public sealed class Plugin : IDalamudPlugin
         }
     }
 
+    private bool AnyLayoutAddonVisible()
+    {
+        foreach (var name in LayoutAddons)
+        {
+
+            var addon = GameGui.GetAddonByName(name, 1);
+            if (addon.Address == nint.Zero || !addon.IsVisible) continue;
+            return true;
+        }
+
+        return false;
+    }
+
     private void TouchContent(string rawPath)
     {
         if (string.IsNullOrWhiteSpace(rawPath)) return;
@@ -755,6 +1436,134 @@ public sealed class Plugin : IDalamudPlugin
 
     private static readonly TimeSpan ContentIdleTimeout = TimeSpan.FromMinutes(2);
 
+    private static readonly TimeSpan AudioWatchedGrace = TimeSpan.FromMilliseconds(250);
+
+    private void SilenceUnwatchedAudio()
+    {
+
+        if (content.Count == 0)
+        {
+            System.Threading.Volatile.Write(ref videosWithAudio, 0);
+            return;
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        var withAudio = 0;
+        foreach (var (source, entry) in content)
+        {
+            if (entry.Video is not { } video) continue;
+            withAudio++;
+
+            var watched = now - entry.LastWanted <= AudioWatchedGrace;
+
+            var held = Cast.Holds(source);
+            video.SetWatched(watched && !held);
+
+            Cast.Observe(source, video, watched && !held);
+
+            video.TickSpatial();
+        }
+
+        System.Threading.Volatile.Write(ref videosWithAudio, withAudio);
+    }
+
+    private int videosWithAudio;
+
+    private IEnumerable<string> DescribeSpatialAudio()
+    {
+        var lines = new List<string>();
+
+        var location = Game.GetLocation();
+
+        var mode = location is null
+            ? "no curve (nothing in earshot)"
+            : Game.InTheOpen() ? "outdoor (inverse-square)" : "indoor (reverberant)";
+
+        lines.Add($"DesCast audio: {mode}; sampler {Spatial.Probes} rays over {Spatial.Ticks} ticks, "
+                  + $"mean {Spatial.AverageMicroseconds:0.0} us/tick, worst {Spatial.WorstMicroseconds:0.0} us");
+
+        if (Spatial.OcclusionError is { } err)
+            lines.Add($"  occlusion OFF for this session: {err}");
+
+        if (location is null)
+        {
+            lines.Add("  not in a house, so nothing is being sampled.");
+        }
+        else
+        {
+            var any = false;
+            foreach (var s in ScreensHere(location.Value))
+            {
+                any = true;
+                if (s.Audio is not { Sampled: true } aim)
+                {
+                    lines.Add($"  {s.Name}: not sampled yet");
+                    continue;
+                }
+
+                var db = aim.Gain <= 0.0001f
+                    ? "-inf"
+                    : (20f * MathF.Log10(aim.Gain)).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture);
+
+                lines.Add($"  {s.Name}: {aim.Distance:0.0} yalms, occlusion {aim.Occlusion:0.00}"
+                          + $" ({aim.Primed}/{SpatialAudio.ProbePoints} rays), target gain {aim.Gain:0.000} ({db} dB)");
+
+                foreach (var slide in ExpandSources(s))
+                    if (content.TryGetValue(NormalisePath(slide), out var entry) && entry.Video is { } v)
+                        lines.Add("    " + v.DescribeSpatial());
+            }
+
+            if (!any) lines.Add("  no screens in this room.");
+        }
+
+        lines.Add(VolumeControl.Aimed is { } aimedAt
+            ? $"  aimed at: {aimedAt.Name} — volume {aimedAt.Percent}%"
+            : "  aimed at: nothing (volume keys and the remote's volume row do nothing)");
+        lines.Add($"  loudness: {Loudness.Fetched} fetched, {Loudness.Hits} from cache, "
+                  + $"{Loudness.Failures} failed, {Loudness.Unsupported} not a YouTube page");
+
+        var row = new System.Text.StringBuilder("  curve:");
+        foreach (var d in new[] { 0f, 5f, 10f, 15f, 25f, 35f, 45f, 55f })
+        {
+            var g = SpatialAudio.DistanceGain(d);
+            var db = g <= 0.0001f ? "-inf" : (20f * MathF.Log10(g)).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture);
+            row.Append($" {d:0}y={db}dB");
+        }
+        lines.Add(row.ToString());
+
+        try
+        {
+            if (!PluginInterface.ConfigDirectory.Exists) PluginInterface.ConfigDirectory.Create();
+            var path = System.IO.Path.Combine(PluginInterface.ConfigDirectory.FullName, "audio.log");
+            System.IO.File.AppendAllLines(path,
+                new[] { $"--- {DateTimeOffset.Now:u} ---" }, System.Text.Encoding.UTF8);
+
+            var scrubbed = new List<string>(lines.Count);
+            foreach (var l in lines) scrubbed.Add(LogScrub.Clean(l));
+            System.IO.File.AppendAllLines(path, scrubbed, System.Text.Encoding.UTF8);
+            lines.Add($"  (also written to {path})");
+        }
+        catch (Exception ex)
+        {
+            lines.Add($"  could not write audio.log: {ex.Message}");
+        }
+
+        return lines;
+    }
+
+    private void AimScreenAudio(ScreenPlacement s, List<string> slides)
+    {
+        if (s.Audio is not { Sampled: true } aim) return;
+
+        var dull = SpatialAudio.DistanceDull(aim.Distance);
+
+        var userGain = VolumeControl.GainFor(s);
+
+        foreach (var slide in slides)
+            if (content.TryGetValue(NormalisePath(slide), out var entry))
+                entry.Video?.AimSpatial(aim.Gain, aim.Muffle, dull, userGain);
+    }
+
     private DateTimeOffset lastSweep = DateTimeOffset.MinValue;
 
     private void SweepContent()
@@ -762,6 +1571,8 @@ public sealed class Plugin : IDalamudPlugin
         var now = DateTimeOffset.UtcNow;
         if (now - lastSweep < TimeSpan.FromSeconds(10)) return;
         lastSweep = now;
+
+        SweepTextPlates(now);
 
         List<string>? drop = null;
 
@@ -780,8 +1591,10 @@ public sealed class Plugin : IDalamudPlugin
         foreach (var path in drop)
         {
             if (!content.Remove(path, out var entry)) continue;
-            entry.Wrap?.Dispose();
-            entry.Animation?.Dispose();
+
+            entry.Dropped = true;
+
+            entry.ReleaseContent();
         }
 
         Log.Debug($"DesCast released {drop.Count} cached picture(s).");
@@ -791,11 +1604,1496 @@ public sealed class Plugin : IDalamudPlugin
     {
         foreach (var e in content.Values)
         {
-            e.Wrap?.Dispose();
-            e.Animation?.Dispose();
+            e.Dropped = true;
+            e.ReleaseContent();
         }
 
         content.Clear();
+    }
+
+    private void PlayCommand(string url, bool music)
+    {
+        var location = Game.GetLocation();
+
+        var mine = new List<ScreenPlacement>();
+        foreach (var s in Config.Screens)
+            if (location is null || location.Value.Matches(s)) mine.Add(s);
+
+        if (url.Length == 0)
+        {
+            var any = false;
+            foreach (var s in mine)
+            {
+                var src = s.CurrentSource(RelayNow());
+
+                if (!IsPlayableMedia(src)) continue;
+
+                any = true;
+                content.TryGetValue(NormalisePath(src), out var e);
+
+                if (e?.Video is { Error: null } v && v.Running)
+                    Chat.Print($"DesCast: {s.Name} — {v.Describe()}");
+                else if (e?.VideoState is { Length: > 0 } state)
+                    Chat.Print($"DesCast: {s.Name} — {state}");
+                else if (e?.Video is { } dead)
+                    Chat.Print($"DesCast: {s.Name} — {dead.Describe()}");
+                else if (e?.Error is { } err)
+                    Chat.Print($"DesCast: {s.Name} — {err}");
+                else
+                    Chat.Print($"DesCast: {s.Name} — starting.");
+            }
+
+            if (!any) Chat.Print("DesCast: no screen in this room is playing anything. "
+                                 + "Use /descast play <link> for a video, or /descast music "
+                                 + "<link> for sound with no picture.");
+
+            Chat.Print("DesCast: full detail in "
+                       + System.IO.Path.Combine(PluginInterface.ConfigDirectory.FullName, "video.log"));
+            return;
+        }
+
+        if (!IsWebUrl(url))
+        {
+            Chat.Print("DesCast: that does not look like a link. Paste a YouTube address.");
+            return;
+        }
+
+        var target = buildWindow.SelectedScreen;
+
+        if (ResolveTarget(target, mine, location) is not { } chosen) return;
+        target = chosen;
+
+        var previous = NormalisePath(target.CurrentSource(RelayNow()));
+        if (previous.Length > 0 && content.Remove(previous, out var stale))
+        {
+            stale.Dropped = true;
+            stale.ReleaseContent();
+        }
+
+        target.Sources.Clear();
+        target.Sources.Add((music ? MusicPrefix : VideoPrefix) + url);
+        Config.Save();
+
+        Chat.Print(music
+            ? $"DesCast: {target.Name} is now a music source — it will not draw anything, and "
+              + "the sound starts once the track is fetched. Walk around it to hear the "
+              + "distance and the walls."
+            : $"DesCast: {target.Name} is now playing that link. "
+              + "The screen stays dark, with a faint pulse, until the first frame arrives.");
+    }
+
+    private ScreenPlacement? ResolveTarget(
+        ScreenPlacement? highlighted, List<ScreenPlacement> here, GameView.HouseLocation? location,
+        bool quiet = false)
+    {
+
+        if (highlighted is not null && location is not null && !location.Value.Matches(highlighted))
+            highlighted = null;
+
+        if (highlighted is not null) return highlighted;
+        if (here.Count == 1) return here[0];
+
+        if (here.Count == 0)
+        {
+            if (!quiet)
+                Chat.Print("DesCast: there are no screens of yours in this room. "
+                           + "Place one first with /descast build.");
+            return null;
+        }
+
+        if (!quiet)
+            Chat.Print($"DesCast: {here.Count} screens here — open /descast build and click "
+                       + "the one you mean, then run this again.");
+        return null;
+    }
+
+    internal ScreenPlacement? TargetHere(
+        out GameView.HouseLocation? location, out int screensHere)
+    {
+        location = Game.GetLocation();
+
+        var mine = new List<ScreenPlacement>();
+        foreach (var s in Config.Screens)
+            if (location is null || location.Value.Matches(s)) mine.Add(s);
+
+        screensHere = mine.Count;
+        return ResolveTarget(buildWindow.SelectedScreen, mine, location, quiet: true);
+    }
+
+    private void PowerCommand(string verb)
+    {
+        var location = Game.GetLocation();
+
+        var mine = new List<ScreenPlacement>();
+        foreach (var s in Config.Screens)
+            if (location is null || location.Value.Matches(s)) mine.Add(s);
+
+        if (ResolveTarget(buildWindow.SelectedScreen, mine, location) is not { } screen) return;
+
+        var wanted = verb.ToLowerInvariant() switch
+        {
+            "on" => true,
+            "off" => false,
+            _ => !screen.Powered,
+        };
+
+        if (!SetPower(screen, wanted))
+        {
+            Chat.Print($"DesCast: {screen.Name} is already {(wanted ? "on" : "off")}.");
+            return;
+        }
+
+        Chat.Print(wanted
+            ? $"DesCast: {screen.Name} is on."
+            : $"DesCast: {screen.Name} is off — dark and silent, and it stays off through a "
+              + "reload or a trip out of the house, the way a television does.");
+    }
+
+    private void CastCommand(string args)
+    {
+        if (args.Length == 0)
+        {
+            foreach (var line in Cast.Describe()) Chat.Print(line);
+            Chat.Print("DesCast: /descast cast <link> | cast music <link> | cast pause | "
+                       + "cast resume | cast seek <m:ss> | cast stop");
+            Chat.Print("DesCast: /descast cast queue <link> | cast queue music <link> | "
+                       + "cast queue | cast queue clear | cast play | cast next");
+            return;
+        }
+
+        var verb = args.Split(' ', 2);
+        var rest = verb.Length > 1 ? verb[1].Trim() : string.Empty;
+
+        switch (verb[0].ToLowerInvariant())
+        {
+            case "pause":
+                Report(Cast.PauseCast(), "paused for the room.");
+                return;
+
+            case "resume":
+                Report(Cast.ResumeCast(), "starting the room's clock again.");
+                return;
+
+            case "stop":
+                Report(Cast.StopCast(), "taken off the wall for everybody.");
+                return;
+
+            case "seek":
+                if (!TryParseTime(rest, out var ms))
+                {
+                    Chat.Print("DesCast: give a time, like 1:23 or 83.");
+                    return;
+                }
+
+                Report(Cast.SeekCast(ms), $"the room's clock now starts at {rest}.");
+                return;
+
+            case "next":
+                Report(Cast.NextInQueue(), "moving on to the next one in the list.");
+                return;
+
+            case "play":
+            case "queue":
+                QueueCommand(verb[0], rest);
+                return;
+        }
+
+        var music = verb[0].Equals("music", StringComparison.OrdinalIgnoreCase);
+        var url = music ? rest : args;
+
+        if (!IsWebUrl(url))
+        {
+            Chat.Print("DesCast: that does not look like a link. Paste a YouTube address.");
+            return;
+        }
+
+        if (!TryCastTargetHere(out var target, out var house)) return;
+
+        QueueFromLink((music ? MusicPrefix : VideoPrefix) + url, target.Name, house, start: true);
+
+        Chat.Print($"DesCast: reading that link, then asking the room to get ready on "
+                   + $"\"{target.Name}\". Nobody starts until everybody has fetched it, or "
+                   + "until the 20-second cap gives up on whoever has not — they catch up on "
+                   + "their own.");
+    }
+
+    private bool TryCastTargetHere(
+        [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out ScreenPlacement? target,
+        out ulong house)
+    {
+        target = null;
+        house = 0;
+
+        var location = Game.GetLocation();
+        if (location is null)
+        {
+            Chat.Print("DesCast: you are not in a house, so there is no room to cast to.");
+            return false;
+        }
+
+        var mine = 0;
+        ScreenPlacement? only = null;
+        foreach (var s in Config.Screens)
+            if (location.Value.Matches(s)) { mine++; only = s; }
+
+        target = buildWindow.SelectedScreen;
+        if (target is not null && !location.Value.Matches(target)) target = null;
+
+        if (target is null)
+        {
+            if (mine == 1)
+            {
+                target = only;
+            }
+            else if (mine == 0)
+            {
+                Chat.Print("DesCast: there are no screens of yours in this room. "
+                           + "Place one first with /descast build.");
+                return false;
+            }
+            else
+            {
+                Chat.Print($"DesCast: {mine} screens here — open /descast build and click "
+                           + "the one you mean, then run this again.");
+                return false;
+            }
+        }
+
+        if (RelayRoomForHere.Length == 0)
+        {
+            Chat.Print("DesCast: nobody can join this room yet. Share it first — "
+                       + "/descast opens the room list, and the share block is at the bottom.");
+            return false;
+        }
+
+        house = location.Value.Id;
+        return target is not null;
+    }
+
+    private void Report(string error, string ok)
+        => Chat.Print("DesCast: " + (error.Length > 0 ? error : ok));
+
+    private void QueueCommand(string verb, string rest)
+    {
+        var play = verb.Equals("play", StringComparison.OrdinalIgnoreCase);
+        var queue = Cast.Queue;
+
+        if (!play && rest.Equals("clear", StringComparison.OrdinalIgnoreCase))
+        {
+            queue.Clear();
+            Chat.Print("DesCast: the list is empty.");
+            return;
+        }
+
+        if (!play && rest.Length == 0)
+        {
+            if (queue.Items.Count == 0)
+            {
+                Chat.Print("DesCast: nothing is queued.");
+                return;
+            }
+
+            var at = Cast.Current is { } cur ? queue.IndexOf(cur.Source) : -1;
+            foreach (var item in queue.Items)
+                Chat.Print("DesCast: " + item.Label
+                           + (queue.IndexOf(item.Source) == at ? "  (on now)" : string.Empty));
+
+            if (queue.Bucket) Chat.Print("DesCast: anybody in the room may add to this.");
+            return;
+        }
+
+        if (!TryCastTargetHere(out var target, out var house)) return;
+
+        if (play)
+        {
+            Report(Cast.PlayQueue(target.Name, house), "starting the list from the top.");
+            return;
+        }
+
+        var music = rest.StartsWith("music ", StringComparison.OrdinalIgnoreCase);
+        var link = music ? rest[6..].Trim() : rest;
+
+        if (!IsWebUrl(link))
+        {
+            Chat.Print("DesCast: that does not look like a link. Paste a YouTube address.");
+            return;
+        }
+
+        QueueFromLink((music ? MusicPrefix : VideoPrefix) + link, target.Name, house,
+                      start: false);
+        Chat.Print("DesCast: reading that link; the list fills in when it comes back.");
+    }
+
+    private MediaResolver? queueResolver;
+
+    internal void QueueFromLink(string source, string target, ulong house, bool start)
+    {
+        var page = MediaPageUrl(source);
+        if (page.Length == 0) return;
+
+        var prefix = IsMusicSource(source) ? MusicPrefix : VideoPrefix;
+
+        System.Threading.Interlocked.Increment(ref queueReading);
+
+        _ = System.Threading.Tasks.Task.Run(async () =>
+        {
+            try
+            {
+                queueResolver ??= new MediaResolver(Deps, LogVideo);
+
+                var (listing, failure) = await queueResolver
+                    .ProbeAsync(page, videoShutdown.Token).ConfigureAwait(false);
+
+                if (failure is not null || listing is null || listing.Items.Count == 0)
+                {
+                    var why = failure?.Message ?? "That link held nothing playable.";
+                    await Framework.RunOnFrameworkThread(
+                        () => Chat.Print("DesCast: " + why)).ConfigureAwait(false);
+                    return;
+                }
+
+                var items = new List<QueueItem>(listing.Items.Count);
+                foreach (var entry in listing.Items)
+                {
+                    var link = entry.PageUrl.Length > 0 ? entry.PageUrl : entry.Id;
+                    if (link.Length == 0) continue;
+
+                    items.Add(new QueueItem { Source = prefix + link, Title = entry.Title });
+                }
+
+                await Framework.RunOnFrameworkThread(
+                    () => ApplyQueueListing(items, source, target, house, start))
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+
+            }
+            catch (Exception ex)
+            {
+
+                Log.Warning(LogScrub.Clean($"Queue listing failed: {ex.Message}"));
+            }
+            finally
+            {
+                System.Threading.Interlocked.Decrement(ref queueReading);
+            }
+        });
+    }
+
+    private int queueReading;
+
+    internal sealed class LinkPreview
+    {
+
+        internal volatile bool Reading = true;
+
+        internal string? Failure;
+
+        internal string Heading = string.Empty;
+
+        internal string Summary = string.Empty;
+
+        internal List<string> Rows = new();
+
+        internal List<QueueItem> Items = new();
+
+        internal string Source = string.Empty;
+
+        internal int Count => Items.Count;
+    }
+
+    internal LinkPreview? Preview { get; private set; }
+
+    internal void ClearLinkPreview() => Preview = null;
+
+    internal void BeginLinkPreview(string url, bool music)
+    {
+        var prefix = music ? MusicPrefix : VideoPrefix;
+        var preview = new LinkPreview { Source = prefix + url };
+        Preview = preview;
+
+        System.Threading.Interlocked.Increment(ref queueReading);
+
+        _ = System.Threading.Tasks.Task.Run(async () =>
+        {
+            try
+            {
+                queueResolver ??= new MediaResolver(Deps, LogVideo);
+
+                var (listing, failure) = await queueResolver
+                    .ProbeAsync(url, videoShutdown.Token).ConfigureAwait(false);
+
+                if (failure is not null || listing is null || listing.Items.Count == 0)
+                {
+                    preview.Failure = failure?.Message ?? "That link held nothing playable.";
+                    return;
+                }
+
+                var items = new List<QueueItem>(listing.Items.Count);
+                var rows = new List<string>(listing.Items.Count);
+
+                foreach (var entry in listing.Items)
+                {
+                    var link = entry.PageUrl.Length > 0 ? entry.PageUrl : entry.Id;
+                    if (link.Length == 0) continue;
+
+                    items.Add(new QueueItem { Source = prefix + link, Title = entry.Title });
+
+                    var title = entry.Title.Length > 0 ? entry.Title : "(untitled)";
+                    rows.Add(entry.DurationSeconds is { } secs && secs > 0
+                        ? $"{rows.Count + 1}.  {title}   {Span(secs)}"
+                        : $"{rows.Count + 1}.  {title}   live");
+                }
+
+                preview.Items = items;
+                preview.Rows = items.Count > 1 ? rows : new List<string>();
+                preview.Heading = listing.PlaylistTitle
+                                  ?? (listing.Items.Count > 0 ? listing.Items[0].Title : string.Empty);
+
+                preview.Summary = items.Count > 1
+                    ? listing.TotalSeconds > 0
+                        ? $"{items.Count} videos · {Span(listing.TotalSeconds)}"
+                        : $"{items.Count} videos"
+                    : listing.Items[0].DurationSeconds is { } one && one > 0
+                        ? Span(one)
+                        : "live";
+            }
+            catch (OperationCanceledException)
+            {
+
+            }
+            catch (Exception ex)
+            {
+
+                preview.Failure = "That link could not be read.";
+                Log.Warning(LogScrub.Clean($"Link preview failed: {ex.Message}"));
+            }
+            finally
+            {
+                preview.Reading = false;
+                System.Threading.Interlocked.Decrement(ref queueReading);
+            }
+        });
+    }
+
+    internal void CommitLinkPreview(LinkPreview preview, bool start, string target, ulong house)
+    {
+        if (preview.Reading || preview.Items.Count == 0) return;
+
+        ApplyQueueListing(preview.Items, preview.Source, target, house, start);
+        Preview = null;
+    }
+
+    private static string Span(int seconds)
+    {
+        var t = TimeSpan.FromSeconds(Math.Max(0, seconds));
+        return t.TotalHours >= 1.0
+            ? string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                            "{0} h {1:00} m", (int)t.TotalHours, t.Minutes)
+            : string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                            "{0}:{1:00}", t.Minutes, t.Seconds);
+    }
+
+    internal bool QueueReading => System.Threading.Volatile.Read(ref queueReading) > 0;
+
+    internal void ApplyQueueListing(
+        List<QueueItem> items, string source, string target, ulong house, bool start)
+    {
+        var queue = Cast.Queue;
+
+        if (start && items.Count > 1)
+        {
+            queue.Replace(items);
+            Report(Cast.PlayQueue(target, house),
+                   $"{items.Count} from that playlist, starting at the top.");
+            return;
+        }
+
+        if (start)
+        {
+
+            Report(Cast.Cast(source, target, house),
+                   "asking the room to get ready. Nobody starts until everybody has fetched it.");
+            return;
+        }
+
+        var added = queue.Add(items);
+        Report(added == 0
+                   ? $"the list is full at {CastQueue.MaxItems}; nothing was added."
+                   : string.Empty,
+               added == items.Count
+                   ? $"{added} added to the list."
+                   : $"{added} of {items.Count} added — the list is full at "
+                     + $"{CastQueue.MaxItems}.");
+    }
+
+    internal string NameForTag(string tag)
+    {
+        if (tag.Length == 0) return string.Empty;
+
+        var room = Relay.Room ?? string.Empty;
+        if (room.Length == 0) return string.Empty;
+
+        if (tagNamesRoom != room || tagNamesCount != Config.RoomNames.Count)
+        {
+            tagNames.Clear();
+            tagNamesRoom = room;
+            tagNamesCount = Config.RoomNames.Count;
+
+            foreach (var (id, name) in Config.RoomNames)
+            {
+                if (string.IsNullOrWhiteSpace(name)) continue;
+
+                var bytes = System.Security.Cryptography.SHA256.HashData(
+                    System.Text.Encoding.UTF8.GetBytes(room + "|" + id));
+                tagNames[Convert.ToHexString(bytes, 0, 4).ToLowerInvariant()] = name;
+            }
+        }
+
+        return tagNames.TryGetValue(tag, out var who) ? who : string.Empty;
+    }
+
+    private readonly Dictionary<string, string> tagNames = new(StringComparer.Ordinal);
+    private string tagNamesRoom = string.Empty;
+    private int tagNamesCount = -1;
+
+    internal void ForgetTagNames() => tagNamesCount = -1;
+
+    internal static bool TryParseTime(string raw, out long ms)
+    {
+        ms = 0;
+        var parts = raw.Trim().Split(':');
+        if (parts.Length is < 1 or > 3) return false;
+
+        long total = 0;
+        foreach (var part in parts)
+        {
+            if (!long.TryParse(part, out var v) || v < 0) return false;
+            total = total * 60 + v;
+        }
+
+        ms = total * 1000;
+        return true;
+    }
+
+    private string VideoCacheDirectory
+        => System.IO.Path.Combine(PluginInterface.ConfigDirectory.FullName, "video-cache");
+
+    internal void LogVideo(string line)
+    {
+        try
+        {
+            var path = System.IO.Path.Combine(PluginInterface.ConfigDirectory.FullName, "video.log");
+            if (!PluginInterface.ConfigDirectory.Exists) PluginInterface.ConfigDirectory.Create();
+
+            System.IO.File.AppendAllText(
+                path,
+                $"{DateTimeOffset.Now:HH:mm:ss.fff}  {LogScrub.Clean(line)}{Environment.NewLine}");
+        }
+        catch {  }
+    }
+
+    private static readonly TimeSpan SiteSettleDelay = TimeSpan.FromSeconds(5);
+
+    private static readonly TimeSpan MeasuredForbiddenWindow = TimeSpan.FromSeconds(10);
+
+    private static readonly TimeSpan FreshUrlSettleDelay =
+        MeasuredForbiddenWindow > SiteSettleDelay ? MeasuredForbiddenWindow : SiteSettleDelay;
+
+    private const int VideoBackoffBaseMs = 2000;
+
+    private static readonly TimeSpan VideoBackoffCeiling = TimeSpan.FromSeconds(60);
+
+    private static TimeSpan VideoBackoffAfter(int failures)
+    {
+
+        var shift = Math.Clamp(failures - 1, 0, 5);
+        var ms = Math.Min((long)VideoBackoffBaseMs << shift,
+                          (long)VideoBackoffCeiling.TotalMilliseconds);
+        return TimeSpan.FromMilliseconds(ms);
+    }
+
+    private static readonly TimeSpan TransientGiveUpBudget = TimeSpan.FromMinutes(10);
+
+    private static readonly TimeSpan VideoHealthyRun = TimeSpan.FromSeconds(30);
+
+    private static readonly TimeSpan VideoHealthPoll = TimeSpan.FromSeconds(1);
+
+    private static readonly TimeSpan VideoHeartbeat = TimeSpan.FromSeconds(60);
+
+    private static readonly TimeSpan UrlRenewalMargin = TimeSpan.FromMinutes(5);
+
+    private void BeginVideo(string source, ContentEntry entry)
+    {
+
+        entry.VideoSupervised = true;
+        entry.VideoFinal = false;
+
+        entry.VideoGaveUp = false;
+        entry.VideoState = "starting";
+
+        var page = MediaPageUrl(source);
+        var music = IsMusicSource(source);
+        _ = System.Threading.Tasks.Task.Run(() => SuperviseVideoAsync(source, page, entry, music));
+    }
+
+    internal DateTimeOffset RelayNow()
+        => DateTimeOffset.FromUnixTimeMilliseconds(Relay.RelayNowMs());
+
+    internal static double ScheduledOffsetSeconds(double totalSeconds, DateTimeOffset now)
+    {
+        if (totalSeconds <= 0.5) return 0;
+
+        var totalMs = (long)(totalSeconds * 1000.0);
+        if (totalMs <= 0) return 0;
+
+        var elapsedMs = now.ToUnixTimeMilliseconds();
+        var intoTrackMs = ((elapsedMs % totalMs) + totalMs) % totalMs;
+        return intoTrackMs / 1000.0;
+    }
+
+    private async System.Threading.Tasks.Task SuperviseVideoAsync(
+        string source, string page, ContentEntry entry, bool music)
+    {
+
+        var slotHeld = true;
+
+        var failures = 0;
+
+        var trouble = new System.Diagnostics.Stopwatch();
+
+        MediaResolver? resolver = null;
+        MediaItem? item = null;
+        ResolvedStream? stream = null;
+        var issuedAt = default(DateTimeOffset);
+        var needFreshUrl = false;
+
+        var preferStreaming = false;
+        VlcVideo? current = null;
+
+        var loggedTools = false;
+
+        try
+        {
+            LogVideo($"==== play requested: {MediaResolver.Redact(page)} ====");
+
+            if (page.Length == 0)
+            {
+
+                const string nothing = "No link after \"video:\".";
+                LogVideo("nothing to play: " + nothing);
+                await UpdateVideoEntryAsync(entry, nothing, nothing, loading: false,
+                                            final: true, gaveUp: true)
+                    .ConfigureAwait(false);
+                return;
+            }
+
+            while (!entry.Dropped)
+            {
+                var attempt = failures + 1;
+                string? failure = null;
+
+                var permanent = false;
+
+                try
+                {
+
+                    if (Deps.FfmpegPath is null || Deps.YtDlpPath is null
+                        || Deps.LibVlcPath is null)
+                    {
+                        if (!Deps.Busy)
+                        {
+                            LogVideo("tools missing; starting the installer");
+                            foreach (var line in Deps.Begin()) Chat.Print(line);
+                        }
+
+                        var waited = TimeSpan.Zero;
+                        var step = TimeSpan.FromSeconds(1);
+                        while (Deps.Busy && waited < TimeSpan.FromMinutes(20) && !entry.Dropped)
+                        {
+                            await System.Threading.Tasks.Task.Delay(step).ConfigureAwait(false);
+                            waited += step;
+                        }
+
+                        LogVideo($"installer finished after {waited.TotalSeconds:F0}s; "
+                                 + $"ffmpeg={Deps.FfmpegPath is not null}, "
+                                 + $"ytdlp={Deps.YtDlpPath is not null}, "
+                                 + $"libvlc={Deps.LibVlcPath is not null}");
+                    }
+
+                    if (entry.Dropped) return;
+
+                    if (Deps.FfmpegPath is not { } ffmpeg)
+                        throw new InvalidOperationException(
+                            "The video tools could not be installed. Type /descast deps for detail.");
+
+                    if (!loggedTools)
+                    {
+                        loggedTools = true;
+                        LogVideo($"ffmpeg at {ffmpeg}");
+                        LogVideo($"yt-dlp at {Deps.YtDlpPath ?? "(none)"}");
+                        LogVideo($"libvlc at {Deps.LibVlcPath ?? "(none)"}");
+                        LogVideo($"js runtime arg: {Deps.JsRuntimeArgument ?? "(none)"}");
+                    }
+
+                    resolver ??= new MediaResolver(Deps, LogVideo);
+
+                    if (item is null)
+                    {
+                        var (listing, probeFail) = await resolver
+                            .ProbeAsync(page, videoShutdown.Token)
+                            .ConfigureAwait(false);
+
+                        if (probeFail is not null)
+                        {
+                            LogVideo($"probe FAILED (local={probeFail.IsLocal}, "
+                                     + $"permanent={probeFail.Permanent}): {probeFail.Message}");
+                            throw Explain(probeFail);
+                        }
+
+                        if (listing is null || listing.Items.Count == 0)
+                        {
+
+                            LogVideo("probe returned nothing playable; that will not change, "
+                                     + "so the ladder is not entered");
+                            throw new PermanentMediaFailure("That link held nothing playable.");
+                        }
+
+                        LogVideo($"probe ok: {listing.Items.Count} item(s), "
+                                 + $"total {listing.TotalSeconds}s, "
+                                 + $"schedulable {listing.CanBeScheduled}");
+
+                        item = listing.Items[0];
+                    }
+
+                    if (stream is null || needFreshUrl
+                        || VideoUrlLooksStale(stream, DateTimeOffset.UtcNow))
+                    {
+                        if (stream is not null)
+                            LogVideo($"attempt {attempt}: re-resolving — the URL looks expired "
+                                     + "or refused");
+
+                        var (fresh, resolveFail) = await resolver
+                            .ResolveAsync(item, wantVideo: !music, videoShutdown.Token)
+                            .ConfigureAwait(false);
+
+                        if (resolveFail is not null)
+                        {
+                            LogVideo($"resolve FAILED (local={resolveFail.IsLocal}, "
+                                     + $"permanent={resolveFail.Permanent}): "
+                                     + resolveFail.Message);
+                            throw Explain(resolveFail);
+                        }
+
+                        if (music)
+                        {
+                            if (fresh?.AudioUrl is not { Length: > 0 })
+                            {
+                                LogVideo("resolve ok but no audio track");
+                                throw new InvalidOperationException("That link has no sound in it.");
+                            }
+                        }
+                        else if (fresh?.VideoUrl is not { Length: > 0 })
+                        {
+                            LogVideo("resolve ok but no video track; "
+                                     + $"audio={fresh?.AudioUrl is not null}");
+                            throw new InvalidOperationException("That link has no video track.");
+                        }
+
+                        stream = fresh;
+                        issuedAt = DateTimeOffset.UtcNow;
+                        needFreshUrl = false;
+
+                        LogVideo($"resolve ok: {stream.Width}x{stream.Height}, "
+                                 + $"live={stream.IsLive}, "
+                                 + $"headers=[{string.Join(",", stream.Headers.Keys)}], "
+                                 + $"expires {stream.ExpiresAt?.ToString("HH:mm:ss") ?? "unknown"}");
+                    }
+                    else
+                    {
+                        LogVideo($"attempt {attempt}: reusing the resolved URL — the failure "
+                                 + "did not look like the URL's fault");
+                    }
+
+                    if (Deps.LibVlcPath is not { } vlcDirectory)
+                        throw new InvalidOperationException(
+                            "LibVLC could not be installed. Type /descast deps for detail.");
+
+                    if (VlcVideo.Prepare(vlcDirectory, LogVideo) is { } vlcFailure)
+                        throw new InvalidOperationException(vlcFailure);
+
+                    var streaming = !music && (preferStreaming || item.IsDirectLink);
+
+                    string mediaPath;
+                    string? slave = null;
+
+                    var startAt = 0.0;
+
+                    if (streaming)
+                    {
+                        LogVideo(item.IsDirectLink
+                            ? "streaming a direct link"
+                            : "streaming the resolved URLs, audio attached as a slave input");
+
+                        mediaPath = stream.VideoUrl!;
+                        slave = stream.AudioUrl;
+                    }
+                    else
+                    {
+
+                        var key = MediaFetch.CacheKey(item.Id);
+
+                        await UpdateVideoEntryAsync(
+                            entry, music ? "starting — fetching the track"
+                                         : "starting — fetching the video").ConfigureAwait(false);
+
+                        var announced = false;
+
+                        void Progress(long done)
+                        {
+                            var mb = done / (1024 * 1024);
+                            var first = !announced;
+                            announced = true;
+
+                            _ = Framework.RunOnFrameworkThread(() =>
+                            {
+                                entry.VideoState = $"downloading — {mb} MB so far";
+
+                                if (!first) return;
+
+                                Chat.Print(music
+                                    ? "DesCast: fetching that track — it will start playing "
+                                      + "once it is here. Type /descast play to see how far it "
+                                      + "has got."
+                                    : "DesCast: downloading that video — the screen stays dark, "
+                                      + "with a faint pulse, until it is ready. Type "
+                                      + "/descast play to see how far it has got.");
+                            });
+                        }
+
+                        var fetched = music
+                            ? await MediaFetch.EnsureAudioAsync(
+                                VideoCacheDirectory, key, stream.AudioUrl!, stream.AudioExt,
+                                stream.Headers, LogVideo, Progress,
+                                () => !entry.Dropped,
+                                videoShutdown.Token).ConfigureAwait(false)
+
+                            : await MediaFetch.EnsureAsync(
+                                ffmpeg, VideoCacheDirectory, key,
+                                stream.VideoUrl!, stream.AudioUrl, stream.Headers, LogVideo,
+                                Progress,
+
+                                () => !entry.Dropped,
+                                videoShutdown.Token).ConfigureAwait(false);
+
+                        if (fetched is null)
+                            throw new InvalidOperationException(
+                                music ? "the track could not be fetched — see video.log"
+                                      : "the video could not be fetched — see video.log");
+
+                        if (entry.Dropped)
+                        {
+                            LogVideo("the screen was swept while it was downloading; "
+                                     + "the file is kept for next time");
+                            return;
+                        }
+
+                        mediaPath = fetched;
+                    }
+
+                    var castAt = Cast.StartOffsetSeconds(source, item.DurationSeconds ?? 0);
+                    if (castAt >= 0)
+                    {
+                        startAt = castAt;
+                        LogVideo($"cast: the shared clock says {startAt:F3}s into this, "
+                                 + "so it opens there");
+                    }
+                    else if (music && item.DurationSeconds is { } seconds and > 0)
+                    {
+                        startAt = ScheduledOffsetSeconds(seconds, RelayNow());
+                        LogVideo($"schedule: the track is {seconds}s long, so the clock says "
+                                 + $"{startAt:F3}s into it — opening there");
+                    }
+                    else if (music)
+                    {
+
+                        LogVideo("schedule: no duration for this track, so it starts at the "
+                                 + "beginning — this client will not be in step with one that "
+                                 + "joined earlier");
+                    }
+
+                    var video = new VlcVideo(Game, LogVideo);
+
+                    if (!video.Start(mediaPath, isUrl: streaming, slave, stream.Headers,
+                                     volumePercent: 100,
+                                     audioOnly: music, startAtSeconds: startAt))
+                    {
+                        var why = video.Error ?? "VLC would not start";
+                        video.Dispose();
+                        throw new InvalidOperationException(why);
+                    }
+
+                    current = video;
+
+                    Loudness.Apply(item.PageUrl, item.Id, video, LogVideo);
+
+                    if (!await PublishVideoAsync(source, entry, video).ConfigureAwait(false))
+                    {
+
+                        LogVideo("entry was swept while resolving; dropping the stream");
+                        current = null;
+                        await System.Threading.Tasks.Task
+                            .Run(() => video.Dispose()).ConfigureAwait(false);
+                        return;
+                    }
+
+                    Log.Info(music
+                        ? $"DesCast: music started at {startAt:F1}s, "
+                          + $"source {MediaResolver.Redact(page)}"
+                        : $"DesCast: video started, {video.Width}x{video.Height}, "
+                          + $"source {MediaResolver.Redact(page)}");
+
+                    Cast.ReportReady(source);
+
+                    var ended = false;
+                    var ran = System.Diagnostics.Stopwatch.StartNew();
+                    failure = await WatchVideoAsync(entry, video, music, e => ended = e)
+                        .ConfigureAwait(false);
+                    ran.Stop();
+
+                    if (video.EverPlayed && ran.Elapsed >= VideoHealthyRun)
+                    {
+                        if (failures > 0 || trouble.IsRunning)
+                            LogVideo($"it played for {ran.Elapsed.TotalSeconds:F0}s, so the link "
+                                     + "works — the back-off ladder and the give-up budget both "
+                                     + "start again from nothing");
+
+                        failures = 0;
+                        trouble.Reset();
+                    }
+
+                    if (ended && music && !entry.Dropped)
+                    {
+                        LogVideo("the track wrapped; the clock says where the next play starts");
+
+                        if (current is not null)
+                        {
+                            await RetireVideoAsync(entry, current).ConfigureAwait(false);
+                            current = null;
+                        }
+
+                        if (slotHeld)
+                        {
+                            System.Threading.Interlocked.Decrement(ref loadsInFlight);
+                            slotHeld = false;
+                        }
+
+                        await System.Threading.Tasks.Task.Delay(500).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    if (failure is null) return;
+                }
+                catch (Exception ex)
+                {
+
+                    LogVideo("EXCEPTION: " + ex);
+                    failure = ex.Message;
+
+                    permanent = ex is PermanentMediaFailure or MediaFetch.PermanentMediaException;
+                }
+
+                if (entry.Dropped) return;
+
+                failures++;
+
+                if (!trouble.IsRunning) trouble.Restart();
+
+                Cast.ReportLoadFailed(source, LogScrub.Clean(failure));
+
+                if (!preferStreaming && item is { IsDirectLink: false })
+                {
+                    preferStreaming = true;
+                    LogVideo("that attempt fetched a file and failed; the next one will stream "
+                             + "it live instead, which needs no disk but stutters more");
+                }
+
+                if (current is not null)
+                {
+                    await RetireVideoAsync(entry, current).ConfigureAwait(false);
+                    current = null;
+                }
+
+                if (slotHeld)
+                {
+                    System.Threading.Interlocked.Decrement(ref loadsInFlight);
+                    slotHeld = false;
+                }
+
+                if (permanent || trouble.Elapsed >= TransientGiveUpBudget)
+                {
+                    var minutes = trouble.Elapsed.TotalMinutes;
+
+                    LogVideo(permanent
+                        ? $"stopping after {failures} attempt(s): {failure} No retry can change "
+                          + "that, so the ladder stops here"
+                        : $"giving up after {minutes:F1} minutes and {failures} attempts, which "
+                          + $"is past the {TransientGiveUpBudget.TotalMinutes:F0}-minute budget. "
+                          + $"Last failure: {failure}");
+
+                    await UpdateVideoEntryAsync(
+                        entry,
+                        permanent
+                            ? $"{failure} — stopped; nothing more to try"
+                            : $"{failure} — gave up after {minutes:F0} min and {failures} attempts",
+                        failure,
+                        loading: false,
+                        final: true,
+                        gaveUp: true).ConfigureAwait(false);
+
+                    try
+                    {
+                        await Framework.RunOnFrameworkThread(() =>
+                        {
+
+                            Chat.Print(permanent
+                                ? $"DesCast: {Sentence(failure)} The screen has gone blank — "
+                                  + "paste a different link with /descast play."
+                                : $"DesCast: gave up on that link after {minutes:F0} minutes "
+                                  + $"and {failures} tries. {Sentence(failure)} The screen has "
+                                  + "gone blank — run /descast play with the link again to try "
+                                  + "again, or switch the screen off and on.");
+                        }).ConfigureAwait(false);
+                    }
+                    catch {  }
+
+                    return;
+                }
+
+                needFreshUrl = VideoFailureNeedsFreshUrl(failure);
+
+                var delay = VideoBackoffAfter(failures);
+                LogVideo($"attempt {failures} failed: {failure}; next attempt in "
+                         + $"{delay.TotalSeconds:F0}s"
+                         + (needFreshUrl ? ", with a fresh resolve" : ", reusing the URL"));
+
+                await UpdateVideoEntryAsync(
+                    entry,
+                    $"{failure} — retrying in {delay.TotalSeconds:F0}s "
+                    + $"(attempt {failures + 1})",
+                    failure,
+                    loading: false).ConfigureAwait(false);
+
+                await System.Threading.Tasks.Task.Delay(delay).ConfigureAwait(false);
+            }
+
+            LogVideo("the screen no longer wants this video; the retry ladder is stopping");
+        }
+        catch (Exception ex)
+        {
+
+            LogVideo("SUPERVISOR EXCEPTION: " + ex);
+        }
+        finally
+        {
+            if (slotHeld) System.Threading.Interlocked.Decrement(ref loadsInFlight);
+
+            try
+            {
+                await Framework.RunOnFrameworkThread(() => entry.VideoSupervised = false)
+                    .ConfigureAwait(false);
+            }
+            catch {  }
+        }
+    }
+
+    private async System.Threading.Tasks.Task<string?> WatchVideoAsync(
+        ContentEntry entry, VlcVideo video, bool music, Action<bool> reachedEnd)
+    {
+        await UpdateVideoEntryAsync(entry, "playing").ConfigureAwait(false);
+
+        var beat = System.Diagnostics.Stopwatch.StartNew();
+
+        while (true)
+        {
+            await System.Threading.Tasks.Task.Delay(VideoHealthPoll).ConfigureAwait(false);
+
+            if (entry.Dropped) return null;
+
+            if (beat.Elapsed >= VideoHeartbeat)
+            {
+                beat.Restart();
+                LogVideo(video.Heartbeat());
+            }
+
+            if (video.Error is { } said) return said;
+
+            if (video.StallFailure() is { } crawling) return crawling;
+
+            if (video.Finished)
+            {
+                reachedEnd(true);
+
+                if (music)
+                {
+                    LogVideo($"the track ended after {video.Elapsed.TotalSeconds:F0}s of "
+                             + $"playing; VLC measured it as {video.LengthSeconds:F1}s long");
+                    return null;
+                }
+
+                LogVideo($"reached the end after {video.Elapsed.TotalSeconds:F0}s, "
+                         + $"{video.FramesShown} frames shown — nothing to retry");
+
+                await UpdateVideoEntryAsync(entry, "finished", final: true)
+                    .ConfigureAwait(false);
+                return null;
+            }
+
+            if (!video.Running)
+                return music
+                    ? $"playback stopped early at {video.PresentedSeconds:F0}s"
+                    : $"playback stopped early after {video.FramesShown} frames";
+
+            if (video.WatchdogFailure() is { } stalled)
+            {
+                LogVideo($"watchdog tripped: {stalled} — {video.FramesShown} frames, "
+                         + $"{video.Elapsed.TotalSeconds:F0}s elapsed");
+                return stalled;
+            }
+        }
+    }
+
+    private sealed class PermanentMediaFailure : Exception
+    {
+        public PermanentMediaFailure(string message) : base(message) { }
+    }
+
+    private static Exception Explain(ResolveFailure failure) =>
+        failure.Permanent
+            ? new PermanentMediaFailure(failure.Message)
+            : new InvalidOperationException(failure.Message);
+
+    private static string Sentence(string? text)
+    {
+        var s = text?.Trim();
+        if (string.IsNullOrEmpty(s)) return "It would not play.";
+
+        if (char.IsLower(s[0])) s = char.ToUpperInvariant(s[0]) + s[1..];
+
+        return s[^1] is '.' or '!' or '?' ? s : s + ".";
+    }
+
+    private static bool VideoUrlLooksStale(ResolvedStream stream, DateTimeOffset now) =>
+        stream.NeedsRenewalBefore(now)
+        || (stream.ExpiresAt is { } expiry && now >= expiry - UrlRenewalMargin);
+
+    private static bool VideoFailureNeedsFreshUrl(string? why)
+    {
+        if (why is null) return true;
+
+        var lower = why.ToLowerInvariant();
+
+        foreach (var mark in new[]
+                 {
+
+                     "403", "forbidden", "access denied",
+                     "401", "unauthorized",
+                     "400", "bad request",
+                     "410", "gone",
+                     "4xx", "expire",
+
+                     "no first frame",
+                 })
+            if (lower.Contains(mark)) return true;
+
+        return false;
+    }
+
+    private async System.Threading.Tasks.Task<bool> PublishVideoAsync(
+        string source, ContentEntry entry, VlcVideo video)
+    {
+        var attached = false;
+
+        await Framework.RunOnFrameworkThread(() =>
+        {
+
+            if (entry.Dropped
+                || !content.TryGetValue(source, out var live)
+                || !ReferenceEquals(live, entry)) return;
+
+            entry.Video = video;
+            entry.Aspect = video.Aspect;
+            entry.Loading = false;
+            entry.Error = null;
+            entry.VideoState = "playing";
+            attached = true;
+        }).ConfigureAwait(false);
+
+        return attached;
+    }
+
+    private async System.Threading.Tasks.Task RetireVideoAsync(ContentEntry entry, VlcVideo video)
+    {
+        try
+        {
+
+            await Framework.RunOnFrameworkThread(() =>
+            {
+                if (!ReferenceEquals(entry.Video, video)) return;
+                entry.Video = null;
+
+                video.StopAudio();
+            }).ConfigureAwait(false);
+        }
+        catch {  }
+
+        await System.Threading.Tasks.Task.Run(() => video.Dispose()).ConfigureAwait(false);
+    }
+
+    private async System.Threading.Tasks.Task UpdateVideoEntryAsync(
+        ContentEntry entry, string state, string? error = null,
+        bool? loading = null, bool final = false, bool gaveUp = false)
+    {
+        try
+        {
+            await Framework.RunOnFrameworkThread(() =>
+            {
+                entry.VideoState = state;
+                if (error is not null) entry.Error = error;
+
+                if (loading is { } l) entry.Loading = l;
+
+                if (gaveUp) entry.VideoGaveUp = true;
+                if (final) entry.VideoFinal = true;
+            }).ConfigureAwait(false);
+        }
+        catch {  }
+    }
+
+    private nint PlacementCardHandle()
+        => BuildWindowOpen && !GameGui.GameUiHidden
+            ? (nint)(EnsureTestCard()?.Handle.Handle ?? 0)
+            : 0;
+
+    private readonly Dictionary<int, IDalamudTextureWrap?> noSourcePlates = new();
+
+    private const int MaxNoSourcePlates = 6;
+
+    private nint NoSourceHandle(float panelAspect)
+    {
+        var card = PlacementCardHandle();
+        if (card != 0) return card;
+
+        var aspect = panelAspect > 0.01f && panelAspect < 100f ? panelAspect : 1f;
+        var key = (int)MathF.Round(aspect * 100f);
+
+        if (noSourcePlates.TryGetValue(key, out var cached))
+            return (nint)(cached?.Handle.Handle ?? 0);
+
+        if (noSourcePlates.Count >= MaxNoSourcePlates)
+        {
+
+            var best = 0;
+            var bestGap = int.MaxValue;
+            foreach (var k in noSourcePlates.Keys)
+                if (Math.Abs(k - key) < bestGap) { bestGap = Math.Abs(k - key); best = k; }
+
+            return (nint)(noSourcePlates[best]?.Handle.Handle ?? 0);
+        }
+
+        IDalamudTextureWrap? plate = null;
+        try
+        {
+            var px = IdleSplash.Render(aspect, out var w, out var h);
+            plate = Textures.CreateFromRaw(
+                RawImageSpecification.Bgra32(w, h), px, $"DesCast no-source plate {w}x{h}");
+        }
+        catch (Exception ex)
+        {
+
+            Log.Error($"Could not build the no-source plate: {ex.Message}");
+        }
+
+        noSourcePlates[key] = plate;
+        return (nint)(plate?.Handle.Handle ?? 0);
+    }
+
+    private sealed class TextPlateEntry
+    {
+        public IDalamudTextureWrap? Wrap;
+        public int Bytes;
+        public DateTimeOffset LastUsed = DateTimeOffset.UtcNow;
+
+        public bool Truncated;
+
+        public int BoardVersion;
+    }
+
+    private readonly Dictionary<(int Aspect, string Source), TextPlateEntry> textPlates = new();
+
+    private const int MaxTextPlateBytes = 24 * 1024 * 1024;
+
+    private const int MaxTextPlatesPerFrame = 1;
+
+    private int textPlatesBuiltThisFrame;
+    private int textPlateFrame = -1;
+
+    private nint TextHandle(string source, float panelAspect)
+    {
+
+        var card = PlacementCardHandle();
+        if (card != 0) return card;
+
+        var aspect = panelAspect > 0.01f && panelAspect < 100f ? panelAspect : 1f;
+        var key = ((int)MathF.Round(aspect * 100f), source);
+
+        var fromBoard = IsBoardSource(source);
+        if (textPlates.TryGetValue(key, out var cached)
+            && (!fromBoard || cached.BoardVersion == Board.Version))
+        {
+            cached.LastUsed = DateTimeOffset.UtcNow;
+            return (nint)(cached.Wrap?.Handle.Handle ?? 0);
+        }
+
+        var notice = NoticeFrom(source);
+
+        if (string.IsNullOrWhiteSpace(notice)) return NoSourceHandle(panelAspect);
+
+        var frame = ImGui.GetFrameCount();
+        if (frame != textPlateFrame) { textPlateFrame = frame; textPlatesBuiltThisFrame = 0; }
+
+        if (textPlatesBuiltThisFrame >= MaxTextPlatesPerFrame) return IdleHandle(waiting: true);
+        textPlatesBuiltThisFrame++;
+
+        var entry = new TextPlateEntry { BoardVersion = Board.Version };
+        try
+        {
+            var px = TextPlate.Render(notice, aspect, out var w, out var h, out var truncated);
+            if (px is null) return NoSourceHandle(panelAspect);
+
+            entry.Truncated = truncated;
+            entry.Bytes = px.Length;
+            entry.Wrap = Textures.CreateFromRaw(
+                RawImageSpecification.Bgra32(w, h), px, $"DesCast notice {w}x{h}");
+        }
+        catch (Exception ex)
+        {
+
+            Log.Error($"Could not rasterise a notice: {ex.Message}");
+        }
+
+        if (textPlates.TryGetValue(key, out var replaced)) replaced.Wrap?.Dispose();
+
+        textPlates[key] = entry;
+        TrimTextPlates();
+
+        return (nint)(entry.Wrap?.Handle.Handle ?? 0);
+    }
+
+    private void SweepTextPlates(DateTimeOffset now)
+    {
+        List<(int, string)>? drop = null;
+
+        foreach (var (key, entry) in textPlates)
+            if (now - entry.LastUsed >= ContentIdleTimeout)
+                (drop ??= new List<(int, string)>()).Add(key);
+
+        if (drop is null) return;
+
+        foreach (var key in drop)
+            if (textPlates.Remove(key, out var entry))
+                entry.Wrap?.Dispose();
+    }
+
+    private void TrimTextPlates()
+    {
+        var total = 0;
+        foreach (var e in textPlates.Values) total += e.Bytes;
+        if (total <= MaxTextPlateBytes) return;
+
+        while (total > MaxTextPlateBytes && textPlates.Count > 1)
+        {
+            (int, string) oldestKey = default;
+            var oldest = DateTimeOffset.MaxValue;
+            foreach (var (k, e) in textPlates)
+                if (e.LastUsed < oldest) { oldest = e.LastUsed; oldestKey = k; }
+
+            if (!textPlates.Remove(oldestKey, out var victim)) break;
+
+            total -= victim.Bytes;
+            victim.Wrap?.Dispose();
+        }
+    }
+
+    private void CollectTextNotes(Dictionary<string, string> into)
+    {
+        foreach (var (key, entry) in textPlates)
+        {
+            if (!entry.Truncated || into.ContainsKey(key.Source)) continue;
+
+            into[key.Source] = "Too long for this panel — the end is cut off. "
+                               + "Shorten it, or make the screen bigger.";
+        }
+    }
+
+    private nint IdleHandle(bool waiting)
+    {
+        var card = PlacementCardHandle();
+        if (card != 0) return card;
+
+        EnsureIdleFrames();
+        if (idleFrames is not { Length: > 0 }) return 0;
+
+        var step = 0;
+        if (waiting)
+        {
+
+            var steps = IdleFrameCount * 2 - 2;
+            var ms = StandbyPulsePeriod.TotalMilliseconds / steps;
+            var raw = (int)(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / ms % steps);
+            step = raw < IdleFrameCount ? raw : steps - raw;
+        }
+
+        return (nint)(idleFrames[step]?.Handle.Handle
+                      ?? idleFrames[0]?.Handle.Handle
+                      ?? 0);
+    }
+
+    private void EnsureIdleFrames()
+    {
+        if (idleFramesBuilt) return;
+        idleFramesBuilt = true;
+
+        var frames = new IDalamudTextureWrap?[IdleFrameCount];
+        const int w = IdleFrameEdge, h = IdleFrameEdge;
+
+        for (var f = 0; f < IdleFrameCount; f++)
+        {
+
+            var t = (1f - MathF.Cos(f / (float)(IdleFrameCount - 1) * MathF.PI)) * 0.5f;
+            var grey = (byte)MathF.Round(StandbyPeakGrey * t);
+
+            var px = new byte[w * h * 4];
+            for (var i = 0; i < px.Length; i += 4)
+            {
+                px[i] = grey; px[i + 1] = grey; px[i + 2] = grey;
+
+                px[i + 3] = 255;
+            }
+
+            try
+            {
+                frames[f] = Textures.CreateFromRaw(
+                    RawImageSpecification.Bgra32(w, h), px, $"DesCast idle {f} (grey {grey})");
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"Could not build the idle panel texture: {ex.Message}");
+            }
+        }
+
+        idleFrames = frames;
     }
 
     private IDalamudTextureWrap? EnsureTestCard()
@@ -832,20 +3130,48 @@ public sealed class Plugin : IDalamudPlugin
 
     public void Dispose()
     {
+
+        try { videoShutdown.Cancel(); } catch { }
+
         PluginInterface.UiBuilder.Draw -= OnDraw;
+        Framework.Update -= OnUpdate;
         Commands.RemoveHandler(CommandName);
         windows.RemoveAllWindows();
 
+        ScreenHint.Forget();
+        UiConfig = null;
+        Fonts.Dispose();
+
         foreach (var e in content.Values)
         {
-            e.Wrap?.Dispose();
-            e.Animation?.Dispose();
+
+            e.Dropped = true;
+            e.ReleaseContent();
         }
         content.Clear();
         testCard?.Dispose();
 
+        if (idleFrames is { } frames)
+            foreach (var frame in frames) frame?.Dispose();
+        idleFrames = null;
+
+        foreach (var plate in noSourcePlates.Values) plate?.Dispose();
+        noSourcePlates.Clear();
+
+        foreach (var notice in textPlates.Values) notice.Wrap?.Dispose();
+        textPlates.Clear();
+
+        VlcVideo.Shutdown();
+
+        Deps.Dispose();
+
+        Relay.Dispose();
         Board.Dispose();
         Renderer.Dispose();
         Game.Dispose();
+
+        try { MediaFetch.TidyAtShutdown(VideoCacheDirectory, LogVideo); } catch { }
+
+        try { videoShutdown.Dispose(); } catch { }
     }
 }

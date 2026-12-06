@@ -1,117 +1,699 @@
 ﻿using System;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface;
 using Dalamud.Interface.Windowing;
+using DesCast.UI;
 
 namespace DesCast;
 
 public sealed class BuildWindow : Window
 {
     private readonly Plugin plugin;
+    private readonly ScreenGizmo gizmo = new();
+    private readonly Chrome.WindowScaler scaler = new(new Vector2(410, 420), new Vector2(460, 720), new Vector2(760, 1200));
     private int selected = -1;
+    private bool showAppearance;
     private DateTimeOffset copiedAt = DateTimeOffset.MinValue;
 
+    private const string NoticeTooltip =
+        "Add a text sign (type after text:, use \\n for new lines, or text:" + Plugin.BoardToken + ").";
+
+    private static readonly string[] FitLabels = { "Stretch", "Crop to Fill", "Letterbox" };
+
+    private static readonly string[] ChangeLabels =
+        { "Cut", "Crossfade", "Wipe down", "Wipe up", "Wipe right", "Wipe left" };
+
+    private static readonly (string Name, float Brightness, float Contrast, float Saturation, Vector3 Tint)[]
+        SurfacePresets =
+        {
+            ("Backlit Screen", 1.00f, 1.00f, 1.00f, new Vector3(1.00f, 1.00f, 1.00f)),
+            ("Matte Poster",   0.82f, 0.95f, 0.92f, new Vector3(1.00f, 0.99f, 0.96f)),
+            ("Faded Sign",     0.74f, 0.82f, 0.62f, new Vector3(1.00f, 0.96f, 0.88f)),
+            ("Stone Tablet",   0.68f, 0.86f, 0.30f, new Vector3(0.96f, 0.93f, 0.86f)),
+        };
+
+    internal ScreenPlacement? SelectedScreen
+        => selected >= 0 && selected < plugin.Config.Screens.Count
+            ? plugin.Config.Screens[selected]
+            : null;
+
     public BuildWindow(Plugin plugin)
-        : base("Arrange screens##descast-build")
+        : base("Edit Screens##descast-build")
     {
         this.plugin = plugin;
-        SizeConstraints = new WindowSizeConstraints
+        RespectCloseHotkey = true;
+        Flags = ImGuiWindowFlags.NoTitleBar
+              | ImGuiWindowFlags.NoCollapse
+              | ImGuiWindowFlags.NoBackground
+              | ImGuiWindowFlags.NoScrollbar
+              | ImGuiWindowFlags.NoScrollWithMouse;
+    }
+
+    public override void PreDraw()
+    {
+        Neon.Push();
+        scaler.PreDraw();
+    }
+
+    public override void PostDraw() => Neon.Pop();
+
+    public override void OnClose() => gizmo.Reset();
+
+    internal void DrawGizmo()
+    {
+        if (!IsOpen || SelectedScreen is not { } s) { gizmo.Reset(); return; }
+        if (plugin.Game.GetLocation() is not { } loc || !loc.Matches(s) || !plugin.Game.CanPlaceHere())
         {
-            MinimumSize = new Vector2(380, 320),
-            MaximumSize = new Vector2(900, 1400),
-        };
+            gizmo.Reset();
+            return;
+        }
+        gizmo.Draw(plugin.Game, s, out var finishedDrag);
+        if (finishedDrag) plugin.Config.Save();
     }
 
     public override void Draw()
     {
+        using var surface = Chrome.PushSurface();
+        var pos = ImGui.GetWindowPos();
+        var size = ImGui.GetWindowSize();
+        scaler.Record(size);
+        Chrome.PaintShell(pos, size);
+
         var cfg = plugin.Config;
         var location = plugin.Game.GetLocation();
+        var canPlace = location is not null && plugin.Game.CanPlaceHere();
 
-        if (location is null)
+        var mineCount = 0;
+        if (location is { } countLoc)
         {
-            ImGui.TextColored(new Vector4(1f, 0.75f, 0.35f, 1f),
-                "Screens live inside a house. Step indoors to arrange them.");
-            return;
+            for (var i = 0; i < cfg.Screens.Count; i++)
+            {
+                if (countLoc.Matches(cfg.Screens[i])) mineCount++;
+            }
         }
 
-        ImGui.TextDisabled(plugin.DescribeLocation(location.Value));
-        ImGui.Separator();
+        if (Chrome.WindowHeader("Edit Screens", null, out var closeLocalX, out var bodyTopY))
+            IsOpen = false;
 
-        var canPlace = location is not null && plugin.Game.CanPlaceHere();
-        if (!canPlace) ImGui.BeginDisabled();
-        if (ImGui.Button("Put a screen here"))
+        DrawHeaderActions(closeLocalX, location, canPlace, mineCount);
+
+        var pad = Chrome.Pad;
+        ImGui.SetCursorPos(new Vector2(pad, bodyTopY));
+        var bodySize = new Vector2(
+            MathF.Max(1f, size.X - pad * 2f),
+            MathF.Max(1f, size.Y - bodyTopY - pad));
+
+        if (ImGui.BeginChild("##body", bodySize, false))
+        {
+            if (location is not { } loc)
+            {
+                Chrome.BeginCard();
+                ImGui.TextColored(Neon.Amber, "Step inside a house to arrange screens.");
+                Chrome.EndCard();
+            }
+            else
+            {
+                DrawBody(cfg, loc, canPlace);
+            }
+        }
+        ImGui.EndChild();
+    }
+
+    private void DrawHeaderActions(
+        float closeLocalX, GameView.HouseLocation? location, bool canPlace, int mineCount)
+    {
+        var scale = Chrome.Scale;
+        var headerH = Chrome.HeaderHeight;
+        var gap = 6f * scale;
+        var btnBox = Chrome.HeaderButtonBox;
+
+        const string addLabel = "+ Add";
+        var addTextSize = ImGui.CalcTextSize(addLabel);
+        var addW = addTextSize.X + 24f * scale;
+        var addH = MathF.Max(ImGui.GetFrameHeight(), addTextSize.Y + 12f * scale);
+
+        var addX = closeLocalX - gap - addW;
+        var addY = MathF.Round((headerH - addH) * 0.5f);
+
+        var exportX = addX - gap - btnBox;
+        var exportY = MathF.Round((headerH - btnBox) * 0.5f);
+
+        ImGui.SetCursorPos(new Vector2(exportX, exportY));
+        if (Chrome.IconPill("##export", FontAwesomeIcon.Copy, btnBox, Neon.Accent,
+                            disabled: mineCount == 0, subtle: true)
+            && location is { } exportLoc)
+        {
+            var mine = plugin.Config.Screens.FindAll(s => exportLoc.Matches(s));
+            ImGui.SetClipboardText(plugin.ExportManifest(mine, plugin.DescribeLocation(exportLoc)));
+            copiedAt = DateTimeOffset.UtcNow;
+        }
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip("Export room JSON");
+
+        ImGui.SetCursorPos(new Vector2(addX, addY));
+        if (Chrome.NeonButton(addLabel, Neon.Green, primary: true, disabled: !canPlace))
             PlaceInFrontOfPlayer(location);
-        if (!canPlace) ImGui.EndDisabled();
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip(canPlace ? "Place a new screen in front of you" : "No build permission here");
+    }
 
-        ImGui.SameLine();
-        ImGui.TextDisabled("(?)");
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Drops a panel about two metres ahead at eye height, facing you.");
-
-        var mine = cfg.Screens.FindAll(s => location is not null && location.Value.Matches(s));
-        if (mine.Count > 0)
+    private void DrawBody(Configuration cfg, GameView.HouseLocation loc, bool canPlace)
+    {
+        ImGui.TextColored(Neon.Dim, plugin.DescribeLocation(loc));
+        if (DateTimeOffset.UtcNow - copiedAt < TimeSpan.FromSeconds(2))
         {
             ImGui.SameLine();
-            if (ImGui.Button($"Copy this room ({mine.Count})"))
-            {
-                var label = location is null ? string.Empty : plugin.DescribeLocation(location.Value);
-                ImGui.SetClipboardText(plugin.ExportManifest(mine, label));
-                copiedAt = DateTimeOffset.UtcNow;
-            }
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip(
-                    "Copies your screens in this house as the shared-room file.\n\n" +
-                    "Paste it into a gist or pastebin, then put that link in the " +
-                    "\"Shared screens\" box above — yours and everyone else's.");
-
-            if (DateTimeOffset.UtcNow - copiedAt < TimeSpan.FromSeconds(3))
-            {
-                ImGui.SameLine();
-                ImGui.TextColored(new Vector4(0.5f, 0.9f, 0.6f, 1f), "copied");
-            }
+            ImGui.TextColored(Neon.Green, "Copied");
         }
+        ImGui.Spacing();
 
-        ImGui.Separator();
+        Chrome.BeginCard();
+        Chrome.SectionLabel("Screens");
 
-        var any = false;
+        var anyLocal = false;
         for (var i = 0; i < cfg.Screens.Count; i++)
         {
-            var s = cfg.Screens[i];
-            if (location is not null && !location.Value.Matches(s)) continue;
-            any = true;
+            var item = cfg.Screens[i];
+            if (!loc.Matches(item)) continue;
+            anyLocal = true;
 
             ImGui.PushID(i);
-            if (ImGui.Selectable($"{s.Name}##sel", selected == i)) selected = i;
+            if (ImGui.Selectable($"{item.Name}##sel", selected == i) && selected != i)
+            {
+                selected = i;
+                gizmo.Reset();
+            }
             ImGui.PopID();
         }
 
-        if (!any) ImGui.TextDisabled("No screens of your own in this room.");
+        if (!anyLocal)
+            ImGui.TextColored(Neon.Dim, "No local screens in this room.");
 
         var shared = 0;
-        foreach (var s in plugin.Manifest.Screens)
+        foreach (var sh in plugin.Rooms.Screens)
         {
-            if (location is null || !location.Value.Matches(s)) continue;
-            if (shared++ == 0) ImGui.TextDisabled("Shared:");
-            ImGui.TextDisabled($"   {s.Name}  ({s.Sources.Count} image(s))");
+            if (!loc.Matches(sh)) continue;
+            if (shared++ == 0)
+            {
+                ImGui.Spacing();
+                ImGui.TextColored(Neon.Dim, "Shared (read-only):");
+            }
+            ImGui.TextColored(Neon.Dim, $"  {sh.Name}  ({Ui.Count(sh.Sources.Count, "image")})");
         }
         if (shared > 0 && ImGui.IsItemHovered())
-            ImGui.SetTooltip("From the shared file. Edit that file to change these.");
+            ImGui.SetTooltip("Published by the room owner.");
 
-        if (selected >= 0 && selected < cfg.Screens.Count)
+        Chrome.EndCard();
+
+        if (selected >= 0 && selected < cfg.Screens.Count && loc.Matches(cfg.Screens[selected]))
         {
-            ImGui.Separator();
-
+            var s = cfg.Screens[selected];
             if (!canPlace)
             {
-                ImGui.TextColored(new Vector4(1f, 0.75f, 0.35f, 1f),
-                    "You cannot build here, so screens here cannot be moved or changed.");
+                ImGui.TextColored(Neon.Amber, "No build permission here — read-only.");
+                ImGui.Spacing();
                 ImGui.BeginDisabled();
             }
 
-            DrawEditor(cfg.Screens[selected]);
+            DrawEditor(s, cfg);
 
-            if (!canPlace) ImGui.EndDisabled();
+            if (!canPlace)
+                ImGui.EndDisabled();
         }
+    }
+
+    private void DrawEditor(ScreenPlacement s, Configuration cfg)
+    {
+        var dirty = false;
+        var scale = Chrome.Scale;
+        var innerW = Chrome.CardInnerWidth;
+        var controlW = MathF.Min(180f * scale, innerW * 0.55f);
+
+        Chrome.BeginCard();
+        Chrome.SectionLabel("Transform");
+
+        var name = s.Name;
+        ImGui.SetNextItemWidth(controlW);
+        if (ImGui.InputText("Name", ref name, 64))
+        {
+            s.Name = name;
+            dirty = true;
+        }
+
+        var toggleLine = MathF.Max(20f * Chrome.TextScale, ImGui.GetTextLineHeight());
+        var textOffsetY = MathF.Max(0f, (toggleLine - ImGui.GetTextLineHeight()) * 0.5f);
+        var rowY = ImGui.GetCursorPosY();
+
+        var powered = s.Powered;
+        if (Chrome.Toggle("##pwr", ref powered)) plugin.SetPower(s, powered);
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Power on/off (off shows black and mutes audio)");
+        ImGui.SameLine(0f, 6f * scale);
+        ImGui.SetCursorPosY(rowY + textOffsetY);
+        ImGui.TextUnformatted("Power");
+
+        ImGui.SameLine(0f, 18f * scale);
+        ImGui.SetCursorPosY(rowY);
+        var present = s.Enabled;
+        if (Chrome.Toggle("##vis", ref present)) { s.Enabled = present; dirty = true; }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Show or hide this screen in the room");
+        ImGui.SameLine(0f, 6f * scale);
+        ImGui.SetCursorPosY(rowY + textOffsetY);
+        ImGui.TextUnformatted("Visible");
+
+        ImGui.Spacing();
+
+        var gizmoRowY = ImGui.GetCursorPosY();
+        var gizmoOn = gizmo.Enabled;
+        if (Chrome.Toggle("##gizmo", ref gizmoOn))
+        {
+            gizmo.Enabled = gizmoOn;
+            if (!gizmoOn) gizmo.Reset();
+        }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Toggle 3D viewport gizmo");
+        ImGui.SameLine(0f, 6f * scale);
+        ImGui.SetCursorPosY(gizmoRowY + textOffsetY);
+        ImGui.TextUnformatted("Gizmo");
+
+        var btnH = MathF.Max(ImGui.GetFrameHeight(), ImGui.GetTextLineHeight() + 12f * scale);
+        var btnPadY = MathF.Max(0f, (btnH - toggleLine) * 0.5f);
+        ImGui.SameLine(0f, 10f * scale);
+        ImGui.SetCursorPosY(gizmoRowY - btnPadY);
+        if (Chrome.NeonButton("Move##gmove", Neon.Accent, primary: !gizmo.RotateMode))
+            gizmo.RotateMode = false;
+
+        ImGui.SameLine(0f, 6f * scale);
+        if (Chrome.NeonButton("Rotate##grot", Neon.Accent, primary: gizmo.RotateMode))
+            gizmo.RotateMode = true;
+
+        if (Chrome.NeonButton(gizmo.LocalSpace ? "Local##gspace" : "World##gspace", Neon.Accent))
+            gizmo.LocalSpace = !gizmo.LocalSpace;
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Toggle World / Local gizmo orientation");
+
+        ImGui.SameLine(0f, 6f * scale);
+        if (Chrome.NeonButton("Snap##gsnap", Neon.Accent, primary: gizmo.Snap))
+            gizmo.Snap = !gizmo.Snap;
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Snap gizmo movement (0.1 m) and rotation (5 deg)");
+
+        ImGui.SameLine(0f, 6f * scale);
+        if (Chrome.NeonButton("Face Me##gface", Neon.Accent))
+        {
+            var player = Plugin.Objects.LocalPlayer;
+            if (player is not null)
+            {
+                s.FaceToward(player.Position);
+                dirty = true;
+            }
+        }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Turn screen to face your character");
+
+        ImGui.Spacing();
+
+        var shift = ImGui.GetIO().KeyShift;
+        var posStep = shift ? 0.01f : 0.05f;
+        var rotStep = shift ? 0.25f : 1f;
+
+        ImGui.TextColored(Neon.Dim, "Position");
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Hold Shift for fine step (0.01 m)");
+
+        var p = s.Position;
+        if (AxisRow("px", "X", p.X, posStep, out var nx)) { s.Position = p with { X = nx }; dirty = true; }
+        p = s.Position;
+        if (AxisRow("py", "Y", p.Y, posStep, out var ny)) { s.Position = p with { Y = ny }; dirty = true; }
+        p = s.Position;
+        if (AxisRow("pz", "Z", p.Z, posStep, out var nz)) { s.Position = p with { Z = nz }; dirty = true; }
+
+        ImGui.Spacing();
+        ImGui.TextColored(Neon.Dim, "Rotation");
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Hold Shift for fine step (0.25 deg)");
+
+        var r = s.RotationDegrees;
+        if (AxisRow("ry", "Yaw", r.Y, rotStep, out var nyaw))
+        {
+            s.RotationDegrees = r with { Y = nyaw };
+            dirty = true;
+        }
+        r = s.RotationDegrees;
+        if (AxisRow("rx", "Pitch", r.X, rotStep, out var npitch))
+        {
+            s.RotationDegrees = r with { X = Math.Clamp(npitch, -90f, 90f) };
+            dirty = true;
+        }
+        r = s.RotationDegrees;
+        if (AxisRow("rz", "Roll", r.Z, rotStep, out var nroll))
+        {
+            s.RotationDegrees = r with { Z = nroll };
+            dirty = true;
+        }
+
+        ImGui.Spacing();
+        ImGui.TextColored(Neon.Dim, "Size");
+
+        var w = s.Width;
+        ImGui.SetNextItemWidth(controlW);
+        if (ImGui.DragFloat("Width (m)", ref w, 0.02f, 0.2f, 30f, "%.2f"))
+        {
+            w = Math.Clamp(w, 0.2f, 30f);
+            if (!s.FitToImage)
+            {
+                var ratio = s.Height / MathF.Max(s.Width, 0.0001f);
+                s.Height = Math.Clamp(w * ratio, 0.2f, 30f);
+            }
+            s.Width = w;
+            dirty = true;
+        }
+
+        var fit = s.FitToImage;
+        var fitRowY = ImGui.GetCursorPosY();
+        if (Chrome.Toggle("##fit", ref fit)) { s.FitToImage = fit; dirty = true; }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Match panel height automatically to the image aspect ratio");
+        ImGui.SameLine(0f, 6f * scale);
+        ImGui.SetCursorPosY(fitRowY + textOffsetY);
+        ImGui.TextUnformatted("Auto Aspect");
+
+        if (s.FitToImage)
+        {
+            ImGui.TextColored(Neon.Dim, $"{plugin.HeightOf(s):0.00} m  ({s.DescribeAspect(plugin.AspectOf(s))})");
+        }
+        else
+        {
+            var h = s.Height;
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.DragFloat("Height (m)", ref h, 0.02f, 0.2f, 30f, "%.2f"))
+            {
+                s.Height = Math.Clamp(h, 0.2f, 30f);
+                dirty = true;
+            }
+
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.BeginCombo("Aspect Preset", s.DescribeAspect(plugin.AspectOf(s))))
+            {
+                foreach (var (shapeName, pw, ph) in ScreenPlacement.AspectPresets)
+                {
+                    if (!ImGui.Selectable(shapeName)) continue;
+                    s.Height = s.Width * ph / pw;
+                    dirty = true;
+                }
+                ImGui.EndCombo();
+            }
+
+            var fitting = (int)s.Fit;
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.Combo("Fit Mode", ref fitting, FitLabels, FitLabels.Length))
+            {
+                s.Fit = (ScreenPlacement.Fitting)fitting;
+                dirty = true;
+            }
+        }
+
+        Chrome.EndCard();
+
+        Chrome.BeginCard();
+        Chrome.SectionLabel("Media");
+
+        innerW = Chrome.CardInnerWidth;
+        var removeAt = -1;
+        var now = plugin.RelayNow();
+        var showing = s.SlideIndexAt(now);
+        var btnSize = ImGui.GetFrameHeight();
+        var itemGap = 4f * scale;
+
+        for (var i = 0; i < s.Sources.Count; i++)
+        {
+            ImGui.PushID(i);
+
+            var entry = s.Sources[i];
+            var isWeb = Plugin.IsWebUrl(entry);
+            var markerW = s.Sources.Count > 1 ? ImGui.CalcTextSize(">").X + itemGap : 0f;
+            var btnsW = btnSize + itemGap + (isWeb ? btnSize + itemGap : 0f);
+            var inputW = MathF.Max(80f, innerW - markerW - btnsW);
+
+            if (s.Sources.Count > 1)
+            {
+                ImGui.AlignTextToFramePadding();
+                ImGui.TextColored(i == showing ? Neon.Green : Neon.Muted, i == showing ? ">" : " ");
+                ImGui.SameLine(0f, itemGap);
+            }
+
+            ImGui.SetNextItemWidth(inputW);
+            if (ImGui.InputText("##src", ref entry, 512))
+            {
+                s.Sources[i] = Plugin.NormalisePath(entry);
+                dirty = true;
+            }
+
+            if (isWeb)
+            {
+                ImGui.SameLine(0f, itemGap);
+                if (Chrome.IconPill("rl", FontAwesomeIcon.Sync, btnSize, Neon.Accent))
+                    plugin.ForgetContent(s.Sources[i]);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Reload cached media");
+            }
+
+            ImGui.SameLine(0f, itemGap);
+            if (Chrome.IconPill("rm", FontAwesomeIcon.Times, btnSize, Neon.Red))
+                removeAt = i;
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Remove source");
+
+            if (plugin.ContentErrors.TryGetValue(s.Sources[i], out var err))
+                Ui.ErrorText(err, 12f * scale);
+
+            if (plugin.ContentNotes.TryGetValue(s.Sources[i], out var note))
+            {
+                ImGui.Indent(12f * scale);
+                ImGui.TextColored(Neon.Dim, note);
+                ImGui.Unindent(12f * scale);
+            }
+
+            if (Albums.IsAlbum(s.Sources[i]))
+            {
+                var n = plugin.Albums.CountFor(s.Sources[i]);
+                var albumErr = plugin.Albums.ErrorFor(s.Sources[i]);
+                if (albumErr is not null)
+                    Ui.ErrorText(albumErr, 12f * scale);
+                else
+                    ImGui.TextColored(Neon.Dim, n == 0 ? "  Album — loading..." : $"  Album — {Ui.Count(n, "image")}");
+            }
+
+            ImGui.PopID();
+        }
+
+        if (removeAt >= 0) { s.Sources.RemoveAt(removeAt); dirty = true; }
+
+        if (Chrome.NeonButton("+ Media", Neon.Accent)) { s.Sources.Add(string.Empty); dirty = true; }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Add a local file path, direct URL, or Imgur album link.");
+
+        ImGui.SameLine(0f, 8f * scale);
+        if (Chrome.NeonButton("+ Notice", Neon.Accent)) { s.Sources.Add(Plugin.TextPrefix); dirty = true; }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip(NoticeTooltip);
+
+        var rotates = s.Sources.Count > 1
+                      || (s.Sources.Count == 1 && Albums.IsAlbum(s.Sources[0])
+                          && plugin.Albums.CountFor(s.Sources[0]) > 1);
+        if (rotates)
+        {
+            ImGui.Spacing();
+            var dwell = s.DwellSeconds;
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.DragFloat("Interval (s)", ref dwell, 0.5f, 1f, 600f, "%.1f"))
+            {
+                s.DwellSeconds = Math.Clamp(dwell, 1f, 600f);
+                dirty = true;
+            }
+
+            var change = (int)s.Change;
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.Combo("Transition", ref change, ChangeLabels, ChangeLabels.Length))
+            {
+                s.Change = (ScreenPlacement.Transition)change;
+                dirty = true;
+            }
+
+            if (s.Change != ScreenPlacement.Transition.Cut)
+            {
+                var fade = s.ChangeSeconds;
+                ImGui.SetNextItemWidth(controlW);
+                if (ImGui.SliderFloat("Duration (s)", ref fade, 0.1f, 5f, "%.1f"))
+                {
+                    s.ChangeSeconds = fade;
+                    dirty = true;
+                }
+            }
+        }
+
+        Chrome.EndCard();
+
+        Chrome.BeginCard();
+
+        if (Chrome.NeonButton(showAppearance ? "Appearance  v##app_hdr" : "Appearance  >##app_hdr",
+                              Neon.Accent, width: Chrome.CardInnerWidth))
+            showAppearance = !showAppearance;
+
+        if (showAppearance)
+        {
+            ImGui.Spacing();
+
+            var surface = MatchSurface(s);
+            var surfaceLabel = surface >= 0 ? SurfacePresets[surface].Name : "Custom";
+
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.BeginCombo("Surface", surfaceLabel))
+            {
+                for (var i = 0; i < SurfacePresets.Length; i++)
+                {
+                    if (!ImGui.Selectable(SurfacePresets[i].Name, i == surface)) continue;
+
+                    var preset = SurfacePresets[i];
+                    s.Brightness = preset.Brightness;
+                    s.Contrast = preset.Contrast;
+                    s.Saturation = preset.Saturation;
+                    s.Tint = preset.Tint;
+                    dirty = true;
+                }
+                ImGui.EndCombo();
+            }
+
+            var brightness = s.Brightness;
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.SliderFloat("Brightness", ref brightness, 0.05f, 2f, "%.2f"))
+            {
+                s.Brightness = brightness;
+                dirty = true;
+            }
+
+            var opacity = s.Opacity;
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.SliderFloat("Opacity", ref opacity, 0f, 1f, "%.2f"))
+            {
+                s.Opacity = opacity;
+                dirty = true;
+            }
+
+            var thickness = s.Thickness;
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.SliderFloat("Thickness", ref thickness, 0f, 0.30f, "%.3f m"))
+            {
+                s.Thickness = thickness;
+                dirty = true;
+            }
+
+            if (s.Thickness > 0.0005f)
+            {
+                var edgeColour = s.EdgeColour;
+                ImGui.SetNextItemWidth(controlW);
+                if (ImGui.ColorEdit3("Edge Colour", ref edgeColour))
+                {
+                    s.EdgeColour = edgeColour;
+                    dirty = true;
+                }
+            }
+
+            var contrast = s.Contrast;
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.SliderFloat("Contrast", ref contrast, 0f, 2f, "%.2f"))
+            {
+                s.Contrast = contrast;
+                dirty = true;
+            }
+
+            var saturation = s.Saturation;
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.SliderFloat("Saturation", ref saturation, 0f, 2f, "%.2f"))
+            {
+                s.Saturation = saturation;
+                dirty = true;
+            }
+
+            var tint = s.Tint;
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.ColorEdit3("Tint", ref tint))
+            {
+                s.Tint = tint;
+                dirty = true;
+            }
+
+            var edge = s.EdgeSoftness;
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.SliderFloat("Edge Feather", ref edge, 0f, 0.5f, "%.2f"))
+            {
+                s.EdgeSoftness = edge;
+                dirty = true;
+            }
+
+            if (Chrome.NeonButton("Reset##app_rst", Neon.Dim))
+            {
+                s.Brightness = s.Contrast = s.Saturation = 1f;
+                s.Tint = Vector3.One;
+                s.EdgeSoftness = 0f;
+                dirty = true;
+            }
+        }
+
+        Chrome.EndCard();
+
+        var ctrl = ImGui.GetIO().KeyCtrl;
+        if (Chrome.NeonButton("Delete Screen", Neon.Red, primary: ctrl, disabled: !ctrl))
+        {
+            cfg.Screens.Remove(s);
+            selected = -1;
+            gizmo.Reset();
+            dirty = true;
+        }
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip("Hold Ctrl to delete");
+
+        if (dirty) cfg.Save();
+    }
+
+    private static bool AxisRow(string id, string label, float value, float step, out float next)
+    {
+        next = value;
+        var changed = false;
+        var scale = Chrome.Scale;
+        var labelW = 44f * Chrome.TextScale;
+        var btnW = ImGui.GetFrameHeight();
+        var gap = 4f * scale;
+        var dragW = MathF.Max(80f, Chrome.CardInnerWidth - labelW - btnW * 2f - gap * 3f);
+
+        ImGui.PushID(id);
+        var rowStartX = ImGui.GetCursorPosX();
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextColored(Neon.Dim, label);
+        ImGui.SameLine(rowStartX + labelW);
+
+        ImGui.SetNextItemWidth(dragW);
+        if (ImGui.DragFloat("##v", ref next, 0.01f, 0f, 0f, "%.3f"))
+            changed = true;
+
+        ImGui.SameLine(0f, gap);
+        if (ImGui.Button("-", new Vector2(btnW, btnW)))
+        {
+            next = value - step;
+            changed = true;
+        }
+
+        ImGui.SameLine(0f, gap);
+        if (ImGui.Button("+", new Vector2(btnW, btnW)))
+        {
+            next = value + step;
+            changed = true;
+        }
+
+        ImGui.PopID();
+        return changed;
     }
 
     private void PlaceInFrontOfPlayer(GameView.HouseLocation? location)
@@ -132,22 +714,9 @@ public sealed class BuildWindow : Window
 
         plugin.Config.Screens.Add(screen);
         selected = plugin.Config.Screens.Count - 1;
+        gizmo.Reset();
         plugin.Config.Save();
     }
-
-    private static readonly string[] FitLabels = { "Stretch it", "Crop it to fill", "Fit it all in" };
-
-    private static readonly string[] ChangeLabels =
-        { "Cut", "Crossfade", "Wipe down", "Wipe up", "Wipe right", "Wipe left" };
-
-    private static readonly (string Name, float Brightness, float Contrast, float Saturation, Vector3 Tint)[]
-        SurfacePresets =
-        {
-            ("Backlit screen", 1.00f, 1.00f, 1.00f, new Vector3(1.00f, 1.00f, 1.00f)),
-            ("Matte poster",   0.82f, 0.95f, 0.92f, new Vector3(1.00f, 0.99f, 0.96f)),
-            ("Faded sign",     0.74f, 0.82f, 0.62f, new Vector3(1.00f, 0.96f, 0.88f)),
-            ("Stone tablet",   0.68f, 0.86f, 0.30f, new Vector3(0.96f, 0.93f, 0.86f)),
-        };
 
     private static int MatchSurface(ScreenPlacement s)
     {
@@ -162,390 +731,5 @@ public sealed class BuildWindow : Window
         }
 
         return -1;
-    }
-
-    private void DrawEditor(ScreenPlacement s)
-    {
-        var cfg = plugin.Config;
-        var dirty = false;
-
-        var name = s.Name;
-        if (ImGui.InputText("Name", ref name, 64)) { s.Name = name; dirty = true; }
-
-        var on = s.Enabled;
-        if (ImGui.Checkbox("Switched on", ref on)) { s.Enabled = on; dirty = true; }
-
-        ImGui.Spacing();
-        ImGui.TextDisabled("Where it is");
-
-        var pos = s.Position;
-        if (ImGui.DragFloat3("##pos", ref pos, 0.02f)) { s.Position = pos; dirty = true; }
-
-        if (ImGui.Button("← left")) { s.Position += LeftOf(s) * 0.1f; dirty = true; }
-        ImGui.SameLine();
-        if (ImGui.Button("right →")) { s.Position -= LeftOf(s) * 0.1f; dirty = true; }
-        ImGui.SameLine();
-        if (ImGui.Button("up")) { s.Position += new Vector3(0f, 0.1f, 0f); dirty = true; }
-        ImGui.SameLine();
-        if (ImGui.Button("down")) { s.Position -= new Vector3(0f, 0.1f, 0f); dirty = true; }
-
-        ImGui.Spacing();
-        ImGui.TextDisabled("Which way it faces");
-
-        var yaw = s.RotationDegrees.Y;
-        if (ImGui.DragFloat("Turn", ref yaw, 0.5f, -180f, 180f))
-        {
-            s.RotationDegrees = s.RotationDegrees with { Y = yaw };
-            dirty = true;
-        }
-
-        var pitch = s.RotationDegrees.X;
-        if (ImGui.DragFloat("Tilt", ref pitch, 0.5f, -90f, 90f))
-        {
-            s.RotationDegrees = s.RotationDegrees with { X = pitch };
-            dirty = true;
-        }
-
-        var roll = s.RotationDegrees.Z;
-        if (ImGui.DragFloat("Lean", ref roll, 0.5f, -180f, 180f))
-        {
-            s.RotationDegrees = s.RotationDegrees with { Z = roll };
-            dirty = true;
-        }
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip(
-                "Yaw turns the panel to face you. Pitch tilts it forward or back, "
-                + "for a screen angled down at a seated audience. Roll leans it sideways.");
-
-        if (ImGui.Button("Face me"))
-        {
-            var player = Plugin.Objects.LocalPlayer;
-            if (player is not null) { s.FaceToward(player.Position); dirty = true; }
-        }
-
-        ImGui.Spacing();
-        ImGui.TextDisabled("How big");
-
-        var w = s.Width;
-        if (ImGui.DragFloat("Width (metres)", ref w, 0.02f, 0.2f, 30f))
-        {
-            var ratio = s.Height / MathF.Max(s.Width, 0.0001f);
-            s.Width = w;
-            s.Height = w * ratio;
-            dirty = true;
-        }
-
-        var fit = s.FitToImage;
-        if (ImGui.Checkbox("Match the picture's shape", ref fit)) { s.FitToImage = fit; dirty = true; }
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip(
-                "On: width is what you set, height follows the picture's own shape,\n" +
-                "so nothing is ever stretched.\n\n" +
-                "Off: the panel keeps the size you gave it whatever is shown on it —\n" +
-                "for a fixture whose dimensions are part of the furniture, like an\n" +
-                "upright notice board that should not change shape between posters.");
-
-        if (s.FitToImage)
-        {
-            ImGui.TextDisabled(
-                $"Height {plugin.HeightOf(s):0.00} m — from the image  ({s.DescribeAspect(plugin.AspectOf(s))})");
-        }
-        else
-        {
-            var h = s.Height;
-            if (ImGui.DragFloat("Height (metres)", ref h, 0.02f, 0.2f, 30f)) { s.Height = h; dirty = true; }
-
-            ImGui.SetNextItemWidth(180f);
-            if (ImGui.BeginCombo("Shape it like", s.DescribeAspect(plugin.AspectOf(s))))
-            {
-                foreach (var (shapeName, pw, ph) in ScreenPlacement.AspectPresets)
-                {
-                    if (!ImGui.Selectable(shapeName)) continue;
-                    s.Height = s.Width * ph / pw;
-                    dirty = true;
-                }
-                ImGui.EndCombo();
-            }
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip(
-                    "Sets the height from the width. The label is what to tell anyone " +
-                    "sending you a picture for this board.");
-        }
-
-        var thickness = s.Thickness;
-        if (ImGui.SliderFloat("Thickness", ref thickness, 0f, 0.30f, "%.3f m"))
-        {
-            s.Thickness = thickness;
-            dirty = true;
-        }
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip(
-                "How far the panel stands out from the wall. 0 is a flat picture.\n\n" +
-                "A few centimetres turns it into a mounted plaque, so holding it off the " +
-                "wall to clear the scenery looks deliberate instead of like it is floating.");
-
-        if (s.Thickness > 0.0005f)
-        {
-            var edgeColour = s.EdgeColour;
-            if (ImGui.ColorEdit3("Edge colour", ref edgeColour)) { s.EdgeColour = edgeColour; dirty = true; }
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("The sides. Dark reads as a frame; try a wood tone for a board.");
-        }
-
-        if (!s.FitToImage)
-        {
-            var fitting = (int)s.Fit;
-            ImGui.SetNextItemWidth(160f);
-            if (ImGui.Combo("If the picture does not fit", ref fitting, FitLabels, FitLabels.Length))
-            {
-                s.Fit = (ScreenPlacement.Fitting)fitting;
-                dirty = true;
-            }
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip(
-                    "What happens when the picture is a different shape to the panel.\n\n" +
-                    "Fill and crop keeps the picture undistorted and trims the overflow — " +
-                    "the right choice when you are filling a frame.\n" +
-                    "Letterbox keeps it whole and leaves the rest empty.\n" +
-                    "Stretch distorts it.");
-        }
-
-        ImGui.Spacing();
-        var surface = MatchSurface(s);
-        var surfaceLabel = surface >= 0 ? SurfacePresets[surface].Name : "Custom";
-
-        ImGui.SetNextItemWidth(200f);
-        if (ImGui.BeginCombo("Surface", surfaceLabel))
-        {
-            for (var i = 0; i < SurfacePresets.Length; i++)
-            {
-                if (!ImGui.Selectable(SurfacePresets[i].Name, i == surface)) continue;
-
-                var preset = SurfacePresets[i];
-                s.Brightness = preset.Brightness;
-                s.Contrast = preset.Contrast;
-                s.Saturation = preset.Saturation;
-                s.Tint = preset.Tint;
-                dirty = true;
-            }
-
-            ImGui.EndCombo();
-        }
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip(
-                "What sort of thing this panel is, rather than a correction to the picture.\n\n" +
-                "A backlit screen glows; a matte poster sits into the room; a faded sign\n" +
-                "looks weathered. Fine tuning below overrides any of them.");
-
-        var brightness = s.Brightness;
-        if (ImGui.SliderFloat("Brightness", ref brightness, 0.05f, 2f))
-        {
-            s.Brightness = brightness;
-            dirty = true;
-        }
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip(
-                "Dims or lifts the picture while it stays solid. Use this for a bright " +
-                "photo in a dim room.\n\nNot the same as opacity: dimming with opacity " +
-                "makes the picture see-through instead of dark.");
-
-        var opacity = s.Opacity;
-        if (ImGui.SliderFloat("See-through", ref opacity, 0f, 1f)) { s.Opacity = opacity; dirty = true; }
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("How solid the panel is. Lower values let the room show through it.");
-
-        if (ImGui.CollapsingHeader("Fine tuning"))
-        {
-            var contrast = s.Contrast;
-            if (ImGui.SliderFloat("Contrast", ref contrast, 0f, 2f)) { s.Contrast = contrast; dirty = true; }
-
-            var saturation = s.Saturation;
-            if (ImGui.SliderFloat("Colourfulness", ref saturation, 0f, 2f)) { s.Saturation = saturation; dirty = true; }
-            if (ImGui.IsItemHovered()) ImGui.SetTooltip("0 is black and white.");
-
-            var tint = s.Tint;
-            if (ImGui.ColorEdit3("Tint", ref tint)) { s.Tint = tint; dirty = true; }
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Multiplied into the picture. Warm for lamplight, cold for a hologram.");
-
-            var edge = s.EdgeSoftness;
-            if (ImGui.SliderFloat("Fade the edges", ref edge, 0f, 0.5f)) { s.EdgeSoftness = edge; dirty = true; }
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip(
-                    "Fades the outside of the panel.\n\nA hard edge reads as a sticker pasted " +
-                    "on the world; a few percent does more to make a screen look placed than " +
-                    "any of the colour controls.");
-
-            if (ImGui.Button("Back to normal"))
-            {
-                s.Brightness = s.Contrast = s.Saturation = 1f;
-                s.Tint = Vector3.One;
-                s.EdgeSoftness = 0f;
-                dirty = true;
-            }
-        }
-
-        ImGui.Spacing();
-        ImGui.TextDisabled("What it shows");
-
-        var removeAt = -1;
-        var now = DateTimeOffset.UtcNow;
-        var showing = s.SlideIndexAt(now);
-
-        for (var i = 0; i < s.Sources.Count; i++)
-        {
-            ImGui.PushID(i);
-
-            if (s.Sources.Count > 1)
-            {
-
-                ImGui.TextColored(
-                    i == showing ? new Vector4(0.5f, 0.9f, 0.6f, 1f) : new Vector4(0.4f, 0.4f, 0.4f, 1f),
-                    i == showing ? ">" : " ");
-                ImGui.SameLine();
-            }
-
-            var entry = s.Sources[i];
-            ImGui.SetNextItemWidth(320f);
-            if (ImGui.InputText("##src", ref entry, 512))
-            {
-                s.Sources[i] = Plugin.NormalisePath(entry);
-                dirty = true;
-            }
-
-            ImGui.SameLine();
-            if (ImGui.Button("×")) removeAt = i;
-            if (ImGui.IsItemHovered()) ImGui.SetTooltip("Remove this one.");
-
-            if (Plugin.IsWebUrl(s.Sources[i]))
-            {
-                ImGui.SameLine();
-                if (ImGui.Button("Reload")) plugin.ForgetContent(s.Sources[i]);
-                if (ImGui.IsItemHovered())
-                    ImGui.SetTooltip(
-                        "Fetch it again. A downloaded image is cached, so replacing it " +
-                        "at the source needs this before the change shows up here.");
-            }
-
-            if (plugin.ContentErrors.TryGetValue(s.Sources[i], out var err))
-                Ui.ErrorText(err, 12f);
-
-            if (plugin.ContentNotes.TryGetValue(s.Sources[i], out var note))
-            {
-                ImGui.Indent(12f);
-                ImGui.TextColored(new Vector4(0.75f, 0.75f, 0.8f, 1f), note);
-                ImGui.Unindent(12f);
-            }
-
-            if (Albums.IsAlbum(s.Sources[i]))
-            {
-                var n = plugin.Albums.CountFor(s.Sources[i]);
-                var albumErr = plugin.Albums.ErrorFor(s.Sources[i]);
-                if (albumErr is not null)
-                    Ui.ErrorText(albumErr, 12f);
-                else
-                    ImGui.TextDisabled(n == 0 ? "   album — reading..." : $"   album — {n} picture(s)");
-            }
-
-            ImGui.PopID();
-        }
-
-        if (removeAt >= 0) { s.Sources.RemoveAt(removeAt); dirty = true; }
-
-        if (ImGui.Button("Add a picture")) { s.Sources.Add(string.Empty); dirty = true; }
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip(
-                "A file on this PC, or a web address starting with https://\n\n" +
-                "File: shift-right-click in Explorer, \"Copy as path\" — the quotes it " +
-                "adds are stripped for you.\n\n" +
-                "Web: must link to the picture itself, not the page it sits on. An " +
-                "imgur.com/... link is rewritten to the direct image automatically.\n\n" +
-                "Add more than one and the screen cycles through them.\n\n" +
-                "An Imgur album link works too: drop a poster in the album and every " +
-                "screen picks it up, with nothing here to edit.");
-
-        if (s.Sources.Count == 0)
-            ImGui.TextDisabled("Nothing set — showing the test card.");
-
-        var rotates = s.Sources.Count > 1
-                      || (s.Sources.Count == 1 && Albums.IsAlbum(s.Sources[0])
-                          && plugin.Albums.CountFor(s.Sources[0]) > 1);
-        if (rotates)
-        {
-            var dwell = s.DwellSeconds;
-            if (ImGui.DragFloat("Show each one for", ref dwell, 0.5f, 1f, 600f))
-            {
-                s.DwellSeconds = dwell;
-                dirty = true;
-            }
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip(
-                    "Which slide is showing comes from the clock, not from a timer this " +
-                    "client started — so everyone in the room sees the same one without " +
-                    "anything being sent between you.");
-
-            var change = (int)s.Change;
-            ImGui.SetNextItemWidth(160f);
-            if (ImGui.Combo("Between pictures", ref change, ChangeLabels, ChangeLabels.Length))
-            {
-                s.Change = (ScreenPlacement.Transition)change;
-                dirty = true;
-            }
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip(
-                    "How one picture gives way to the next. The next slide is already " +
-                    "downloaded, so this costs nothing.");
-
-            if (s.Change != ScreenPlacement.Transition.Cut)
-            {
-                var fade = s.ChangeSeconds;
-                if (ImGui.SliderFloat("Which takes", ref fade, 0.1f, 5f, "%.1f s"))
-                {
-                    s.ChangeSeconds = fade;
-                    dirty = true;
-                }
-            }
-        }
-
-        ImGui.Spacing();
-        if (ImGui.Button("Delete this screen"))
-        {
-            cfg.Screens.Remove(s);
-            selected = -1;
-            dirty = true;
-        }
-
-        if (dirty) cfg.Save();
-    }
-
-    private static void OpenLink(string url)
-    {
-        try
-        {
-            System.Diagnostics.Process.Start(
-                new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true });
-        }
-        catch (Exception ex)
-        {
-            Plugin.Log.Warning($"Could not open {url}: {ex.Message}");
-        }
-    }
-
-    private static void ErrorText(string text, float indent = 0f)
-    {
-        if (indent > 0f) ImGui.Indent(indent);
-        ImGui.PushStyleColor(ImGuiCol.Text, new Vector4(1f, 0.5f, 0.45f, 1f));
-        ImGui.TextWrapped(text);
-        ImGui.PopStyleColor();
-        if (indent > 0f) ImGui.Unindent(indent);
-    }
-
-    private static string Shorten(string url)
-        => url.Length <= 46 ? url : url[..28] + "..." + url[^12..];
-
-    private static Vector3 LeftOf(ScreenPlacement s)
-    {
-        var ax = s.AxisX;
-        return ax.LengthSquared() < 1e-6f ? Vector3.UnitX : -Vector3.Normalize(ax);
     }
 }

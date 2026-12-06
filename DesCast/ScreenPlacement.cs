@@ -23,6 +23,8 @@ public class ScreenPlacement
 
     public bool Enabled { get; set; } = true;
 
+    public bool Powered { get; set; } = true;
+
     public float Opacity { get; set; } = 1.0f;
 
     public static readonly (string Name, float W, float H)[] AspectPresets =
@@ -147,6 +149,8 @@ public class ScreenPlacement
         RotationDegrees.Y * MathF.PI / 180f,
         RotationDegrees.X * MathF.PI / 180f,
         RotationDegrees.Z * MathF.PI / 180f);
+
+    internal SpatialAim? Audio;
 
     public Vector3 AxisX => Vector3.Transform(Vector3.UnitX * (Width * 0.5f), RotationMatrix);
 

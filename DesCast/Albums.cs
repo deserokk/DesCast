@@ -87,7 +87,9 @@ internal sealed class Albums
             entry.Error = entry.Loaded
                 ? $"Could not refresh the album ({ex.Message}). Showing the last listing."
                 : $"Could not read the album: {ex.Message}";
-            Plugin.Log.Warning($"Album fetch failed for '{url}': {ex.Message}");
+
+            Plugin.Log.Warning(
+                LogScrub.Clean($"Album fetch failed for '{url}': {ex.Message}"));
         }
         finally
         {
