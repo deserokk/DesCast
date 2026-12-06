@@ -933,7 +933,7 @@ public sealed class Plugin : IDalamudPlugin
 
         Game.CaptureDepth();
 
-        var cam = Game.GetCamera();
+        var cam = Game.GetRenderCameraForComposite();
         if (cam is null) return;
 
         var viewport = ImGui.GetMainViewport();
@@ -2524,6 +2524,7 @@ public sealed class Plugin : IDalamudPlugin
                     }
 
                     var video = new VlcVideo(Game, LogVideo);
+                    video.KnownDurationSeconds = item.DurationSeconds ?? 0;
 
                     if (!video.Start(mediaPath, isUrl: streaming, slave, stream.Headers,
                                      volumePercent: 100,

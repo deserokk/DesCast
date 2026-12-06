@@ -64,7 +64,7 @@ public sealed class CastSync
 
     public const int RosterWindowMs = 1500;
 
-    public const int BarrierMaxMs = 20_000;
+    public const int BarrierMaxMs = 60_000;
 
     public const int DriftCheckMinMs = 10_000;
     public const int DriftCheckMaxMs = 15_000;
@@ -152,6 +152,19 @@ public sealed class CastSync
     public long LastDriftMs { get; private set; }
 
     public CastState? Current => state;
+
+    public bool BarrierActive => barrierSeq is not null;
+    public int BarrierTotalCount => roster.Count;
+    public int BarrierReadyCount
+    {
+        get
+        {
+            var ready = 0;
+            foreach (var answer in roster.Values)
+                if (answer != 0) ready++;
+            return ready;
+        }
+    }
 
     public long PositionMs => state is { } s ? PositionNow(s) : 0;
 
@@ -594,10 +607,19 @@ public sealed class CastSync
 
         if (!moved && heldPlayer is { Running: true } p)
         {
-            if (p.SeekSeconds(Wrap(next.PendingPosMs, next.TotalMs) / 1000.0)) Seeks++;
+            var targetSec = Wrap(next.PendingPosMs, next.TotalMs) / 1000.0;
+            if (Math.Abs(p.PresentedSeconds - targetSec) >= 0.75)
+            {
+                if (p.SeekSeconds(targetSec)) Seeks++;
+                log($"cast: already holding this link; seeked to {next.PendingPosMs}ms, reported set");
+            }
+            else
+            {
+                log($"cast: already holding this link at {next.PendingPosMs}ms, reported set (no seek needed)");
+            }
+
             State = Phase.Waiting;
             Answer(seq, "set");
-            log($"cast: already holding this link; seeked to {next.PendingPosMs}ms, reported set");
         }
     }
 

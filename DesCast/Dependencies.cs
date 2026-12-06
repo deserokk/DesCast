@@ -198,6 +198,12 @@ internal sealed class Dependencies : IDisposable
 
     public string? LibVlcPath => File.Exists(libVlcDll) ? libVlcDir : null;
 
+    public bool AllReady
+        => YtDlpPath is not null
+        && ResolvedPath(DependencyKind.JsRuntime, denoExe) is not null
+        && FfmpegPath is not null
+        && LibVlcPath is not null;
+
     private DependencyStatus? Find(DependencyKind kind)
     {
         foreach (var s in Volatile.Read(ref statuses))

@@ -112,6 +112,10 @@ public sealed class PlacementWindow : Window
         ImGui.SetCursorPos(new Vector2(pad, bodyTopY));
         if (ImGui.BeginChild("##rooms-body", new Vector2(size.X - pad * 2f, bodyH), false))
         {
+            var deps = plugin.Deps;
+            if (!deps.AllReady || deps.Busy)
+                DrawDepsOnboarding();
+
             var cfg = plugin.Config;
             if (cfg.RelayUrl.Trim().Length == 0 || !plugin.Identity.Have)
             {
@@ -159,6 +163,8 @@ public sealed class PlacementWindow : Window
                 cfg.RelayEnabled = true;
                 cfg.Save();
                 lastConfigUrl = trimmed;
+                if (!plugin.Deps.AllReady && !plugin.Deps.Busy)
+                    plugin.Deps.Begin();
             }
         }
         else
@@ -168,6 +174,66 @@ public sealed class PlacementWindow : Window
 
             if (Chrome.NeonButton("Open Settings", Neon.Accent))
                 plugin.SettingsWindowOpen = true;
+        }
+
+        Chrome.EndCard();
+    }
+
+    private void DrawDepsOnboarding()
+    {
+        var deps = plugin.Deps;
+        var snap = deps.Snapshot;
+        var anyFailed = false;
+        var barW = Chrome.CardInnerWidth;
+        var barH = MathF.Max(4f, 5f * Chrome.Scale);
+
+        Chrome.BeginCard();
+        Chrome.SectionLabel("Media Setup");
+        ImGui.Spacing();
+
+        if (!deps.Busy && !deps.AllReady)
+        {
+            ImGui.TextWrapped("One-time download (~270 MB) needed for video and audio.");
+            ImGui.Spacing();
+        }
+
+        for (var i = 0; i < snap.Count; i++)
+        {
+            var item = snap[i];
+            if (item.State == DependencyState.Failed)
+                anyFailed = true;
+
+            if (item.State == DependencyState.Failed)
+                Ui.ErrorText(item.Describe());
+            else if (item.State == DependencyState.Ready)
+                ImGui.TextColored(Neon.Green, $"{item.Label}: ready");
+            else
+                ImGui.TextUnformatted(item.Describe());
+
+            if (item.State is DependencyState.Downloading or DependencyState.Extracting or DependencyState.Updating)
+            {
+                var at = ImGui.GetCursorScreenPos();
+                var max = new Vector2(at.X + barW, at.Y + barH);
+                var draw = ImGui.GetWindowDrawList();
+                draw.AddRectFilled(at, max, Neon.U(Neon.Well), 999f);
+
+                var frac = item.State == DependencyState.Downloading && item.BytesTotal > 0
+                    ? Math.Clamp((float)(item.BytesDone / (double)item.BytesTotal), 0.04f, 1f)
+                    : 1f;
+                draw.AddRectFilled(
+                    at, new Vector2(at.X + MathF.Max(barH, barW * frac), max.Y),
+                    Neon.U(Neon.Accent), 999f);
+                ImGui.Dummy(new Vector2(barW, barH));
+                ImGui.Spacing();
+            }
+        }
+
+        if (!deps.Busy && !deps.AllReady)
+        {
+            ImGui.Spacing();
+            if (Chrome.NeonButton(anyFailed ? "Retry Install" : "Install Media Tools",
+                                  Neon.Green, primary: true))
+                deps.Begin();
         }
 
         Chrome.EndCard();

@@ -220,6 +220,34 @@ public sealed class SettingsWindow : Window
             plugin.ForgetAllContent();
         }
         Chrome.EndCard();
+
+        Chrome.BeginCard();
+        Chrome.SectionLabel("Media Tools");
+        ImGui.Spacing();
+
+        var deps = plugin.Deps;
+        if (deps.AllReady && !deps.Busy)
+        {
+            ImGui.TextColored(Neon.Green, "yt-dlp, Deno, ffmpeg, LibVLC — ready");
+        }
+        else
+        {
+            foreach (var item in deps.Snapshot)
+            {
+                if (item.State == DependencyState.Failed)
+                    Ui.ErrorText(item.Describe());
+                else if (item.State == DependencyState.Ready)
+                    ImGui.TextColored(Neon.Green, $"{item.Label}: ready");
+                else
+                    ImGui.TextUnformatted(item.Describe());
+            }
+        }
+
+        ImGui.Spacing();
+        if (Chrome.NeonButton(deps.Busy ? "Working…" : "Check / Repair Tools",
+                              Neon.Accent, disabled: deps.Busy))
+            deps.Begin();
+        Chrome.EndCard();
     }
 
     private void DrawInterface()

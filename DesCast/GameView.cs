@@ -187,7 +187,19 @@ public sealed unsafe class GameView : IDisposable
         + "your display. A game patch has moved a signature; this needs a Dalamud update, not "
         + "a change here.";
 
-    public CameraState? GetCamera()
+    private CameraState? prevRenderCam;
+
+    public CameraState? GetCamera() => ReadRenderCamera();
+
+    public CameraState? GetRenderCameraForComposite()
+    {
+        var cur = ReadRenderCamera();
+        var outCam = prevRenderCam ?? cur;
+        if (cur is not null) prevRenderCam = cur;
+        return outCam;
+    }
+
+    private CameraState? ReadRenderCamera()
     {
         var mgr = Cameras();
         if (mgr == null) return null;

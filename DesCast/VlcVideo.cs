@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 using LibVLCSharp.Shared;
 using Vortice.Direct3D11;
 using Vortice.DXGI;
@@ -105,6 +106,10 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
 
     private MediaPlayer? player;
     private Media? media;
+    private readonly object mediaLock = new();
+    private string? openedPath;
+    private bool openedIsUrl;
+    private volatile bool reopening;
 
     private bool audioOnly;
 
@@ -253,6 +258,7 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
         get
         {
             if (stopping || endReached || error is not null) return false;
+            if (reopening) return true;
             var p = player;
             if (p is null) return false;
 
@@ -280,12 +286,16 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
         }
     }
 
+    public double KnownDurationSeconds { get; set; }
+
     public double LengthSeconds
     {
         get
         {
-            try { return player is { } p && p.Length > 0 ? p.Length / 1000.0 : 0.0; }
-            catch { return 0.0; }
+            double vlcLen;
+            try { vlcLen = player is { } p && p.Length > 0 ? p.Length / 1000.0 : 0.0; }
+            catch { vlcLen = 0.0; }
+            return Math.Max(vlcLen, KnownDurationSeconds);
         }
     }
 
@@ -423,6 +433,8 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
         }
 
         this.audioOnly = audioOnly;
+        openedPath = mediaPath;
+        openedIsUrl = isUrl;
 
         try
         {
@@ -453,15 +465,14 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
                 + $" ({(isUrl ? "url" : "local file")})");
 
             media.AddOption(":avcodec-hw=none");
+            media.AddOption(":no-input-fast-seek");
 
             if (audioOnly)
-            {
                 media.AddOption(":no-video");
 
-                if (startAtSeconds > 0.001)
-                    media.AddOption(":start-time="
-                        + startAtSeconds.ToString("0.000", CultureInfo.InvariantCulture));
-            }
+            if (startAtSeconds > 0.001)
+                media.AddOption(":start-time="
+                    + startAtSeconds.ToString("0.000", CultureInfo.InvariantCulture));
 
             player = new MediaPlayer(instance);
 
@@ -772,20 +783,86 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
 
     public bool SeekSeconds(double seconds)
     {
-        if (stopping) return false;
+        if (stopping || disposed || reopening) return false;
         var p = player;
         if (p is null) return false;
 
         try
         {
+            var targetMs = (long)Math.Max(0, seconds * 1000.0);
+            var vlcLenMs = p.Length;
+
+            if (vlcLenMs > 0 && targetMs > vlcLenMs)
+            {
+                if (!openedIsUrl && !audioOnly && openedPath is { Length: > 0 } path
+                    && !System.IO.File.Exists(path + ".incomplete"))
+                {
+                    ReopenAt(path, seconds);
+                    return true;
+                }
+
+                return false;
+            }
+
             if (!p.IsSeekable) return false;
-            p.Time = (long)Math.Max(0, seconds * 1000.0);
+            p.Time = targetMs;
             return true;
         }
         catch
         {
             return false;
         }
+    }
+
+    private void ReopenAt(string path, double seconds)
+    {
+        if (reopening || stopping || disposed) return;
+        reopening = true;
+
+        Task.Run(() =>
+        {
+            try
+            {
+                LibVLC? instance;
+                lock (SharedLock) instance = shared;
+                if (instance is null || stopping || disposed) return;
+
+                var next = new Media(instance, path, FromType.FromPath);
+                next.AddOption(":file-caching=3000");
+                next.AddOption(":avcodec-hw=none");
+                next.AddOption(":no-input-fast-seek");
+                if (seconds > 0.001)
+                    next.AddOption(":start-time="
+                        + seconds.ToString("0.000", CultureInfo.InvariantCulture));
+
+                lock (mediaLock)
+                {
+                    var p = player;
+                    if (stopping || disposed || p is null)
+                    {
+                        try { next.Dispose(); } catch { }
+                        return;
+                    }
+
+                    var old = media;
+                    try { p.Stop(); } catch { }
+                    p.Media = next;
+                    media = next;
+                    p.Play();
+                    try { old?.Dispose(); } catch { }
+                }
+
+                log($"vlc: reopened finished file at {seconds:F1}s");
+            }
+            catch (Exception ex)
+            {
+                log($"vlc: reopen failed: {ex.Message}");
+            }
+            finally
+            {
+                reopening = false;
+            }
+        });
     }
 
     private const float MuffleMaxCutDb = 20f;
@@ -1096,8 +1173,11 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
             try { p.Dispose(); } catch { }
         }
 
-        try { media?.Dispose(); } catch { }
-        media = null;
+        lock (mediaLock)
+        {
+            try { media?.Dispose(); } catch { }
+            media = null;
+        }
 
         try { eq?.Dispose(); } catch { }
         eq = null;

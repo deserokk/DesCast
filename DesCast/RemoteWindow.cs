@@ -129,8 +129,10 @@ public sealed class RemoteWindow : Window
 
         ResolveDevice(location);
 
+        var isHost = plugin.Game.CanPlaceHere();
+        if (!isHost) driving = false;
         var holder = cast is null || cast.By.Length == 0 || cast.By == plugin.Relay.Tag;
-        var canDrive = holder || driving;
+        var canDrive = isHost && (holder || driving);
 
         var l = ComputeLayout();
         var size = new Vector2(l.TotalW, l.TotalH);
@@ -157,7 +159,7 @@ public sealed class RemoteWindow : Window
         DrawAddRow(l, cast, canDrive, location, accent);
         Chrome.Rule(new Vector2(at.X + l.Pad, at.Y + l.YRule), l.Inner);
         DrawVolumeRow(l, at, draw, accent);
-        DrawHandRow(l, holder, canDrive, accent);
+        DrawHandRow(l, holder, canDrive, isHost, accent);
 
         DrawStatus(l, at, draw, location, screensHere);
         DrawBodyMenu();
@@ -287,7 +289,7 @@ public sealed class RemoteWindow : Window
         Tip(!live ? "Nothing is playing"
             : canDrive ? "Back 10 seconds" : "Take the remote to skip back");
 
-        var needsDrive = paused && !canDrive;
+        var needsDrive = !canDrive;
         var glow = MathF.Round(11f * Chrome.Scale) * Neon.Flicker();
 
         ImGui.SetCursorPos(new Vector2(l.Col1, l.YTransport));
@@ -298,8 +300,9 @@ public sealed class RemoteWindow : Window
             Report(paused ? plugin.Cast.ResumeCast() : plugin.Cast.PauseCast());
 
         Tip(!live ? "Nothing is playing"
-            : paused ? canDrive ? "Play" : "Take the remote to play"
-            : "Pause — everyone can do this");
+            : !canDrive ? "Only house owners with build permission can control playback"
+            : paused ? "Play"
+            : "Pause");
 
         ImGui.SetCursorPos(new Vector2(l.Col2, l.YTransport));
         if (Chrome.IconPill("fwd", FontAwesomeIcon.Forward, l.Unit, accent,
@@ -363,15 +366,16 @@ public sealed class RemoteWindow : Window
     }
 
     private void DrawHandRow(
-        RemoteLayout l, bool holder, bool canDrive, Vector4 accent)
+        RemoteLayout l, bool holder, bool canDrive, bool isHost, Vector4 accent)
     {
         ImGui.SetCursorPos(new Vector2(l.Col0, l.YHand));
         if (Chrome.IconPill("take", driving ? FontAwesomeIcon.Undo : FontAwesomeIcon.HandPaper,
-                            l.Unit, accent, disabled: holder, lit: driving && !holder))
+                            l.Unit, accent, disabled: !isHost || holder, lit: isHost && driving && !holder))
             driving = !driving;
 
-        Tip(holder ? "You are driving"
-                   : driving ? "Hand it back" : "Take the remote — somebody else is driving");
+        Tip(!isHost ? "Only house owners with build permission can drive"
+            : holder ? "You are driving"
+            : driving ? "Hand it back" : "Take the remote — somebody else is driving");
 
         var ctrl = ImGui.GetIO().KeyCtrl;
         var armed = ctrl && canDrive;
@@ -398,6 +402,10 @@ public sealed class RemoteWindow : Window
                    ?? plugin.Cast.LastSendProblem
                    ?? plugin.Cast.Queue.Problem
                    ?? (plugin.QueueReading ? "reading that link…" : null)
+                   ?? (plugin.Deps.Busy ? "Installing media tools…" : null)
+                   ?? (plugin.Cast.BarrierActive ? BarrierStatusText() : null)
+                   ?? (plugin.Cast.State == CastSync.Phase.Loading ? "Buffering…" : null)
+                   ?? (plugin.Cast.State == CastSync.Phase.Waiting ? "Ready — starting…" : null)
                    ?? (device is null ? WhyNoDevice(location, screensHere) : null)
                    ?? (plugin.Cast.State == CastSync.Phase.Failed
                            ? "this one would not play here" : null);
@@ -655,6 +663,26 @@ public sealed class RemoteWindow : Window
 
         if (moveFrom >= 0) queue.Move(moveFrom, moveBy);
         if (remove >= 0) queue.RemoveAt(remove);
+    }
+
+    private string barrierStatus = string.Empty;
+    private int cachedBarrierReady = -1;
+    private int cachedBarrierTotal = -1;
+
+    private string BarrierStatusText()
+    {
+        var ready = plugin.Cast.BarrierReadyCount;
+        var total = plugin.Cast.BarrierTotalCount;
+        if (ready != cachedBarrierReady || total != cachedBarrierTotal)
+        {
+            cachedBarrierReady = ready;
+            cachedBarrierTotal = total;
+            barrierStatus = total > 0
+                ? $"Waiting on room ({ready}/{total})…"
+                : "Preparing room…";
+        }
+
+        return barrierStatus;
     }
 
     private string heading = string.Empty;
