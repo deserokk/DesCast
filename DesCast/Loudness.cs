@@ -27,6 +27,9 @@ internal static class Loudness
             if (cached < -0.05f)
                 log($"loudness: {videoId} is known to be {-cached:0.0} dB hot — trimming it "
                     + "from the first sample");
+            else if (cached > 0.05f)
+                log($"loudness: {videoId} is known to be quiet — boosting +{cached:0.0} dB "
+                    + "from the first sample");
             return;
         }
 
@@ -55,7 +58,7 @@ internal static class Loudness
                     return;
                 }
 
-                var trim = -Math.Clamp(hot, 0f, 20f);
+                var trim = Math.Clamp(-hot, -20f, 12f);
 
                 if (Known.Count >= 512) Known.Clear();
 
@@ -68,8 +71,11 @@ internal static class Loudness
                     ? $"loudness: {videoId} measures {hot:+0.00;-0.00} dB above YouTube's "
                       + $"−14 LUFS target — trimming {-trim:0.00} dB, which is what the website "
                       + "would have done"
-                    : $"loudness: {videoId} is {-hot:0.00} dB below target already — nothing to "
-                      + "trim (boosting it is not safe without knowing its peak)");
+                    : trim > 0.05f
+                        ? $"loudness: {videoId} measures {-hot:0.00} dB below YouTube's −14 LUFS "
+                          + $"target — boosting +{trim:0.00} dB"
+                          + (-hot > 12f ? " (capped at +12 dB)" : string.Empty)
+                        : $"loudness: {videoId} is already at YouTube's −14 LUFS target");
             }
             catch (Exception ex)
             {

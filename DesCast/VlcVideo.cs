@@ -990,7 +990,7 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
     }
 
     public void SetLoudnessTrimDb(float db)
-        => loudnessTrimDb = float.IsFinite(db) ? Math.Clamp(db, -20f, 0f) : 0f;
+        => loudnessTrimDb = float.IsFinite(db) ? Math.Clamp(db, -20f, 12f) : 0f;
 
     public void TickSpatial()
     {
@@ -1078,7 +1078,7 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
 
             var carriedDb = eqInstalled ? preampDb - EqualizerUnityPreampDb : 0f;
             var extraBoostDb = eqInstalled && db > carriedDb
-                ? Math.Clamp(db - carriedDb, 0f, 12f)
+                ? Math.Clamp(db - carriedDb, 0f, 18f)
                 : 0f;
             var residualDb = db - carriedDb - extraBoostDb;
 
