@@ -161,6 +161,10 @@ public sealed class CastSync
     private long remoteStampMs;
     private long remoteId;
 
+    private readonly Dictionary<string, bool> powerStates = new(StringComparer.OrdinalIgnoreCase);
+    private long powerStampMs;
+    private long powerId;
+
     public bool BarrierActive => barrierSeq is not null;
     public int BarrierTotalCount => roster.Count;
     public int BarrierReadyCount
@@ -523,6 +527,10 @@ public sealed class CastSync
             case "remote":
                 OnRemote(ev);
                 return;
+
+            case "power":
+                OnPower(ev);
+                return;
         }
     }
 
@@ -543,22 +551,74 @@ public sealed class CastSync
 
     private void OnRemote(RelayEvent ev)
     {
-        if (ev.RelayStampMs <= 0 || remoteStampMs <= 0)
+        if (!AcceptStamp(ev, ref remoteStampMs, ref remoteId)) return;
+        RemotePassed = ev.Data.Value<bool?>("open") ?? false;
+    }
+
+    public bool? PowerOverrideFor(string screenName)
+    {
+        if (powerStates.Count == 0 || screenName.Length == 0) return null;
+        return powerStates.TryGetValue(screenName, out var on) ? on : null;
+    }
+
+    public void SetScreenPower(string screenName, bool on)
+    {
+        if (screenName.Length == 0) return;
+        powerStates[screenName] = on;
+        if (!relay.Live) return;
+
+        PublishPowerStates();
+        log($"cast: screen \"{screenName}\" switched {(on ? "on" : "off")}");
+    }
+
+    private void PublishPowerStates()
+    {
+        var states = new JObject();
+        foreach (var (k, v) in powerStates) states[k] = v;
+
+        relay.Send("power", new JObject
         {
-            if (ev.Id <= remoteId) return;
+            ["n"] = Nonce(),
+            ["by"] = relay.Tag,
+            ["states"] = states,
+        });
+    }
+
+    private void OnPower(RelayEvent ev)
+    {
+        if (!AcceptStamp(ev, ref powerStampMs, ref powerId)) return;
+
+        if (ev.Data["states"] is JObject states)
+        {
+            powerStates.Clear();
+            foreach (var prop in states.Properties())
+            {
+                if (prop.Name.Length == 0) continue;
+                powerStates[prop.Name] = prop.Value.Value<bool>();
+                if (powerStates.Count >= 64) break;
+            }
+            log("cast: synced screen power state from room");
         }
-        else if (ev.RelayStampMs != remoteStampMs)
+    }
+
+    private static bool AcceptStamp(RelayEvent ev, ref long lastStampMs, ref long lastId)
+    {
+        if (ev.RelayStampMs <= 0 || lastStampMs <= 0)
         {
-            if (ev.RelayStampMs < remoteStampMs) return;
+            if (ev.Id <= lastId) return false;
         }
-        else if (ev.Id <= remoteId)
+        else if (ev.RelayStampMs != lastStampMs)
         {
-            return;
+            if (ev.RelayStampMs < lastStampMs) return false;
+        }
+        else if (ev.Id <= lastId)
+        {
+            return false;
         }
 
-        remoteStampMs = ev.RelayStampMs;
-        remoteId = ev.Id;
-        RemotePassed = ev.Data.Value<bool?>("open") ?? false;
+        lastStampMs = ev.RelayStampMs;
+        lastId = ev.Id;
+        return true;
     }
 
     private bool Supersedes(RelayEvent ev)
@@ -1153,6 +1213,9 @@ public sealed class CastSync
 
         Queue.OnRelayRestarted();
 
+        if (powerStates.Count > 0 && relay.Live)
+            PublishPowerStates();
+
         if (state is not { } s) return;
         if (!s.Seq.StartsWith(Cid, StringComparison.Ordinal)) return;
         if (!relay.Live) return;
@@ -1211,6 +1274,10 @@ public sealed class CastSync
         RemotePassed = false;
         remoteStampMs = 0;
         remoteId = 0;
+
+        powerStates.Clear();
+        powerStampMs = 0;
+        powerId = 0;
 
         if (state is not null) Clear("the room changed");
     }

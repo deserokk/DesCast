@@ -621,13 +621,27 @@ public sealed class Plugin : IDalamudPlugin
 
     internal bool SetPower(ScreenPlacement screen, bool on)
     {
-        if (screen.Powered == on) return false;
+        var synced = Cast.PowerOverrideFor(screen.Name);
+        if (screen.Powered == on && synced == on) return false;
         screen.Powered = on;
         Config.Save();
 
         if (on) RetryGivenUpSources(screen);
 
+        if (Relay.Live && RelayRoomForHere.Length > 0
+            && Game.GetLocation() is { } loc && loc.Matches(screen))
+            Cast.SetScreenPower(screen.Name, on);
+
         return true;
+    }
+
+    private void ApplySyncedPower(ScreenPlacement s)
+    {
+        if (Cast.PowerOverrideFor(s.Name) is { } syncedOn && s.Powered != syncedOn)
+        {
+            s.Powered = syncedOn;
+            if (syncedOn) RetryGivenUpSources(s);
+        }
     }
 
     private void RetryGivenUpSources(ScreenPlacement screen)
@@ -930,6 +944,8 @@ public sealed class Plugin : IDalamudPlugin
         {
             var s = drawScreensScratch[i];
             var now = relayNow;
+
+            ApplySyncedPower(s);
 
             if (!s.Powered)
             {
