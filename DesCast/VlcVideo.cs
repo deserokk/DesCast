@@ -109,6 +109,7 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
     private readonly object mediaLock = new();
     private string? openedPath;
     private bool openedIsUrl;
+    private bool openedComplete;
     private volatile bool reopening;
     private volatile bool recoveringWriteHead;
     private double lastPresentedSeconds;
@@ -446,6 +447,7 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
         this.audioOnly = audioOnly;
         openedPath = mediaPath;
         openedIsUrl = isUrl;
+        openedComplete = !isUrl && !System.IO.File.Exists(mediaPath + ".incomplete");
 
         try
         {
@@ -812,9 +814,9 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
             var targetMs = (long)Math.Max(0, seconds * 1000.0);
             var vlcLenMs = p.Length;
 
-            if (vlcLenMs <= 0 || targetMs > vlcLenMs || !p.IsSeekable)
+            if (vlcLenMs <= 0 || targetMs >= vlcLenMs || !p.IsSeekable)
             {
-                if (!openedIsUrl && openedPath is { Length: > 0 } path
+                if (!openedComplete && !openedIsUrl && openedPath is { Length: > 0 } path
                     && !System.IO.File.Exists(path + ".incomplete"))
                 {
                     ReopenAt(path, seconds);
@@ -924,6 +926,7 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
                 try { p.Stop(); } catch { }
                 p.Media = next;
                 media = next;
+                openedComplete = !System.IO.File.Exists(path + ".incomplete");
                 p.Play();
                 try { old?.Dispose(); } catch { }
             }

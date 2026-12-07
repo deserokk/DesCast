@@ -334,6 +334,17 @@ public sealed class RemoteWindow : Window
         RemoteLayout l, CastState? cast, bool canDrive, GameView.HouseLocation? location,
         Vector4 accent)
     {
+        var repeat = plugin.Cast.Queue.Repeat;
+        var canRepeat = canDrive && plugin.Relay.Live;
+        ImGui.SetCursorPos(new Vector2(l.Col0, l.YAdd));
+        if (Chrome.IconPill("repeat", FontAwesomeIcon.Sync, l.Unit, accent,
+                            disabled: !canRepeat, lit: repeat))
+            plugin.Cast.Queue.SetRepeat(!repeat);
+        Tip(!canDrive ? "Ask the house owner to pass the remote"
+            : !plugin.Relay.Live ? "Not connected"
+            : repeat ? "Repeat: ON — click to stop at end of queue"
+                     : "Repeat: OFF — click to loop the queue");
+
         ImGui.SetCursorPos(new Vector2(l.Col1, l.YAdd));
         var cannotAdd = CannotAdd(location);
         if (Chrome.IconPill("add", FontAwesomeIcon.Plus, l.Unit, accent,

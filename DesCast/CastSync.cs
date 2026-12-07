@@ -631,6 +631,11 @@ public sealed class CastSync
         State = Phase.Loading;
 
         if (moved && previous is { Length: > 0 }) dropContent?.Invoke(previous);
+        else if (!moved && heldPlayer is { Finished: true })
+        {
+            dropContent?.Invoke(src);
+            heldPlayer = null;
+        }
 
         relay.Send("ready", new JObject
         {
@@ -696,6 +701,11 @@ public sealed class CastSync
         var previous = state?.Source;
         Adopt(next);
         if (moved && previous is { Length: > 0 }) dropContent?.Invoke(previous);
+        else if (!moved && heldPlayer is { Finished: true })
+        {
+            dropContent?.Invoke(src);
+            heldPlayer = null;
+        }
 
         var now = relay.NowMs();
         PausedBy = string.Empty;
@@ -928,9 +938,19 @@ public sealed class CastSync
         {
             advanceCheckedRev = Queue.Revision;
 
-            log(Queue.IndexOf(s.Source) >= 0
-                    ? "cast: that was the last thing in the list, so nothing follows it"
-                    : "cast: what just ended was not in the room's list, so nothing follows it");
+            if (Queue.Repeat)
+            {
+                var repeatSource = Queue.IndexOf(s.Source) >= 0 ? (Queue.First?.Source ?? s.Source) : s.Source;
+                lastAdvanceMs = now;
+                Advances++;
+                log($"cast: repeat is on; restarting {Fingerprint(repeatSource)}");
+                Defer(repeatSource, s.Target, s.House, 0, 0);
+                return;
+            }
+
+            lastAdvanceMs = now;
+            log("cast: finished the last item — stopping playback (repeat is off)");
+            StopCast();
             return;
         }
 
@@ -1003,6 +1023,7 @@ public sealed class CastSync
     {
         if (state is not { } s || !SameSource(source, s.Source)) return;
         heldPlayer = player;
+        if (player.Finished) return;
 
         if (State == Phase.Loading && player.Running)
             State = ReleasePassed() ? Phase.Running : Phase.Waiting;
@@ -1047,7 +1068,7 @@ public sealed class CastSync
 
     private void OnResumed(CastState s, ICastPlayer player)
     {
-        if (s.HeldAtMs is not null || State != Phase.Running) return;
+        if (player.Finished || s.HeldAtMs is not null || State != Phase.Running) return;
 
         var expected = Wrap(relay.NowMs() - s.EpochMs, s.TotalMs);
         var actual = (long)(player.PresentedSeconds * 1000.0);

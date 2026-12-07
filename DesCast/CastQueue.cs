@@ -50,6 +50,8 @@ public sealed class CastQueue
 
     public bool Bucket { get; private set; }
 
+    public bool Repeat { get; private set; }
+
     public string? Problem { get; private set; }
 
     public int Publishes { get; private set; }
@@ -148,6 +150,13 @@ public sealed class CastQueue
         Touch();
     }
 
+    public void SetRepeat(bool on)
+    {
+        if (Repeat == on) return;
+        Repeat = on;
+        Touch();
+    }
+
     private void Touch() => settleLeft = SettleSeconds;
 
     private double settleLeft;
@@ -180,6 +189,7 @@ public sealed class CastQueue
             ["by"] = relay.Tag,
             ["rev"] = Revision,
             ["bucket"] = Bucket,
+            ["repeat"] = Repeat,
             ["i"] = array,
         };
 
@@ -223,7 +233,8 @@ public sealed class CastQueue
         log($"queue: published rev {Revision}, {array.Count} item(s), {LastBodyBytes} bytes"
             + (untitled > 0 ? $", {untitled} sent without their titles to fit" : string.Empty)
             + (dropped > 0 ? $", {dropped} dropped to fit" : string.Empty)
-            + (Bucket ? ", anyone may add" : string.Empty));
+            + (Bucket ? ", anyone may add" : string.Empty)
+            + (Repeat ? ", repeat on" : string.Empty));
     }
 
     private static bool Oversize(JObject body)
@@ -241,6 +252,7 @@ public sealed class CastQueue
 
         Revision = rev;
         Bucket = ev.Data.Value<bool?>("bucket") ?? false;
+        Repeat = ev.Data.Value<bool?>("repeat") ?? false;
 
         items.Clear();
         if (ev.Data["i"] is JArray array)
@@ -305,6 +317,7 @@ public sealed class CastQueue
         pending.Clear();
         Revision = 0;
         Bucket = false;
+        Repeat = false;
         settleLeft = 0.0;
         mergeRounds = 0;
         Problem = null;

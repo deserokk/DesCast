@@ -3,7 +3,7 @@
     "Author": "deserokk",
     "Name": "DesCast",
     "InternalName": "DesCast",
-    "AssemblyVersion": "0.6.3.0",
+    "AssemblyVersion": "0.6.4.0",
     "Description": "Flat screens placed anywhere in a house, correctly hidden by walls and people. Plays images, GIFs, notices, and synced video/audio with a floating remote, 3D gizmo, spatial audio, and automatic room sharing.",
     "ApplicableVersion": "any",
     "RepoUrl": "https://github.com/deserokk/DesCast",
