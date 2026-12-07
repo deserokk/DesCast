@@ -210,13 +210,13 @@ internal static class Chrome
     {
         var size = new Vector2(MathF.Max(1f, width), MathF.Max(1f, height));
         var origin = ImGui.GetCursorScreenPos();
-        ImGui.InvisibleButton(id, size);
+        var clicked = ImGui.InvisibleButton(id, size);
 
         var hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
         active = usable && ImGui.IsItemActive();
-        deactivatedAfterEdit = usable && ImGui.IsItemDeactivatedAfterEdit();
+        deactivatedAfterEdit = usable && (ImGui.IsItemDeactivated() || clicked);
 
-        nextFraction = active
+        nextFraction = (active || deactivatedAfterEdit)
             ? Math.Clamp((ImGui.GetIO().MousePos.X - origin.X) / size.X, 0f, 1f)
             : Math.Clamp(fraction, 0f, 1f);
 

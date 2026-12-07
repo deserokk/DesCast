@@ -262,7 +262,7 @@ public sealed class RemoteWindow : Window
             dragging = true;
             scrubMs = (long)Math.Round(nextFrac * total);
         }
-        else if (dragging)
+        else if (dragging || stripReleased)
         {
             dragging = false;
             if (stripReleased) Want((long)Math.Round(nextFrac * total), total);
