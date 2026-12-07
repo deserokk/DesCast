@@ -12,8 +12,6 @@ public sealed class RemoteWindow : Window
 {
     private readonly Plugin plugin;
 
-    private bool driving;
-
     private ScreenPlacement? device;
 
     private const double SettleSeconds = 0.40;
@@ -61,7 +59,6 @@ public sealed class RemoteWindow : Window
     public override void OnClose()
     {
         Flush(force: true);
-        driving = false;
         songsWanted = false;
         plugin.ClearLinkPreview();
     }
@@ -119,7 +116,7 @@ public sealed class RemoteWindow : Window
     {
         using var surface = Chrome.PushSurface();
         var cast = plugin.Cast.Current;
-        plugin.TargetHere(out var location, out var screensHere);
+        plugin.TargetHere(out var location, out _);
 
         if (cast is null)
         {
@@ -130,9 +127,11 @@ public sealed class RemoteWindow : Window
         ResolveDevice(location);
 
         var isHost = plugin.Game.CanPlaceHere();
-        if (!isHost) driving = false;
-        var holder = cast is null || cast.By.Length == 0 || cast.By == plugin.Relay.Tag;
-        var canDrive = isHost && (holder || driving);
+        var passed = plugin.Cast.RemotePassed;
+        var canDrive = isHost || passed;
+        var devicesHereCount = 0;
+        if (location is { } loc)
+            foreach (var _ in plugin.DevicesHere(loc)) devicesHereCount++;
 
         var l = ComputeLayout();
         var size = new Vector2(l.TotalW, l.TotalH);
@@ -155,17 +154,17 @@ public sealed class RemoteWindow : Window
 
         DrawPowerRow(l, accent);
         DrawPosition(l, at, draw, cast, canDrive, accent);
-        DrawTransport(l, cast, canDrive, accent);
+        DrawTransport(l, cast, canDrive, location, accent);
         DrawAddRow(l, cast, canDrive, location, accent);
         Chrome.Rule(new Vector2(at.X + l.Pad, at.Y + l.YRule), l.Inner);
         DrawVolumeRow(l, at, draw, accent);
-        DrawHandRow(l, holder, canDrive, isHost, accent);
+        DrawHandRow(l, passed, canDrive, isHost, accent);
 
-        DrawStatus(l, at, draw, location, screensHere);
+        DrawStatus(l, at, draw, location, devicesHereCount);
         DrawBodyMenu();
 
         Flush(force: false);
-        DrawSongs(location, screensHere, canDrive);
+        DrawSongs(location, canDrive);
     }
 
     private void ResolveDevice(GameView.HouseLocation? location)
@@ -276,7 +275,8 @@ public sealed class RemoteWindow : Window
     }
 
     private void DrawTransport(
-        RemoteLayout l, CastState? cast, bool canDrive, Vector4 accent)
+        RemoteLayout l, CastState? cast, bool canDrive, GameView.HouseLocation? location,
+        Vector4 accent)
     {
         var paused = cast?.HeldAtMs is not null;
         var total = cast is null ? 0 : TotalMs(cast);
@@ -287,29 +287,47 @@ public sealed class RemoteWindow : Window
                             disabled: !live || !canDrive))
             Want((pendingSeekMs ?? plugin.Cast.PositionMs) - SkipMs, total);
         Tip(!live ? "Nothing is playing"
-            : canDrive ? "Back 10 seconds" : "Take the remote to skip back");
+            : canDrive ? "Back 10 seconds" : "Ask the house owner to pass the remote");
 
-        var needsDrive = !canDrive;
+        var hasQueue = plugin.Cast.Queue.Items.Count > 0;
+        var cannotCast = CannotCast(location);
+        var canStartQueue = !live && hasQueue && canDrive && cannotCast is null
+                            && device is not null && location is not null;
+        var ppEnabled = (live && canDrive) || canStartQueue;
+        var showPlay = !live || paused;
         var glow = MathF.Round(11f * Chrome.Scale) * Neon.Flicker();
 
         ImGui.SetCursorPos(new Vector2(l.Col1, l.YTransport));
-        if (Chrome.IconPill("pp", paused ? FontAwesomeIcon.Play : FontAwesomeIcon.Pause,
-                            l.Unit, live && !needsDrive ? Neon.Green : accent,
-                            disabled: !live || needsDrive,
-                            glow: live && !needsDrive ? glow : 0f))
-            Report(paused ? plugin.Cast.ResumeCast() : plugin.Cast.PauseCast());
+        if (Chrome.IconPill("pp", showPlay ? FontAwesomeIcon.Play : FontAwesomeIcon.Pause,
+                            l.Unit, ppEnabled ? Neon.Green : accent,
+                            disabled: !ppEnabled,
+                            glow: ppEnabled ? glow : 0f))
+        {
+            if (!live)
+            {
+                if (device is not null && location is { } here)
+                    Report(plugin.Cast.PlayQueue(device.Name, here.Id));
+            }
+            else
+            {
+                Report(paused ? plugin.Cast.ResumeCast() : plugin.Cast.PauseCast());
+            }
+        }
 
-        Tip(!live ? "Nothing is playing"
-            : !canDrive ? "Only house owners with build permission can control playback"
-            : paused ? "Play"
-            : "Pause");
+        Tip(!live
+            ? (!hasQueue ? "Nothing is playing"
+               : !canDrive ? "Ask the house owner to pass the remote"
+               : cannotCast ?? "Play the queue")
+            : (!canDrive ? "Ask the house owner to pass the remote"
+               : paused ? "Play"
+               : "Pause"));
 
         ImGui.SetCursorPos(new Vector2(l.Col2, l.YTransport));
         if (Chrome.IconPill("fwd", FontAwesomeIcon.Forward, l.Unit, accent,
                             disabled: !live || !canDrive))
             Want((pendingSeekMs ?? plugin.Cast.PositionMs) + SkipMs, total);
         Tip(!live ? "Nothing is playing"
-            : canDrive ? "Forward 10 seconds" : "Take the remote to skip forward");
+            : canDrive ? "Forward 10 seconds" : "Ask the house owner to pass the remote");
     }
 
     private void DrawAddRow(
@@ -366,16 +384,17 @@ public sealed class RemoteWindow : Window
     }
 
     private void DrawHandRow(
-        RemoteLayout l, bool holder, bool canDrive, bool isHost, Vector4 accent)
+        RemoteLayout l, bool passed, bool canDrive, bool isHost, Vector4 accent)
     {
         ImGui.SetCursorPos(new Vector2(l.Col0, l.YHand));
-        if (Chrome.IconPill("take", driving ? FontAwesomeIcon.Undo : FontAwesomeIcon.HandPaper,
-                            l.Unit, accent, disabled: !isHost || holder, lit: isHost && driving && !holder))
-            driving = !driving;
+        if (Chrome.IconPill("take", passed ? FontAwesomeIcon.Undo : FontAwesomeIcon.HandPaper,
+                            l.Unit, accent, disabled: !(isHost || passed), lit: passed))
+            Report(plugin.Cast.SetRemotePassed(!passed));
 
-        Tip(!isHost ? "Only house owners with build permission can drive"
-            : holder ? "You are driving"
-            : driving ? "Hand it back" : "Take the remote — somebody else is driving");
+        Tip(isHost
+            ? (passed ? "Take the remote back" : "Pass the remote to the room")
+            : (passed ? "Remote passed to the room — click to hand it back"
+                      : "Only the house owner can pass the remote"));
 
         var ctrl = ImGui.GetIO().KeyCtrl;
         var armed = ctrl && canDrive;
@@ -390,7 +409,7 @@ public sealed class RemoteWindow : Window
             plugin.Cast.Queue.Clear();
         }
 
-        Tip(!canDrive ? "Take the remote first"
+        Tip(!canDrive ? "Ask the house owner to pass the remote"
             : ctrl ? "Clear the queue and stop" : "Hold Ctrl to clear the queue");
     }
 
@@ -443,7 +462,7 @@ public sealed class RemoteWindow : Window
         ImGui.EndPopup();
     }
 
-    private void DrawSongs(GameView.HouseLocation? location, int screensHere, bool canDrive)
+    private void DrawSongs(GameView.HouseLocation? location, bool canDrive)
     {
         const string id = "##descast-songs";
 
@@ -519,7 +538,7 @@ public sealed class RemoteWindow : Window
 
         ImGui.SameLine();
 
-        var cannotCast = CannotCast(location, screensHere);
+        var cannotCast = CannotCast(location);
         var playable = ready && canDrive && cannotCast is null;
 
         if (Chrome.NeonButton(preview is { Count: > 1 } ? "Play the whole list" : "Play it now",
@@ -540,7 +559,7 @@ public sealed class RemoteWindow : Window
         }
 
         ImGui.Spacing();
-        DrawQueue(canDrive);
+        if (DrawQueue(canDrive, location)) Finish();
 
         ImGui.EndPopup();
         ImGui.PopStyleVar();
@@ -575,7 +594,7 @@ public sealed class RemoteWindow : Window
         ImGui.EndChild();
     }
 
-    private void DrawQueue(bool canDrive)
+    private bool DrawQueue(bool canDrive, GameView.HouseLocation? location)
     {
         var queue = plugin.Cast.Queue;
         var count = queue.Items.Count;
@@ -591,7 +610,7 @@ public sealed class RemoteWindow : Window
         if (count == 0)
         {
             ImGui.TextDisabled("Nothing queued.");
-            return;
+            return false;
         }
 
         var cast = plugin.Cast.Current;
@@ -608,11 +627,15 @@ public sealed class RemoteWindow : Window
 
         ImGui.TextDisabled(heading);
 
+        var canPlayRow = canDrive && CannotCast(location) is null
+                         && device is not null && location is not null;
+
         var rows = Math.Min(count, 6);
         ImGui.BeginChild("##queue-rows",
                          new Vector2(0f, rows * ImGui.GetTextLineHeightWithSpacing() + 6f * Chrome.Scale),
                          false);
 
+        var playIdx = -1;
         var remove = -1;
         var moveFrom = -1;
         var moveBy = 0;
@@ -622,6 +645,13 @@ public sealed class RemoteWindow : Window
             var item = queue.Items[i];
 
             ImGui.PushID(i);
+
+            if (canPlayRow)
+            {
+                if (ImGui.SmallButton(">")) playIdx = i;
+                if (ImGui.IsItemHovered()) ImGui.SetTooltip("Play this now");
+                ImGui.SameLine();
+            }
 
             if (canDrive)
             {
@@ -663,6 +693,12 @@ public sealed class RemoteWindow : Window
 
         if (moveFrom >= 0) queue.Move(moveFrom, moveBy);
         if (remove >= 0) queue.RemoveAt(remove);
+        if (playIdx >= 0 && device is not null && location is { } here)
+        {
+            Report(plugin.Cast.Cast(queue.Items[playIdx].Source, device.Name, here.Id));
+            return true;
+        }
+        return false;
     }
 
     private string barrierStatus = string.Empty;
@@ -716,10 +752,9 @@ public sealed class RemoteWindow : Window
         return null;
     }
 
-    private string? CannotCast(GameView.HouseLocation? location, int screensHere)
+    private string? CannotCast(GameView.HouseLocation? location)
     {
         if (location is null) return "(only inside a house)";
-        if (screensHere == 0) return "(no screen of yours here)";
 
         if (plugin.RelayRoomForHere.Length == 0) return "(share this room first)";
 

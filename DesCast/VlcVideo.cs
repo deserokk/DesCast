@@ -110,6 +110,8 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
     private string? openedPath;
     private bool openedIsUrl;
     private volatile bool reopening;
+    private volatile bool recoveringWriteHead;
+    private double lastPresentedSeconds;
 
     private bool audioOnly;
 
@@ -258,7 +260,7 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
         get
         {
             if (stopping || endReached || error is not null) return false;
-            if (reopening) return true;
+            if (reopening || recoveringWriteHead) return true;
             var p = player;
             if (p is null) return false;
 
@@ -281,7 +283,16 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
     {
         get
         {
-            try { return player is { } p && p.Time > 0 ? p.Time / 1000.0 : 0.0; }
+            try
+            {
+                if (player is { } p && p.Time > 0)
+                {
+                    var sec = p.Time / 1000.0;
+                    Volatile.Write(ref lastPresentedSeconds, sec);
+                    return sec;
+                }
+                return 0.0;
+            }
             catch { return 0.0; }
         }
     }
@@ -328,7 +339,7 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
         var p = player;
         if (p is null || stopping || disposed) return null;
 
-        if (p.State != VLCState.Playing)
+        if (reopening || recoveringWriteHead || p.State != VLCState.Playing)
         {
             stallFromPosition = -1;
             stallClock.Restart();
@@ -485,6 +496,15 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
 
             player.EndReached += (_, _) =>
             {
+                if (!stopping && !disposed && !openedIsUrl
+                    && openedPath is { Length: > 0 } path
+                    && System.IO.File.Exists(path + ".incomplete"))
+                {
+                    var resumeAt = Math.Max(PresentedSeconds, Volatile.Read(ref lastPresentedSeconds));
+                    RecoverFromWriteHead(path, resumeAt);
+                    return;
+                }
+
                 log("vlc: the media reached its end");
                 endReached = true;
             };
@@ -783,7 +803,7 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
 
     public bool SeekSeconds(double seconds)
     {
-        if (stopping || disposed || reopening) return false;
+        if (stopping || disposed || reopening || recoveringWriteHead) return false;
         var p = player;
         if (p is null) return false;
 
@@ -823,46 +843,104 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
         {
             try
             {
-                LibVLC? instance;
-                lock (SharedLock) instance = shared;
-                if (instance is null || stopping || disposed) return;
-
-                var next = new Media(instance, path, FromType.FromPath);
-                next.AddOption(":file-caching=3000");
-                next.AddOption(":avcodec-hw=none");
-                next.AddOption(":no-input-fast-seek");
-                if (seconds > 0.001)
-                    next.AddOption(":start-time="
-                        + seconds.ToString("0.000", CultureInfo.InvariantCulture));
-
-                lock (mediaLock)
-                {
-                    var p = player;
-                    if (stopping || disposed || p is null)
-                    {
-                        try { next.Dispose(); } catch { }
-                        return;
-                    }
-
-                    var old = media;
-                    try { p.Stop(); } catch { }
-                    p.Media = next;
-                    media = next;
-                    p.Play();
-                    try { old?.Dispose(); } catch { }
-                }
-
-                log($"vlc: reopened finished file at {seconds:F1}s");
-            }
-            catch (Exception ex)
-            {
-                log($"vlc: reopen failed: {ex.Message}");
+                ReopenMediaSync(path, seconds, "reopened finished file");
             }
             finally
             {
                 reopening = false;
             }
         });
+    }
+
+    private void RecoverFromWriteHead(string path, double resumeSeconds)
+    {
+        if (recoveringWriteHead || reopening || stopping || disposed) return;
+        recoveringWriteHead = true;
+
+        Task.Run(async () =>
+        {
+            try
+            {
+                var startSize = SafeFileLength(path);
+                log($"vlc: hit download write head at {resumeSeconds:F1}s ({startSize / (1024 * 1024)} MB on disk) — waiting for more data instead of advancing");
+
+                var waitClock = Stopwatch.StartNew();
+                while (!stopping && !disposed && waitClock.Elapsed < TimeSpan.FromSeconds(90))
+                {
+                    if (!System.IO.File.Exists(path + ".incomplete")
+                        || SafeFileLength(path) >= startSize + 2L * 1024 * 1024)
+                    {
+                        ReopenMediaSync(path, resumeSeconds, "resumed after download caught up");
+                        return;
+                    }
+
+                    await Task.Delay(250).ConfigureAwait(false);
+                }
+
+                if (!stopping && !disposed)
+                {
+                    log("vlc: download did not advance past write head after 90s");
+                    error ??= "Download stalled before playback finished";
+                }
+            }
+            catch (Exception ex)
+            {
+                log($"vlc: write-head recovery failed: {ex.Message}");
+            }
+            finally
+            {
+                recoveringWriteHead = false;
+            }
+        });
+    }
+
+    private void ReopenMediaSync(string path, double seconds, string reason)
+    {
+        try
+        {
+            LibVLC? instance;
+            lock (SharedLock) instance = shared;
+            if (instance is null || stopping || disposed) return;
+
+            var next = new Media(instance, path, FromType.FromPath);
+            next.AddOption(":file-caching=3000");
+            next.AddOption(":avcodec-hw=none");
+            next.AddOption(":no-input-fast-seek");
+            if (audioOnly)
+                next.AddOption(":no-video");
+            if (seconds > 0.001)
+                next.AddOption(":start-time="
+                    + seconds.ToString("0.000", CultureInfo.InvariantCulture));
+
+            lock (mediaLock)
+            {
+                var p = player;
+                if (stopping || disposed || p is null)
+                {
+                    try { next.Dispose(); } catch { }
+                    return;
+                }
+
+                var old = media;
+                try { p.Stop(); } catch { }
+                p.Media = next;
+                media = next;
+                p.Play();
+                try { old?.Dispose(); } catch { }
+            }
+
+            log($"vlc: {reason} at {seconds:F1}s");
+        }
+        catch (Exception ex)
+        {
+            log($"vlc: reopen failed: {ex.Message}");
+        }
+    }
+
+    private static long SafeFileLength(string path)
+    {
+        try { return new System.IO.FileInfo(path).Length; }
+        catch { return 0; }
     }
 
     private const float MuffleMaxCutDb = 20f;

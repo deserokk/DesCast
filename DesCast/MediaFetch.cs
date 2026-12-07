@@ -624,18 +624,16 @@ internal static class MediaFetch
                 pending[i] = GetRangeAsync(url, headers, from, to, cancel);
             }
 
-            var done = await Task.WhenAll(pending).ConfigureAwait(false);
-
-            foreach (var bytes in done)
+            for (var i = 0; i < batch; i++)
             {
+                var bytes = await pending[i].ConfigureAwait(false);
                 if (bytes is null) return false;
 
                 await dest.WriteAsync(bytes, cancel).ConfigureAwait(false);
                 bump?.Invoke(bytes.Length);
+                await dest.FlushAsync(cancel).ConfigureAwait(false);
                 await pacer.WaitTurnAsync(bytes.Length, cancel).ConfigureAwait(false);
             }
-
-            await dest.FlushAsync(cancel).ConfigureAwait(false);
         }
 
         return true;

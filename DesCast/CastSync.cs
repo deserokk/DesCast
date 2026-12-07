@@ -153,6 +153,11 @@ public sealed class CastSync
 
     public CastState? Current => state;
 
+    public bool RemotePassed { get; private set; }
+
+    private long remoteStampMs;
+    private long remoteId;
+
     public bool BarrierActive => barrierSeq is not null;
     public int BarrierTotalCount => roster.Count;
     public int BarrierReadyCount
@@ -511,7 +516,46 @@ public sealed class CastSync
                 Accept(ev);
                 Clear("the holder stopped it");
                 return;
+
+            case "remote":
+                OnRemote(ev);
+                return;
         }
+    }
+
+    public string SetRemotePassed(bool open)
+    {
+        if (!relay.Live) return "The relay is not connected.";
+
+        relay.Send("remote", new JObject
+        {
+            ["n"] = Nonce(),
+            ["by"] = relay.Tag,
+            ["open"] = open,
+        });
+        RemotePassed = open;
+        log($"cast: remote {(open ? "passed to room" : "reclaimed")}");
+        return string.Empty;
+    }
+
+    private void OnRemote(RelayEvent ev)
+    {
+        if (ev.RelayStampMs <= 0 || remoteStampMs <= 0)
+        {
+            if (ev.Id <= remoteId) return;
+        }
+        else if (ev.RelayStampMs != remoteStampMs)
+        {
+            if (ev.RelayStampMs < remoteStampMs) return;
+        }
+        else if (ev.Id <= remoteId)
+        {
+            return;
+        }
+
+        remoteStampMs = ev.RelayStampMs;
+        remoteId = ev.Id;
+        RemotePassed = ev.Data.Value<bool?>("open") ?? false;
     }
 
     private bool Supersedes(RelayEvent ev)
@@ -1099,6 +1143,10 @@ public sealed class CastSync
         endedAtMs = 0;
 
         Queue.OnRoomChanged();
+
+        RemotePassed = false;
+        remoteStampMs = 0;
+        remoteId = 0;
 
         if (state is not null) Clear("the room changed");
     }
