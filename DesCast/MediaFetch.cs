@@ -91,7 +91,9 @@ internal static class MediaFetch
 
     private const long CacheBudgetBytes = 6L * 1024 * 1024 * 1024;
 
-    private static readonly ConcurrentDictionary<string, Lazy<Task<string?>>> InFlight = new();
+    private sealed record FetchHandle(Task<string?> Playable, Task<string?> Complete);
+
+    private static readonly ConcurrentDictionary<string, Lazy<FetchHandle>> InFlight = new();
 
     public static string CacheKey(string mediaId)
     {
@@ -117,7 +119,7 @@ internal static class MediaFetch
         string ffmpegPath, string directory, string cacheKey,
         string videoUrl, string? audioUrl, IReadOnlyDictionary<string, string>? headers,
         Action<string> log, Action<long>? onProgress, Func<bool> stillWanted,
-        CancellationToken cancel)
+        CancellationToken cancel, bool waitForComplete = false)
     {
         var final = Path.Combine(directory, $"{cacheKey}.{Container}");
 
@@ -127,7 +129,10 @@ internal static class MediaFetch
             return Task.FromResult<string?>(final);
         }
 
-        var mine = new Lazy<Task<string?>>(
+        if (waitForComplete)
+            log("fetch: late-join seek requested — waiting for the full file so the seek lands cleanly");
+
+        var mine = new Lazy<FetchHandle>(
             () => FetchAsync(ffmpegPath, directory, cacheKey, final, videoUrl, audioUrl,
                              headers, log, onProgress, stillWanted, cancel),
             LazyThreadSafetyMode.ExecutionAndPublication);
@@ -138,7 +143,7 @@ internal static class MediaFetch
             log($"fetch: {cacheKey} is already being fetched; waiting for that one rather than "
                 + "starting a second copy");
 
-        return holder.Value;
+        return waitForComplete ? holder.Value.Complete : holder.Value.Playable;
     }
 
     public static Task<string?> EnsureAudioAsync(
@@ -156,9 +161,13 @@ internal static class MediaFetch
             return Task.FromResult<string?>(final);
         }
 
-        var mine = new Lazy<Task<string?>>(
-            () => FetchAudioAsync(final, audioUrl, headers, log, onProgress, stillWanted,
-                                  cacheKey, cancel),
+        var mine = new Lazy<FetchHandle>(
+            () =>
+            {
+                var task = FetchAudioAsync(final, audioUrl, headers, log, onProgress, stillWanted,
+                                           cacheKey, cancel);
+                return new FetchHandle(task, task);
+            },
             LazyThreadSafetyMode.ExecutionAndPublication);
 
         var holder = InFlight.GetOrAdd(cacheKey + ".audio", mine);
@@ -167,7 +176,7 @@ internal static class MediaFetch
             log($"fetch: {cacheKey} is already being fetched; waiting for that one rather than "
                 + "starting a second copy");
 
-        return holder.Value;
+        return holder.Value.Complete;
     }
 
     private static string SafeExtension(string? reported)
@@ -287,7 +296,7 @@ internal static class MediaFetch
         catch {  }
     }
 
-    private static Task<string?> FetchAsync(
+    private static FetchHandle FetchAsync(
         string ffmpegPath, string directory, string cacheKey, string final,
         string videoUrl, string? audioUrl, IReadOnlyDictionary<string, string>? headers,
         Action<string> log, Action<long>? onProgress, Func<bool> stillWanted,
@@ -296,20 +305,23 @@ internal static class MediaFetch
 
         var playable = new TaskCompletionSource<string?>(
             TaskCreationOptions.RunContinuationsAsynchronously);
+        var complete = new TaskCompletionSource<string?>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
 
         _ = Task.Run(
             () => FetchCoreAsync(ffmpegPath, directory, cacheKey, final, videoUrl, audioUrl,
-                                 headers, log, onProgress, stillWanted, playable, cancel),
+                                 headers, log, onProgress, stillWanted, playable, complete, cancel),
             CancellationToken.None);
 
-        return playable.Task;
+        return new FetchHandle(playable.Task, complete.Task);
     }
 
     private static async Task FetchCoreAsync(
         string ffmpegPath, string directory, string cacheKey, string final,
         string videoUrl, string? audioUrl, IReadOnlyDictionary<string, string>? headers,
         Action<string> log, Action<long>? onProgress, Func<bool> stillWanted,
-        TaskCompletionSource<string?> playable, CancellationToken cancel)
+        TaskCompletionSource<string?> playable, TaskCompletionSource<string?> complete,
+        CancellationToken cancel)
     {
 
         var audioTrack = Path.Combine(directory, $"{cacheKey}.part.audio");
@@ -502,6 +514,7 @@ internal static class MediaFetch
                     + "will be fetched again next time");
 
             playable.TrySetResult(final);
+            complete.TrySetResult(final);
         }
         catch (Exception ex)
         {
@@ -511,6 +524,7 @@ internal static class MediaFetch
         {
 
             playable.TrySetResult(null);
+            complete.TrySetResult(null);
 
             InFlight.TryRemove(cacheKey, out _);
 

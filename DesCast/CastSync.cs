@@ -1007,19 +1007,27 @@ public sealed class CastSync
         if (State == Phase.Loading && player.Running)
             State = ReleasePassed() ? Phase.Running : Phase.Waiting;
 
-        var cameBack = watched && !wasWatched;
-        wasWatched = watched;
-        if (cameBack) OnResumed(s, player);
+        var actual = (long)(player.PresentedSeconds * 1000.0);
+
+        if (!watched)
+        {
+            wasWatched = false;
+        }
+        else if (actual > 0)
+        {
+            var cameBack = !wasWatched;
+            wasWatched = true;
+            if (cameBack) OnResumed(s, player);
+        }
 
         if (!watched || State != Phase.Running || s.HeldAtMs is not null) return;
+        if (actual <= 0) return;
 
         var now = relay.NowMs();
         if (now < nextDriftCheckMs) return;
         ScheduleDriftCheck(now);
 
         var expected = Wrap(now - s.EpochMs, s.TotalMs);
-        var actual = (long)(player.PresentedSeconds * 1000.0);
-        if (actual <= 0) return;
 
         var err = ScheduleError(actual, expected, s.TotalMs);
         LastDriftMs = err;
@@ -1043,6 +1051,7 @@ public sealed class CastSync
 
         var expected = Wrap(relay.NowMs() - s.EpochMs, s.TotalMs);
         var actual = (long)(player.PresentedSeconds * 1000.0);
+        if (actual <= 0) return;
         var err = ScheduleError(actual, expected, s.TotalMs);
         if (Math.Abs(err) < DriftSeekMs) return;
 

@@ -2472,6 +2472,10 @@ public sealed class Plugin : IDalamudPlugin
                             });
                         }
 
+                        var earlyCastAt = Cast.StartOffsetSeconds(source, item.DurationSeconds ?? 0);
+                        var waitForComplete = !music && earlyCastAt >= 5.0
+                                           && (item.DurationSeconds ?? 0) <= 1800;
+
                         var fetched = music
                             ? await MediaFetch.EnsureAudioAsync(
                                 VideoCacheDirectory, key, stream.AudioUrl!, stream.AudioExt,
@@ -2485,7 +2489,8 @@ public sealed class Plugin : IDalamudPlugin
                                 Progress,
 
                                 () => !entry.Dropped,
-                                videoShutdown.Token).ConfigureAwait(false);
+                                videoShutdown.Token,
+                                waitForComplete: waitForComplete).ConfigureAwait(false);
 
                         if (fetched is null)
                             throw new InvalidOperationException(

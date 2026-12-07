@@ -812,9 +812,9 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
             var targetMs = (long)Math.Max(0, seconds * 1000.0);
             var vlcLenMs = p.Length;
 
-            if (vlcLenMs > 0 && targetMs > vlcLenMs)
+            if (vlcLenMs <= 0 || targetMs > vlcLenMs || !p.IsSeekable)
             {
-                if (!openedIsUrl && !audioOnly && openedPath is { Length: > 0 } path
+                if (!openedIsUrl && openedPath is { Length: > 0 } path
                     && !System.IO.File.Exists(path + ".incomplete"))
                 {
                     ReopenAt(path, seconds);
@@ -824,7 +824,6 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
                 return false;
             }
 
-            if (!p.IsSeekable) return false;
             p.Time = targetMs;
             return true;
         }
