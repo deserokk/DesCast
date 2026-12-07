@@ -253,10 +253,16 @@ float4 PSMain(VSOut i) : SV_Target
     // an untouched stretch.
     uv = (uv - 0.5) * Uv.xy + 0.5;
 
-    // Letterboxing leaves real emptiness rather than smeared edge pixels.
-    if (Grade.w > 0.5 && (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0)) discard;
+    // Letterboxing leaves real emptiness unless solid black screen backing is requested.
+    bool outside = (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0);
+    // Grade.w: 0 = no clip, 1 = transparent letterbox (discard), 2 = solid black screen backing.
+    if (Grade.w > 0.5 && Grade.w < 1.5 && outside) discard;
 
-    float4 c = Content.SampleLevel(LinearClamp, uv, 0);
+    float4 c = (Grade.w >= 1.5 && outside)
+        ? float4(0.0, 0.0, 0.0, 1.0)
+        : Content.SampleLevel(LinearClamp, uv, 0);
+
+    bool hasPicture = !(Grade.w >= 1.5 && outside);
 
     // Blend into the next slide. Both are resident already so it costs one extra lookup.
     // Progress comes off the wall clock, so everyone in the room crosses over together.
@@ -266,7 +272,10 @@ float4 PSMain(VSOut i) : SV_Target
         // The incoming picture gets its own fit, since an album's images are rarely all
         // the same shape.
         float2 nuv = (float2(u * 0.5 + 0.5, 0.5 - v * 0.5) - 0.5) * Change.zw + 0.5;
-        float4 nx = NextContent.SampleLevel(LinearClamp, nuv, 0);
+        bool nOutside = (nuv.x < 0.0 || nuv.x > 1.0 || nuv.y < 0.0 || nuv.y > 1.0);
+        float4 nx = (Grade.w >= 1.5 && nOutside)
+            ? float4(0.0, 0.0, 0.0, 1.0)
+            : NextContent.SampleLevel(LinearClamp, nuv, 0);
 
         int mode = (int)Change.y;
         float mix = progress;
@@ -285,18 +294,22 @@ float4 PSMain(VSOut i) : SV_Target
         }
 
         c = lerp(c, nx, saturate(mix));
+        hasPicture = hasPicture || !(Grade.w >= 1.5 && nOutside);
     }
 
-    // Colour only. Scaling alpha too would make dimming and fading the same control.
-    c.rgb *= Flags2.y;
-    c.rgb *= Tint.rgb;
-    c.rgb = (c.rgb - 0.5) * Grade.x + 0.5;
+    if (hasPicture)
+    {
+        // Colour only. Scaling alpha too would make dimming and fading the same control.
+        c.rgb *= Flags2.y;
+        c.rgb *= Tint.rgb;
+        c.rgb = (c.rgb - 0.5) * Grade.x + 0.5;
 
-    // Rec. 709 luminance, so desaturating does not lighten or darken the picture.
-    float luma = dot(c.rgb, float3(0.2126, 0.7152, 0.0722));
-    c.rgb = lerp(luma.xxx, c.rgb, Grade.y);
+        // Rec. 709 luminance, so desaturating does not lighten or darken the picture.
+        float luma = dot(c.rgb, float3(0.2126, 0.7152, 0.0722));
+        c.rgb = lerp(luma.xxx, c.rgb, Grade.y);
 
-    c.rgb = saturate(c.rgb);
+        c.rgb = saturate(c.rgb);
+    }
 
     // Classic television volume OSD on the bottom of the glass itself, inside the fiction.
     if (Osd.y > 0.001)
@@ -555,7 +568,8 @@ float4 PSMain(VSOut i) : SV_Target
         Vector2 NextUvScale,
         float ChangeProgress,
         int ChangeMode,
-        Vector4 Osd = default);
+        Vector4 Osd = default,
+        bool BlackBacking = false);
 
     public bool Render(
         int width, int height,
@@ -630,7 +644,7 @@ float4 PSMain(VSOut i) : SV_Target
                         MathF.Max(panel.Contrast, 0f),
                         MathF.Max(panel.Saturation, 0f),
                         Math.Clamp(panel.EdgeSoftness, 0f, 0.5f),
-                        panel.ClipOutside ? 1f : 0f),
+                        panel.ClipOutside ? (panel.BlackBacking ? 2f : 1f) : 0f),
                     Tint = new Vector4(panel.Tint, 0f),
                     Uv = new Vector4(panel.UvScale, MathF.Max(panel.Thickness, 0f) * 0.5f, 0f),
                     Edge = new Vector4(panel.EdgeColour, 0f),

@@ -887,12 +887,18 @@ public sealed class Plugin : IDalamudPlugin
 
             var blankAspect = s.Width / MathF.Max(s.HeightFor(0f), 0.0001f);
 
+            var activeSlide = SlideAt(slides, s, now, 0);
             var handle = GetContentHandle(
-                SlideAt(slides, s, now, 0), out var imageAspect, blankAspect);
+                activeSlide, out var imageAspect, blankAspect);
             if (handle == 0) continue;
 
-            var panelAspect = s.WidthFor(imageAspect) / MathF.Max(s.HeightFor(imageAspect), 0.0001f);
-            var (uvScale, clipOutside) = FitUv(s.Fit, panelAspect, imageAspect);
+            var isVideo = IsVideoSource(activeSlide);
+
+            var panelAspect = isVideo
+                ? s.Width / MathF.Max(s.Height, 0.0001f)
+                : s.WidthFor(imageAspect) / MathF.Max(s.HeightFor(imageAspect), 0.0001f);
+            var effectiveFit = isVideo && s.FitToImage ? ScreenPlacement.Fitting.Letterbox : s.Fit;
+            var (uvScale, clipOutside) = FitUv(effectiveFit, panelAspect, imageAspect);
 
             var next = SlideAt(slides, s, now, 1);
             var nextAspect = 0f;
@@ -901,12 +907,15 @@ public sealed class Plugin : IDalamudPlugin
                 : 0;
 
             var progress = s.ChangeProgressAt(now, slides.Count);
-            var (nextUv, _) = FitUv(s.Fit, panelAspect, nextAspect);
+            var (nextUv, _) = FitUv(effectiveFit, panelAspect, nextAspect);
+
+            var axisX = isVideo ? s.AxisX : s.AxisXFor(imageAspect);
+            var axisY = isVideo ? s.AxisY : s.AxisYFor(imageAspect);
 
             drawList.Add(new ScreenRenderer.Panel(
                 s.Position,
-                s.AxisXFor(imageAspect),
-                s.AxisYFor(imageAspect),
+                axisX,
+                axisY,
                 s.Opacity,
                 s.Brightness,
                 s.Contrast,
@@ -922,7 +931,8 @@ public sealed class Plugin : IDalamudPlugin
                 nextUv,
                 progress,
                 (int)s.Change,
-                VolumeControl.OsdFor(s, panelAspect)));
+                VolumeControl.OsdFor(s, panelAspect),
+                BlackBacking: isVideo));
         }
 
         return drawList.Count > 0;
