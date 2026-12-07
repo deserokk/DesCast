@@ -48,7 +48,7 @@ public class ScreenPlacement
         var h = HeightFor(imageAspect);
         if (h <= 0.0001f) return "—";
 
-        var ratio = Width / h;
+        var ratio = WidthFor(imageAspect) / h;
 
         foreach (var (name, pw, ph) in AspectPresets)
             if (MathF.Abs(ratio - pw / ph) < 0.01f) return name;
@@ -156,8 +156,22 @@ public class ScreenPlacement
 
     public Vector3 AxisY => Vector3.Transform(Vector3.UnitY * (Height * 0.5f), RotationMatrix);
 
+    public float WidthFor(float imageAspect)
+    {
+        if (!FitToImage || imageAspect <= 0.0001f || Height <= 0.0001f) return Width;
+        var h = Width / imageAspect;
+        return h > Height ? Height * imageAspect : Width;
+    }
+
     public float HeightFor(float imageAspect)
-        => FitToImage && imageAspect > 0.0001f ? Width / imageAspect : Height;
+    {
+        if (!FitToImage || imageAspect <= 0.0001f) return Height;
+        var h = Width / imageAspect;
+        return Height > 0.0001f && h > Height ? Height : h;
+    }
+
+    public Vector3 AxisXFor(float imageAspect)
+        => Vector3.Transform(Vector3.UnitX * (WidthFor(imageAspect) * 0.5f), RotationMatrix);
 
     public Vector3 AxisYFor(float imageAspect)
         => Vector3.Transform(Vector3.UnitY * (HeightFor(imageAspect) * 0.5f), RotationMatrix);

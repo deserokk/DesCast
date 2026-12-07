@@ -362,11 +362,8 @@ public sealed class BuildWindow : Window
         if (ImGui.DragFloat("Width (m)", ref w, 0.02f, 0.2f, 30f, "%.2f"))
         {
             w = Math.Clamp(w, 0.2f, 30f);
-            if (!s.FitToImage)
-            {
-                var ratio = s.Height / MathF.Max(s.Width, 0.0001f);
-                s.Height = Math.Clamp(w * ratio, 0.2f, 30f);
-            }
+            var ratio = s.Height / MathF.Max(s.Width, 0.0001f);
+            s.Height = Math.Clamp(w * ratio, 0.2f, 30f);
             s.Width = w;
             dirty = true;
         }
@@ -375,7 +372,7 @@ public sealed class BuildWindow : Window
         var fitRowY = ImGui.GetCursorPosY();
         if (Chrome.Toggle("##fit", ref fit)) { s.FitToImage = fit; dirty = true; }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Match panel height automatically to the image aspect ratio");
+            ImGui.SetTooltip("Fit panel proportions to the image within its width and height bounds");
         ImGui.SameLine(0f, 6f * scale);
         ImGui.SetCursorPosY(fitRowY + textOffsetY);
         ImGui.TextUnformatted("Auto Aspect");

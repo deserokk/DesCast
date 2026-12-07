@@ -891,7 +891,7 @@ public sealed class Plugin : IDalamudPlugin
                 SlideAt(slides, s, now, 0), out var imageAspect, blankAspect);
             if (handle == 0) continue;
 
-            var panelAspect = s.Width / MathF.Max(s.HeightFor(imageAspect), 0.0001f);
+            var panelAspect = s.WidthFor(imageAspect) / MathF.Max(s.HeightFor(imageAspect), 0.0001f);
             var (uvScale, clipOutside) = FitUv(s.Fit, panelAspect, imageAspect);
 
             var next = SlideAt(slides, s, now, 1);
@@ -905,7 +905,7 @@ public sealed class Plugin : IDalamudPlugin
 
             drawList.Add(new ScreenRenderer.Panel(
                 s.Position,
-                s.AxisX,
+                s.AxisXFor(imageAspect),
                 s.AxisYFor(imageAspect),
                 s.Opacity,
                 s.Brightness,
