@@ -107,6 +107,7 @@ public sealed class Plugin : IDalamudPlugin
     {
         settingsWindow.ShowTrouble();
         settingsWindow.IsOpen = true;
+        settingsWindow.Minimized = false;
     }
 
     internal bool BuildWindowOpen
@@ -260,8 +261,14 @@ public sealed class Plugin : IDalamudPlugin
     internal UI.Fonts Fonts { get; }
 
     private readonly Action openRemote;
+    private readonly Action openBuild;
+    private readonly Action openMain;
+    private readonly Action openSettings;
 
     private void OpenRemote() => remoteWindow.IsOpen = true;
+    private void OpenBuild() { buildWindow.IsOpen = true; buildWindow.Minimized = false; }
+    private void OpenMain() { placementWindow.IsOpen = true; placementWindow.Minimized = false; }
+    private void OpenSettings() { settingsWindow.IsOpen = true; settingsWindow.Minimized = false; }
 
     public Plugin()
     {
@@ -272,6 +279,9 @@ public sealed class Plugin : IDalamudPlugin
         UiConfig = Config;
 
         openRemote = OpenRemote;
+        openBuild = OpenBuild;
+        openMain = OpenMain;
+        openSettings = OpenSettings;
         VolumeControl.Initialise(Config, openRemote);
 
         var migratedAtLoad = false;
@@ -327,8 +337,8 @@ public sealed class Plugin : IDalamudPlugin
         PluginInterface.UiBuilder.DisableAutomaticUiHide = true;
         PluginInterface.UiBuilder.DisableCutsceneUiHide = true;
         PluginInterface.UiBuilder.DisableGposeUiHide = true;
-        PluginInterface.UiBuilder.OpenConfigUi += () => settingsWindow.IsOpen = true;
-        PluginInterface.UiBuilder.OpenMainUi += () => placementWindow.IsOpen = true;
+        PluginInterface.UiBuilder.OpenConfigUi += OpenSettings;
+        PluginInterface.UiBuilder.OpenMainUi += OpenMain;
 
     }
 
@@ -471,15 +481,68 @@ public sealed class Plugin : IDalamudPlugin
             return;
         }
 
-        placementWindow.Toggle();
+        if (!placementWindow.IsOpen)
+        {
+            placementWindow.IsOpen = true;
+            placementWindow.Minimized = false;
+        }
+        else
+        {
+            placementWindow.IsOpen = false;
+        }
+    }
+
+    private readonly List<ScreenPlacement> drawScreensScratch = new(16);
+    private readonly List<ScreenPlacement> updateScreensScratch = new(16);
+
+    private void FillScreensHere(GameView.HouseLocation location, List<ScreenPlacement> into, bool poweredOnly = false)
+    {
+        into.Clear();
+        var own = Config.Screens;
+        for (var i = 0; i < own.Count; i++)
+        {
+            var s = own[i];
+            if (s.Enabled && (!poweredOnly || s.Powered) && location.Matches(s))
+                into.Add(s);
+        }
+
+        var shared = Rooms.Screens;
+        for (var i = 0; i < shared.Count; i++)
+        {
+            var s = shared[i];
+            if (s.Enabled && (!poweredOnly || s.Powered) && location.Matches(s))
+                into.Add(s);
+        }
+    }
+
+    internal int DeviceCountHere(GameView.HouseLocation location)
+    {
+        var count = 0;
+        var own = Config.Screens;
+        for (var i = 0; i < own.Count; i++)
+        {
+            var s = own[i];
+            if (s.Enabled && location.Matches(s)) count++;
+        }
+
+        var shared = Rooms.Screens;
+        for (var i = 0; i < shared.Count; i++)
+        {
+            var s = shared[i];
+            if (s.Enabled && location.Matches(s)) count++;
+        }
+
+        return count;
     }
 
     private bool AnyScreensHere(GameView.HouseLocation location)
     {
-        foreach (var s in Config.Screens)
-            if (s.Enabled && location.Matches(s)) return true;
-        foreach (var s in Rooms.Screens)
-            if (s.Enabled && location.Matches(s)) return true;
+        var own = Config.Screens;
+        for (var i = 0; i < own.Count; i++)
+            if (own[i].Enabled && location.Matches(own[i])) return true;
+        var shared = Rooms.Screens;
+        for (var i = 0; i < shared.Count; i++)
+            if (shared[i].Enabled && location.Matches(shared[i])) return true;
         return false;
     }
 
@@ -509,19 +572,15 @@ public sealed class Plugin : IDalamudPlugin
 
         try
         {
-
-            VolumeControl.Aim(ScreenAim.Pick(camera, ScreensHere(location)));
+            FillScreensHere(location, updateScreensScratch);
+            VolumeControl.Aim(ScreenAim.Pick(camera, updateScreensScratch));
+            ScreenHint.Near(NearestRadio(updateScreensScratch), updateScreensScratch.Count > 0);
         }
         catch (InvalidOperationException)
         {
 
         }
-
-        try
-        {
-            ScreenHint.Near(NearestRadio(location), AnyScreensHere(location));
-        }
-        catch (InvalidOperationException)
+        catch (ArgumentOutOfRangeException)
         {
 
         }
@@ -533,14 +592,15 @@ public sealed class Plugin : IDalamudPlugin
         ScreenHint.Near(null, false);
     }
 
-    private ScreenPlacement? NearestRadio(GameView.HouseLocation location)
+    private ScreenPlacement? NearestRadio(IReadOnlyList<ScreenPlacement> screens)
     {
         ScreenPlacement? best = null;
         var bestDistance = float.MaxValue;
         Vector3? ear = null;
 
-        foreach (var s in ScreensHere(location))
+        for (var i = 0; i < screens.Count; i++)
         {
+            var s = screens[i];
             if (!IsSilentSpeaker(s)) continue;
 
             ear ??= SpatialAudio.Ear();
@@ -641,12 +701,20 @@ public sealed class Plugin : IDalamudPlugin
 
     internal string RelayRoomForHere { get; private set; } = string.Empty;
 
+    private ulong lastRelayHouseId;
+    private string lastRelayHouseIdStr = string.Empty;
+
     private string RelayRoomHere()
     {
         if (Game.GetLocation() is { } location)
         {
+            if (location.Id != lastRelayHouseId)
+            {
+                lastRelayHouseId = location.Id;
+                lastRelayHouseIdStr = location.Id.ToString();
+            }
 
-            var houseId = location.Id.ToString();
+            var houseId = lastRelayHouseIdStr;
 
             if (Rooms.MyRoomIdFor(houseId) is { Length: > 0 } mine && !Config.IsPaused(mine))
                 RelayRoomForHere = mine;
@@ -729,12 +797,14 @@ public sealed class Plugin : IDalamudPlugin
 
         try
         {
-
-            Spatial.Tick(ear.Value, PoweredScreensHere(location.Value), Game.InTheOpen());
+            FillScreensHere(location.Value, updateScreensScratch, poweredOnly: true);
+            Spatial.Tick(ear.Value, updateScreensScratch, Game.InTheOpen());
         }
         catch (InvalidOperationException)
         {
-
+        }
+        catch (ArgumentOutOfRangeException)
+        {
         }
 
         FrameCost.Mark(FrameCost.Slot.Spatial);
@@ -781,7 +851,11 @@ public sealed class Plugin : IDalamudPlugin
         Fonts.Tick();
         VolumeControl.Tick(GameGui.GameUiHidden);
 
-        ScreenHint.Tick(Config, GameGui.GameUiHidden, openRemote);
+        var canPlace = Dormancy.Awake && Config.Enabled && ClientState.IsLoggedIn && Game.CanPlaceHere();
+        ScreenHint.Tick(
+            Config, GameGui.GameUiHidden, wasInLayout, canPlace,
+            !buildWindow.IsOpen || buildWindow.Minimized, remoteWindow.IsOpen,
+            openRemote, openBuild, openMain, openSettings);
 
         FrameCost.Mark(FrameCost.Slot.Volume);
 
@@ -804,10 +878,14 @@ public sealed class Plugin : IDalamudPlugin
         {
             Board.Tick();
             FrameCost.Mark(FrameCost.Slot.Board);
-        }
 
-        RelayTick();
-        FrameCost.Mark(FrameCost.Slot.Relay);
+            RelayTick();
+            FrameCost.Mark(FrameCost.Slot.Relay);
+        }
+        else if (Relay.State != RelayClient.Status.Off)
+        {
+            Relay.Disconnect();
+        }
 
         var location = Game.GetLocation();
         if (location is null)
@@ -846,9 +924,11 @@ public sealed class Plugin : IDalamudPlugin
         if (migrated) Config.Save();
 
         var relayNow = RelayNow();
+        FillScreensHere(location, drawScreensScratch);
 
-        foreach (var s in ScreensHere(location))
+        for (var i = 0; i < drawScreensScratch.Count; i++)
         {
+            var s = drawScreensScratch[i];
             var now = relayNow;
 
             if (!s.Powered)
@@ -1436,21 +1516,28 @@ public sealed class Plugin : IDalamudPlugin
     };
 
     private bool buildOpenedByLayout;
+    private bool wasInLayout;
 
     private void FollowLayoutMode()
     {
         var inLayout = Dormancy.Awake && Game.CanPlaceHere() && AnyLayoutAddonVisible();
 
-        if (inLayout && !BuildWindowOpen)
+        if (inLayout && !wasInLayout)
         {
-            BuildWindowOpen = true;
-            buildOpenedByLayout = true;
+            if (!BuildWindowOpen)
+            {
+                BuildWindowOpen = true;
+                buildOpenedByLayout = true;
+            }
+            buildWindow.Minimized = false;
         }
-        else if (!inLayout && buildOpenedByLayout)
+        else if (!inLayout && wasInLayout && buildOpenedByLayout)
         {
             BuildWindowOpen = false;
             buildOpenedByLayout = false;
         }
+
+        wasInLayout = inLayout;
     }
 
     private bool AnyLayoutAddonVisible()
@@ -1607,6 +1694,8 @@ public sealed class Plugin : IDalamudPlugin
 
     private void SweepContent()
     {
+        if (content.Count == 0 && textPlates.Count == 0) return;
+
         var now = DateTimeOffset.UtcNow;
         if (now - lastSweep < TimeSpan.FromSeconds(10)) return;
         lastSweep = now;

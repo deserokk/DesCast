@@ -121,12 +121,23 @@ public sealed class RoomService
         LoadCache();
     }
 
+    private string? lastTickRawUrl;
+    private string lastTickNormUrl = string.Empty;
+
+    private string NormaliseTickUrl(string? raw)
+    {
+        if (ReferenceEquals(raw, lastTickRawUrl)) return lastTickNormUrl;
+        lastTickRawUrl = raw;
+        lastTickNormUrl = Normalise(raw);
+        return lastTickNormUrl;
+    }
+
     public void Tick()
     {
 
         while (idChanges.TryDequeue(out var change)) Apply(change);
 
-        var url = Normalise(cfg.RelayUrl);
+        var url = NormaliseTickUrl(cfg.RelayUrl);
         if (url.Length == 0) return;
 
         var token = cfg.RelayToken;

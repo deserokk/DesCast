@@ -67,6 +67,9 @@ public sealed class RelayClient : IDisposable, ICastRelay
 
     private string baseUrl = string.Empty;
     private long lastEventId;
+    private string? lastRawUrl;
+    private string? lastRawRoom;
+    private string? lastRawCred;
 
     private string bearer = string.Empty;
 
@@ -253,18 +256,34 @@ public sealed class RelayClient : IDisposable, ICastRelay
 
     public void Connect(string relayUrl, string room, string credential = "")
     {
-        var url = (relayUrl ?? string.Empty).Trim().TrimEnd('/');
-        room = (room ?? string.Empty).Trim();
-        credential = (credential ?? string.Empty).Trim();
+        if (loop is { IsCompleted: false }
+            && ReferenceEquals(relayUrl, lastRawUrl)
+            && ReferenceEquals(room, lastRawRoom)
+            && ReferenceEquals(credential, lastRawCred))
+            return;
 
-        if (url.Length == 0 || room.Length == 0)
+        var url = (relayUrl ?? string.Empty).Trim().TrimEnd('/');
+        var cleanRoom = (room ?? string.Empty).Trim();
+        var cleanCred = (credential ?? string.Empty).Trim();
+
+        if (url.Length == 0 || cleanRoom.Length == 0)
         {
+            lastRawUrl = lastRawRoom = lastRawCred = null;
             Disconnect();
             LastError = "No relay address or room code.";
             return;
         }
 
-        if (loop is { IsCompleted: false } && url == baseUrl && room == Room && credential == bearer) return;
+        if (loop is { IsCompleted: false } && url == baseUrl && cleanRoom == Room && cleanCred == bearer)
+        {
+            lastRawUrl = relayUrl;
+            lastRawRoom = room;
+            lastRawCred = credential;
+            return;
+        }
+
+        room = cleanRoom;
+        credential = cleanCred;
 
         if (State == Status.Refused && url == baseUrl && room == Room && credential == bearer) return;
 

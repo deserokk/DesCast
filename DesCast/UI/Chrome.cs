@@ -56,6 +56,8 @@ internal static class Chrome
         private readonly float initialUserScale;
         private float lastScale;
         private Vector2 lastSize;
+        private Vector2 expandedSize;
+        private bool wasMinimized;
 
         public WindowScaler(Vector2 min1x, Vector2 default1x, Vector2 max1x)
         {
@@ -65,7 +67,7 @@ internal static class Chrome
             initialUserScale = UserScale;
         }
 
-        public void PreDraw()
+        public void PreDraw(bool minimized = false)
         {
             var scale = Scale;
             var vp = ImGui.GetMainViewport().Size;
@@ -73,9 +75,39 @@ internal static class Chrome
             var min = Vector2.Min(min1x * scale, cap);
             var max = Vector2.Max(Vector2.Min(max1x * scale, cap), min);
 
+            if (minimized)
+            {
+                var collapsedH = HeaderHeight;
+                var collapsedW = Math.Clamp(
+                    expandedSize.X > 1f ? MathF.Min(expandedSize.X, 260f * scale) : 240f * scale,
+                    MathF.Min(200f * scale, cap.X),
+                    cap.X);
+                ImGui.SetNextWindowSizeConstraints(
+                    new Vector2(collapsedW, collapsedH),
+                    new Vector2(cap.X, collapsedH));
+
+                if (!wasMinimized || MathF.Abs(scale - lastScale) >= 0.01f)
+                {
+                    ImGui.SetNextWindowSize(new Vector2(collapsedW, collapsedH), ImGuiCond.Always);
+                    lastScale = scale;
+                }
+
+                wasMinimized = true;
+                return;
+            }
+
             ImGui.SetNextWindowSizeConstraints(min, max);
 
-            if (lastScale <= 0f)
+            if (wasMinimized)
+            {
+                var restore = expandedSize.X > 1f && expandedSize.Y > 1f
+                    ? Vector2.Clamp(expandedSize, min, max)
+                    : Vector2.Clamp(default1x * scale, min, max);
+                ImGui.SetNextWindowSize(restore, ImGuiCond.Always);
+                wasMinimized = false;
+                lastScale = scale;
+            }
+            else if (lastScale <= 0f)
             {
                 var initial = Vector2.Clamp(default1x * scale, min, max);
                 var cond = MathF.Abs(UserScale - initialUserScale) >= 0.01f
@@ -94,7 +126,11 @@ internal static class Chrome
             }
         }
 
-        public void Record(Vector2 size) => lastSize = size;
+        public void Record(Vector2 size, bool minimized = false)
+        {
+            lastSize = size;
+            if (!minimized) expandedSize = size;
+        }
     }
 
     public static string Fit(string text, float width)
@@ -488,6 +524,59 @@ internal static class Chrome
         if (ImGui.IsItemHovered()) ImGui.SetTooltip("Close");
 
         Rule(new Vector2(pos.X + pad, pos.Y + headerH), size.X - pad * 2f);
+        bodyTopY = headerH + 8f * Scale;
+        return closed;
+    }
+
+    public static bool WindowHeader(
+        string title, string? subtitle, ref bool minimized, out float actionsRightX, out float bodyTopY)
+    {
+        var pos = ImGui.GetWindowPos();
+        var size = ImGui.GetWindowSize();
+        var draw = ImGui.GetWindowDrawList();
+        var pad = Pad;
+        var headerH = HeaderHeight;
+        var accent = Neon.Accent;
+
+        var titleX = pos.X + pad;
+        using (fonts.Title.Push())
+        {
+            var titleSize = ImGui.CalcTextSize(title);
+            var titleY = pos.Y + (headerH - titleSize.Y) * 0.5f;
+            var endX = TrackedCaps(new Vector2(titleX, titleY), title, accent, tracking: 0.08f);
+            titleX = endX;
+        }
+
+        if (!minimized && !string.IsNullOrEmpty(subtitle))
+        {
+            using (fonts.Label.Push())
+            {
+                var subSize = ImGui.CalcTextSize(subtitle);
+                var subY = pos.Y + (headerH - subSize.Y) * 0.5f;
+                draw.AddText(new Vector2(titleX + 10f * Scale, subY), Neon.U(Neon.Dim), subtitle);
+            }
+        }
+
+        var btnBox = HeaderButtonBox;
+        var closeLocalX = size.X - pad - btnBox;
+        var minLocalX = closeLocalX - 4f * Scale - btnBox;
+        var btnLocalY = MathF.Round((headerH - btnBox) * 0.5f);
+
+        ImGui.SetCursorPos(new Vector2(minLocalX, btnLocalY));
+        if (IconPill("##win_min",
+                     minimized ? FontAwesomeIcon.ChevronDown : FontAwesomeIcon.ChevronUp,
+                     btnBox, accent, subtle: true))
+            minimized = !minimized;
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(minimized ? "Expand" : "Minimize");
+
+        ImGui.SetCursorPos(new Vector2(closeLocalX, btnLocalY));
+        var closed = IconPill("##win_close", FontAwesomeIcon.Times, btnBox, accent, subtle: true);
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip("Close");
+
+        if (!minimized)
+            Rule(new Vector2(pos.X + pad, pos.Y + headerH), size.X - pad * 2f);
+
+        actionsRightX = minLocalX;
         bodyTopY = headerH + 8f * Scale;
         return closed;
     }

@@ -67,6 +67,9 @@ internal static class VolumeControl
         Levels = new();
 
     private static float gainDb;
+    private static volatile bool anyLevelSliding;
+    private static int cachedDefaultPct = int.MinValue;
+    private static float cachedDefaultTargetDb;
 
     private static string shownFor = string.Empty;
 
@@ -121,10 +124,18 @@ internal static class VolumeControl
 
     internal static string KeyFor(ScreenPlacement s)
     {
-        var p = s.Position;
-        return string.Create(CultureInfo.InvariantCulture,
-            $"{s.HouseId:x}:{(int)MathF.Round(p.X * 20f)}:"
-            + $"{(int)MathF.Round(p.Y * 20f)}:{(int)MathF.Round(p.Z * 20f)}");
+        var pos = s.Position;
+        var cached = System.Threading.Volatile.Read(ref s.CachedVolumeKey);
+        if (cached is not null && cached.House == s.HouseId && cached.Pos == pos)
+            return cached.Key;
+
+        var key = string.Create(CultureInfo.InvariantCulture,
+            $"{s.HouseId:x}:{(int)MathF.Round(pos.X * 20f)}:"
+            + $"{(int)MathF.Round(pos.Y * 20f)}:{(int)MathF.Round(pos.Z * 20f)}");
+        System.Threading.Volatile.Write(
+            ref s.CachedVolumeKey,
+            new ScreenPlacement.VolumeKeyCache { House = s.HouseId, Pos = pos, Key = key });
+        return key;
     }
 
     internal readonly record struct Target(ScreenPlacement Screen, string Name, int Percent);
@@ -220,6 +231,7 @@ internal static class VolumeControl
 
         level.Percent = next;
         level.TouchedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+        anyLevelSliding = true;
         savePending = true;
         saveDueIn = SaveQuietSeconds;
     }
@@ -254,11 +266,23 @@ internal static class VolumeControl
     {
         if (cfg is null) return;
 
-        textInputActive = ImGui.GetIO().WantTextInput;
+        if (Dormancy.Awake && (Bound(cfg.VolumeUpKey) || Bound(cfg.VolumeDownKey) || Bound(cfg.RemoteKey)))
+            textInputActive = ImGui.GetIO().WantTextInput;
+        else
+            textInputActive = false;
+
+        if (cfg.VolumePercent != cachedDefaultPct)
+        {
+            cachedDefaultPct = cfg.VolumePercent;
+            cachedDefaultTargetDb = TargetDb(cachedDefaultPct);
+        }
+
+        var target = cachedDefaultTargetDb;
+        if (!anyLevelSliding && gainDb == target && !savePending && shownAt == 0)
+            return;
 
         var dt = Math.Clamp(ImGui.GetIO().DeltaTime, 0f, 0.25f);
 
-        var target = TargetDb(cfg.VolumePercent);
         if (gainDb != target)
         {
             var step = RampDbPerSecond * dt;
@@ -267,18 +291,28 @@ internal static class VolumeControl
             Gain = Amplitude(gainDb);
         }
 
-        if (!Levels.IsEmpty)
+        if (anyLevelSliding && !Levels.IsEmpty)
         {
             var step = RampDbPerSecond * dt;
-            foreach (var level in Levels.Values)
+            var stillSliding = false;
+            foreach (var kv in Levels)
             {
+                var level = kv.Value;
                 var want = TargetDb(level.Percent);
                 if (level.SlideDb == want) continue;
                 var delta = want - level.SlideDb;
-                level.SlideDb = MathF.Abs(delta) <= step
-                    ? want
-                    : level.SlideDb + MathF.Sign(delta) * step;
+                if (MathF.Abs(delta) <= step)
+                {
+                    level.SlideDb = want;
+                }
+                else
+                {
+                    level.SlideDb += MathF.Sign(delta) * step;
+                    stillSliding = true;
+                }
             }
+
+            if (!stillSliding) anyLevelSliding = false;
         }
 
         if (savePending)

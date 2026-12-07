@@ -98,38 +98,51 @@ internal static class ScreenHint
     private static readonly Pip RemotePip = new();
     private static readonly Pip NotePip = new();
 
-    internal static void Tick(Configuration cfg, bool uiHidden, Action openRemote)
+    internal static void Tick(
+        Configuration cfg, bool uiHidden, bool inLayout, bool canPlace,
+        bool buildHidden, bool remoteOpen,
+        Action openRemote, Action openBuild, Action openMain, Action openSettings)
     {
-        if (!cfg.ScreenHint)
+        if (!cfg.ScreenHint && !(inLayout && buildHidden))
         {
             RemotePip.Forget();
             NotePip.Forget();
             return;
         }
 
+        if (!Dormancy.Awake
+            && RemotePip.Alpha <= 0f && RemotePip.Grace <= 0f
+            && NotePip.Alpha <= 0f && NotePip.Grace <= 0f)
+            return;
+
         var dt = Math.Clamp(ImGui.GetIO().DeltaTime, 0f, 0.25f);
 
-        var gazed = VolumeControl.AimedScreen;
+        var gazed = cfg.ScreenHint ? VolumeControl.AimedScreen : null;
         if (gazed is not null && Plugin.IsSilentSpeaker(gazed)) gazed = null;
 
         var remoteUp = RemotePip.Advance(gazed, dt);
-        var noteUp = NotePip.Advance(NearRadio, dt);
+        var noteUp = cfg.ScreenHint && NotePip.Advance(NearRadio, dt);
 
         if (uiHidden) return;
 
-        var arranging = !cfg.HintLocked && somewhereWithDevices;
+        var arranging = cfg.ScreenHint && !cfg.HintLocked && somewhereWithDevices;
+        var recallBuild = inLayout && buildHidden;
 
-        if (remoteUp || arranging)
+        if (remoteUp || arranging || recallBuild)
             Draw(cfg, "##descast-pip-remote", radio: false,
-                 RemotePip, arranging, openRemote);
+                 RemotePip, arranging, recallBuild, canPlace, remoteOpen,
+                 openRemote, openBuild, openMain, openSettings);
 
         if (noteUp || arranging)
             Draw(cfg, "##descast-pip-note", radio: true,
-                 NotePip, arranging, openRemote);
+                 NotePip, arranging, recallBuild: false, canPlace, remoteOpen,
+                 openRemote, openBuild, openMain, openSettings);
     }
 
     private static void Draw(
-        Configuration cfg, string id, bool radio, Pip pip, bool arranging, Action openRemote)
+        Configuration cfg, string id, bool radio, Pip pip, bool arranging,
+        bool recallBuild, bool canPlace, bool remoteOpen,
+        Action openRemote, Action openBuild, Action openMain, Action openSettings)
     {
         var device = pip.For;
         var vp = ImGui.GetMainViewport();
@@ -169,15 +182,20 @@ internal static class ScreenHint
         }
 
         bool pressed;
+        var recallPrimary = !radio && recallBuild && (remoteOpen || pip.Alpha <= 0.01f);
         using (Chrome.PushSurface())
         {
-            var alpha = arranging ? MathF.Max(pip.Alpha, 0.9f) : pip.Alpha;
+            var alpha = arranging
+                ? MathF.Max(pip.Alpha, 0.9f)
+                : recallBuild && !radio
+                    ? MathF.Max(pip.Alpha, 0.92f)
+                    : pip.Alpha;
 
             var box = MathF.Round(38f * Chrome.Scale);
             pressed = Chrome.IconPill(
                 radio ? "##pip-note-btn" : "##pip-remote-btn",
                 radio ? FontAwesomeIcon.Music : FontAwesomeIcon.Tv,
-                box, Neon.Accent, alpha: alpha, lit: arranging);
+                box, Neon.Accent, alpha: alpha, lit: arranging || recallPrimary);
 
             var hot = ImGui.IsItemHovered();
 
@@ -200,6 +218,11 @@ internal static class ScreenHint
                     ImGui.TextUnformatted("Drag me somewhere out of the way");
                     ImGui.TextDisabled("right-click to lock");
                 }
+                else if (recallPrimary)
+                {
+                    ImGui.TextUnformatted("Edit Screens");
+                    ImGui.TextDisabled("Click to reopen  ·  Right-click for menus");
+                }
                 else
                 {
                     if (device is not null) ImGui.TextUnformatted(pip.Label(device));
@@ -210,6 +233,9 @@ internal static class ScreenHint
                         ImGui.SameLine();
                         ImGui.TextDisabled("\u2014 " + bind.ToString());
                     }
+
+                    if (!radio && canPlace)
+                        ImGui.TextDisabled("Right-click for menus");
                 }
 
                 ImGui.EndTooltip();
@@ -217,6 +243,14 @@ internal static class ScreenHint
 
             if (ImGui.BeginPopupContextWindow(radio ? "##pip-note-menu" : "##pip-remote-menu"))
             {
+                if (!radio)
+                {
+                    if (canPlace && ImGui.MenuItem("Edit Screens")) openBuild();
+                    if (ImGui.MenuItem("Rooms & Setup")) openMain();
+                    if (ImGui.MenuItem("Settings")) openSettings();
+                    ImGui.Separator();
+                }
+
                 if (arranging)
                 {
                     if (ImGui.MenuItem("Lock in place")) { cfg.HintLocked = true; cfg.Save(); }
@@ -255,7 +289,11 @@ internal static class ScreenHint
         ImGui.End();
         Neon.Pop();
 
-        if (pressed) openRemote();
+        if (pressed)
+        {
+            if (recallPrimary) openBuild();
+            else openRemote();
+        }
     }
 
     internal static void Forget()

@@ -74,6 +74,12 @@ public class Configuration : IPluginConfiguration
 
     public bool RelaySecretAcknowledged { get; set; }
 
+    [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
+    public List<SavedMedia> FavoriteVideos { get; set; } = new();
+
+    [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
+    public List<SavedCollection> SavedQueues { get; set; } = new();
+
     [NonSerialized] private IDalamudPluginInterface? pluginInterface;
 
     public void Initialise(IDalamudPluginInterface pi)
@@ -87,4 +93,20 @@ public class Configuration : IPluginConfiguration
         LogScrub.Watch(RelayUrl, RelayToken);
         pluginInterface!.SavePluginConfig(this);
     }
+}
+
+[Serializable]
+public sealed class SavedMedia
+{
+    public string Source { get; set; } = string.Empty;
+    public string Title { get; set; } = string.Empty;
+}
+
+[Serializable]
+public sealed class SavedCollection
+{
+    public string Name { get; set; } = string.Empty;
+
+    [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
+    public List<SavedMedia> Items { get; set; } = new();
 }

@@ -16,6 +16,8 @@ public sealed class BuildWindow : Window
     private bool showAppearance;
     private DateTimeOffset copiedAt = DateTimeOffset.MinValue;
 
+    internal bool Minimized { get; set; }
+
     private const string NoticeTooltip =
         "Add a text sign (type after text:, use \\n for new lines, or text:" + Plugin.BoardToken + ").";
 
@@ -53,7 +55,7 @@ public sealed class BuildWindow : Window
     public override void PreDraw()
     {
         Neon.Push();
-        scaler.PreDraw();
+        scaler.PreDraw(Minimized);
     }
 
     public override void PostDraw() => Neon.Pop();
@@ -77,13 +79,20 @@ public sealed class BuildWindow : Window
         using var surface = Chrome.PushSurface();
         var pos = ImGui.GetWindowPos();
         var size = ImGui.GetWindowSize();
-        scaler.Record(size);
+        scaler.Record(size, Minimized);
         Chrome.PaintShell(pos, size);
 
-        var cfg = plugin.Config;
         var location = plugin.Game.GetLocation();
         var canPlace = location is not null && plugin.Game.CanPlaceHere();
 
+        var min = Minimized;
+        if (Chrome.WindowHeader("Edit Screens", null, ref min, out var actionsRightX, out var bodyTopY))
+            IsOpen = false;
+        Minimized = min;
+
+        if (Minimized) return;
+
+        var cfg = plugin.Config;
         var mineCount = 0;
         if (location is { } countLoc)
         {
@@ -93,10 +102,7 @@ public sealed class BuildWindow : Window
             }
         }
 
-        if (Chrome.WindowHeader("Edit Screens", null, out var closeLocalX, out var bodyTopY))
-            IsOpen = false;
-
-        DrawHeaderActions(closeLocalX, location, canPlace, mineCount);
+        DrawHeaderActions(actionsRightX, location, canPlace, mineCount);
 
         var pad = Chrome.Pad;
         ImGui.SetCursorPos(new Vector2(pad, bodyTopY));

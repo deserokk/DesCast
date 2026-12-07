@@ -70,10 +70,12 @@ public sealed class SettingsWindow : Window
 
     internal void ShowTrouble() => section = Section.Diagnostics;
 
+    internal bool Minimized { get; set; }
+
     public override void PreDraw()
     {
         Neon.Push();
-        scaler.PreDraw();
+        scaler.PreDraw(Minimized);
     }
 
     public override void PostDraw() => Neon.Pop();
@@ -83,8 +85,17 @@ public sealed class SettingsWindow : Window
         using var surface = Chrome.PushSurface();
         var pos = ImGui.GetWindowPos();
         var size = ImGui.GetWindowSize();
-        scaler.Record(size);
+        scaler.Record(size, Minimized);
         Chrome.PaintShell(pos, size);
+
+        if (Minimized)
+        {
+            var min = true;
+            if (Chrome.WindowHeader("Settings", null, ref min, out _, out _))
+                IsOpen = false;
+            Minimized = min;
+            return;
+        }
 
         var draw = ImGui.GetWindowDrawList();
         var railW = Chrome.RailWidth;
@@ -154,7 +165,14 @@ public sealed class SettingsWindow : Window
 
         var btnBox = Chrome.HeaderButtonBox;
         var closeLocalX = size.X - padR - btnBox;
+        var minLocalX = closeLocalX - 4f * Chrome.Scale - btnBox;
         var closeLocalY = MathF.Round((headerH - btnBox) * 0.5f);
+        ImGui.SetCursorPos(new Vector2(minLocalX, closeLocalY));
+        if (Chrome.IconPill("##win_min", FontAwesomeIcon.ChevronUp, btnBox, Neon.Accent, subtle: true))
+            Minimized = true;
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Minimize");
+
         ImGui.SetCursorPos(new Vector2(closeLocalX, closeLocalY));
         if (Chrome.IconPill("##win_close", FontAwesomeIcon.Times, btnBox, Neon.Accent, subtle: true))
             IsOpen = false;

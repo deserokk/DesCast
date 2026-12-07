@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
@@ -29,8 +30,15 @@ public sealed class RemoteWindow : Window
     private string? problem;
 
     private string linkBuffer = string.Empty;
+    private string lastInputText = string.Empty;
+    private string lastProbedUrl = string.Empty;
+    private double linkDebounceLeft;
 
     private bool songsWanted;
+
+    private bool showCollectionTab;
+    private bool savingQueuePrompt;
+    private string saveQueueName = string.Empty;
 
     public RemoteWindow(Plugin plugin)
         : base("DesCast remote##descast-remote")
@@ -129,9 +137,7 @@ public sealed class RemoteWindow : Window
         var isHost = plugin.Game.CanPlaceHere();
         var passed = plugin.Cast.RemotePassed;
         var canDrive = isHost || passed;
-        var devicesHereCount = 0;
-        if (location is { } loc)
-            foreach (var _ in plugin.DevicesHere(loc)) devicesHereCount++;
+        var devicesHereCount = location is { } loc ? plugin.DeviceCountHere(loc) : 0;
 
         var l = ComputeLayout();
         var size = new Vector2(l.TotalW, l.TotalH);
@@ -486,7 +492,7 @@ public sealed class RemoteWindow : Window
         var centre = ImGui.GetMainViewport().GetCenter();
         ImGui.SetNextWindowPos(centre, ImGuiCond.Appearing, new Vector2(0.5f, 0.5f));
         ImGui.SetNextWindowSize(
-            new Vector2(MathF.Min(MathF.Round(460f * Chrome.Scale), ImGui.GetMainViewport().Size.X * 0.90f), 0f),
+            new Vector2(MathF.Min(MathF.Round(490f * Chrome.Scale), ImGui.GetMainViewport().Size.X * 0.90f), 0f),
             ImGuiCond.Always);
 
         ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding,
@@ -495,82 +501,203 @@ public sealed class RemoteWindow : Window
         if (!ImGui.BeginPopup(id))
         {
             ImGui.PopStyleVar();
+            lastInputText = string.Empty;
+            lastProbedUrl = string.Empty;
+            linkDebounceLeft = 0.0;
+            savingQueuePrompt = false;
             return;
         }
 
-        var preview = plugin.Preview;
+        if (Chrome.NeonButton("Queue##tab-q", Neon.Accent, primary: !showCollectionTab))
+            showCollectionTab = false;
 
-        ImGui.SetNextItemWidth(-1f);
-        var entered = ImGui.InputTextWithHint(
-            "##link", "paste a link", ref linkBuffer, 2048,
-            ImGuiInputTextFlags.EnterReturnsTrue);
+        ImGui.SameLine();
 
-        if (entered)
-        {
-            var url = linkBuffer.Trim();
-            if (Plugin.IsWebUrl(url))
-            {
-                plugin.BeginLinkPreview(url, PrefixFor());
-                problem = null;
-            }
-            else
-            {
-                problem = "That does not look like a link. Paste a YouTube address.";
-                plugin.ClearLinkPreview();
-            }
-        }
-
-        ImGui.Spacing();
-
-        if (preview is null)
-            ImGui.TextDisabled("Paste a link and press Enter. Nothing is added until you say so.");
-        else if (preview.Reading)
-
-            ImGui.TextDisabled("reading that link…");
-        else if (preview.Failure is { } failure)
-            Ui.ErrorText(failure);
-        else
-            DrawPreview(preview);
+        var collCount = plugin.Config.FavoriteVideos.Count + plugin.Config.SavedQueues.Count;
+        var collLabel = collCount > 0 ? $"Video Collection ({collCount})##tab-c" : "Video Collection##tab-c";
+        if (Chrome.NeonButton(collLabel, Neon.Accent, primary: showCollectionTab))
+            showCollectionTab = true;
 
         ImGui.Spacing();
         ImGui.Separator();
         ImGui.Spacing();
 
-        var cannotAdd = CannotAdd(location);
-        var ready = preview is { Reading: false, Failure: null, Count: > 0 };
-
-        if (Chrome.NeonButton("Add to queue", Neon.Accent, primary: false,
-                              disabled: !ready || cannotAdd is not null)
-            && preview is not null)
+        if (showCollectionTab)
         {
-            plugin.CommitLinkPreview(preview, start: false, target: string.Empty, house: 0);
-            Finish();
+            if (DrawCollection(canDrive, location)) Finish();
         }
-
-        ImGui.SameLine();
-
-        var cannotCast = CannotCast(location);
-        var playable = ready && canDrive && cannotCast is null;
-
-        if (Chrome.NeonButton(preview is { Count: > 1 } ? "Play the whole list" : "Play it now",
-                              Neon.Green, primary: true, disabled: !playable)
-            && preview is not null && device is not null && location is { } here)
+        else
         {
-            plugin.CommitLinkPreview(preview, start: true, target: device.Name, house: here.Id);
-            Finish();
-        }
+            var pasteBox = ImGui.GetFrameHeight();
+            var pasteReserve = pasteBox + 6f * Chrome.Scale;
+            ImGui.SetNextItemWidth(MathF.Max(120f, ImGui.GetContentRegionAvail().X - pasteReserve));
+            var edited = ImGui.InputTextWithHint("##link", "paste a link", ref linkBuffer, 2048);
+            var deactivatedAfterEdit = ImGui.IsItemDeactivatedAfterEdit();
+            var enterWhileFocused = ImGui.IsItemFocused() && ImGui.IsKeyPressed(ImGuiKey.Enter);
 
-        ImGui.SameLine();
-        if (Chrome.NeonButton("Close", Neon.Dim, primary: false)) Finish();
+            ImGui.SameLine(0f, 6f * Chrome.Scale);
+            var pastedClipboard = false;
+            if (Chrome.IconPill("##paste-link", FontAwesomeIcon.Paste, pasteBox, Neon.Accent))
+            {
+                var clip = ImGui.GetClipboardText();
+                if (!string.IsNullOrWhiteSpace(clip))
+                {
+                    linkBuffer = clip.Trim();
+                    pastedClipboard = true;
+                }
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Paste link from clipboard");
 
-        if ((cannotAdd ?? (canDrive ? cannotCast : null)) is { } why)
-        {
+            var trimmed = linkBuffer.Trim();
+            if (edited || pastedClipboard || !string.Equals(linkBuffer, lastInputText, StringComparison.Ordinal))
+            {
+                var jumped = pastedClipboard || Math.Abs(linkBuffer.Length - lastInputText.Length) >= 8;
+                lastInputText = linkBuffer;
+
+                if (trimmed.Length == 0)
+                {
+                    lastProbedUrl = string.Empty;
+                    linkDebounceLeft = 0.0;
+                    problem = null;
+                    plugin.ClearLinkPreview();
+                }
+                else if (Plugin.IsWebUrl(trimmed))
+                {
+                    problem = null;
+                    if (!string.Equals(trimmed, lastProbedUrl, StringComparison.Ordinal))
+                    {
+                        if (jumped)
+                        {
+                            lastProbedUrl = trimmed;
+                            linkDebounceLeft = 0.0;
+                            plugin.BeginLinkPreview(trimmed, PrefixFor());
+                        }
+                        else
+                        {
+                            linkDebounceLeft = 0.45;
+                        }
+                    }
+                }
+                else
+                {
+                    linkDebounceLeft = 0.0;
+                }
+            }
+
+            if (deactivatedAfterEdit || enterWhileFocused)
+            {
+                if (trimmed.Length > 0 && Plugin.IsWebUrl(trimmed))
+                {
+                    problem = null;
+                    linkDebounceLeft = 0.0;
+                    if (!string.Equals(trimmed, lastProbedUrl, StringComparison.Ordinal))
+                    {
+                        lastProbedUrl = trimmed;
+                        plugin.BeginLinkPreview(trimmed, PrefixFor());
+                    }
+                }
+                else if (trimmed.Length > 0)
+                {
+                    problem = "That does not look like a link. Paste a YouTube or video address.";
+                    plugin.ClearLinkPreview();
+                }
+            }
+            else if (linkDebounceLeft > 0.0)
+            {
+                linkDebounceLeft -= Math.Clamp(ImGui.GetIO().DeltaTime, 0f, 0.25f);
+                if (linkDebounceLeft <= 0.0 && Plugin.IsWebUrl(trimmed)
+                    && !string.Equals(trimmed, lastProbedUrl, StringComparison.Ordinal))
+                {
+                    lastProbedUrl = trimmed;
+                    plugin.BeginLinkPreview(trimmed, PrefixFor());
+                }
+            }
+
+            var preview = plugin.Preview;
+            ImGui.Spacing();
+
+            if (preview is null)
+                ImGui.TextDisabled("Paste a link — reads automatically. Nothing is added until you say so.");
+            else if (preview.Reading)
+                ImGui.TextDisabled("reading that link…");
+            else if (preview.Failure is { } failure)
+                Ui.ErrorText(failure);
+            else
+                DrawPreview(preview);
+
+            ImGui.Spacing();
+            ImGui.Separator();
+            ImGui.Spacing();
+
+            var cannotAdd = CannotAdd(location);
+            var ready = preview is { Reading: false, Failure: null, Count: > 0 };
+
+            if (Chrome.NeonButton("Add to queue", Neon.Accent, primary: false,
+                                  disabled: !ready || cannotAdd is not null)
+                && preview is not null)
+            {
+                plugin.CommitLinkPreview(preview, start: false, target: string.Empty, house: 0);
+                Finish();
+            }
+
             ImGui.SameLine();
-            ImGui.TextDisabled(why);
+
+            var cannotCast = CannotCast(location);
+            var playable = ready && canDrive && cannotCast is null;
+
+            if (Chrome.NeonButton(preview is { Count: > 1 } ? "Play the whole list" : "Play it now",
+                                  Neon.Green, primary: true, disabled: !playable)
+                && preview is not null && device is not null && location is { } here)
+            {
+                plugin.CommitLinkPreview(preview, start: true, target: device.Name, house: here.Id);
+                Finish();
+            }
+
+            if (ready && preview is not null)
+            {
+                ImGui.SameLine();
+                if (preview.Items.Count == 1)
+                {
+                    var pItem = preview.Items[0];
+                    var starred = IsFavorited(pItem.Source);
+                    if (Chrome.IconPill("##fav-preview", FontAwesomeIcon.Star, ImGui.GetFrameHeight(),
+                                        starred ? Neon.Accent : Neon.Dim, lit: starred))
+                        ToggleFavorite(pItem.Source, pItem.Title.Length > 0 ? pItem.Title : preview.Heading);
+                    if (ImGui.IsItemHovered())
+                        ImGui.SetTooltip(starred ? "Remove from Video Collection" : "Save to Video Collection");
+                }
+                else
+                {
+                    if (Chrome.IconPill("##save-preview-col", FontAwesomeIcon.Bookmark, ImGui.GetFrameHeight(), Neon.Accent))
+                    {
+                        var name = preview.Heading.Length > 0 ? preview.Heading : "Saved Playlist";
+                        SaveItemsAsCollection(name, preview.Items);
+                        problem = $"Saved \"{name}\" to Video Collection.";
+                    }
+                    if (ImGui.IsItemHovered())
+                        ImGui.SetTooltip("Save playlist to Video Collection");
+                }
+            }
+
+            ImGui.SameLine();
+            if (Chrome.NeonButton("Close", Neon.Dim, primary: false)) Finish();
+
+            if ((cannotAdd ?? (canDrive ? cannotCast : null)) is { } why)
+            {
+                ImGui.SameLine();
+                ImGui.TextDisabled(why);
+            }
+
+            ImGui.Spacing();
+            if (DrawQueue(canDrive, location)) Finish();
         }
 
-        ImGui.Spacing();
-        if (DrawQueue(canDrive, location)) Finish();
+        if (showCollectionTab)
+        {
+            ImGui.Spacing();
+            if (Chrome.NeonButton("Close##col-close", Neon.Dim, primary: false)) Finish();
+        }
 
         ImGui.EndPopup();
         ImGui.PopStyleVar();
@@ -578,6 +705,10 @@ public sealed class RemoteWindow : Window
         void Finish()
         {
             linkBuffer = string.Empty;
+            lastInputText = string.Empty;
+            lastProbedUrl = string.Empty;
+            linkDebounceLeft = 0.0;
+            savingQueuePrompt = false;
             plugin.ClearLinkPreview();
             ImGui.CloseCurrentPopup();
         }
@@ -618,14 +749,22 @@ public sealed class RemoteWindow : Window
                 + "out.\nPlay, skip and reordering stay with whoever is holding the remote.\n"
                 + "Pause is everybody's either way.");
 
+        var cast = plugin.Cast.Current;
+        var playing = cast is null ? -1 : queue.IndexOf(cast.Source);
+
         if (count == 0)
         {
+            if (cast is not null)
+            {
+                var playingFav = IsFavorited(cast.Source);
+                if (ImGui.SmallButton(playingFav ? "Saved *" : "Save current *"))
+                    ToggleFavorite(cast.Source, CollectionTitleFor(cast.Source));
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip(playingFav ? "Remove current video from Video Collection" : "Save current video to Video Collection");
+            }
             ImGui.TextDisabled("Nothing queued.");
             return false;
         }
-
-        var cast = plugin.Cast.Current;
-        var playing = cast is null ? -1 : queue.IndexOf(cast.Source);
 
         if (headingFor != playing || headingOf != count)
         {
@@ -637,6 +776,34 @@ public sealed class RemoteWindow : Window
         }
 
         ImGui.TextDisabled(heading);
+        ImGui.SameLine();
+        if (ImGui.SmallButton("Save Queue"))
+        {
+            savingQueuePrompt = true;
+            var seed = queue.Items[0].Title.Length > 0 ? queue.Items[0].Title : "Watch Party";
+            saveQueueName = seed.Length <= 32 ? seed : seed[..32];
+        }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Save this queue locally in Video Collection to resume later");
+
+        if (savingQueuePrompt)
+        {
+            ImGui.SetNextItemWidth(220f * Chrome.Scale);
+            var saveEnter = ImGui.InputTextWithHint(
+                "##saveq-name", "Collection name", ref saveQueueName, 48,
+                ImGuiInputTextFlags.EnterReturnsTrue);
+            ImGui.SameLine();
+            if ((ImGui.SmallButton("Save##do-saveq") || saveEnter) && count > 0)
+            {
+                var name = saveQueueName.Trim();
+                if (name.Length == 0) name = "Saved Queue";
+                SaveQueueItemsAsCollection(name, queue.Items);
+                savingQueuePrompt = false;
+            }
+            ImGui.SameLine();
+            if (ImGui.SmallButton("Cancel##cancel-saveq"))
+                savingQueuePrompt = false;
+        }
 
         var canPlayRow = canDrive && CannotCast(location) is null
                          && device is not null && location is not null;
@@ -679,6 +846,16 @@ public sealed class RemoteWindow : Window
                 ImGui.SameLine();
             }
 
+            var fav = IsFavorited(item.Source);
+            ImGui.PushStyleColor(ImGuiCol.Text, fav ? Neon.Accent : Neon.Dim);
+            var starHit = ImGui.SmallButton("*");
+            ImGui.PopStyleColor();
+            if (starHit)
+                ToggleFavorite(item.Source, item.Title.Length > 0 ? item.Title : item.Label);
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip(fav ? "Remove from Video Collection" : "Favorite to Video Collection");
+            ImGui.SameLine();
+
             ImGui.TextUnformatted(item.Label);
 
             if (i == playing)
@@ -710,6 +887,302 @@ public sealed class RemoteWindow : Window
             return true;
         }
         return false;
+    }
+
+    private bool DrawCollection(bool canDrive, GameView.HouseLocation? location)
+    {
+        var favs = plugin.Config.FavoriteVideos;
+        var savedQueues = plugin.Config.SavedQueues;
+        var cannotAdd = CannotAdd(location);
+        var canAdd = cannotAdd is null;
+        var canPlay = canDrive && CannotCast(location) is null && device is not null && location is not null;
+
+        Chrome.SectionLabel("Favorites");
+        if (favs.Count == 0)
+        {
+            ImGui.TextDisabled("Star any video in the queue or preview to save it here.");
+        }
+        else
+        {
+            var rows = Math.Min(favs.Count, 6);
+            ImGui.BeginChild("##fav-rows",
+                             new Vector2(0f, rows * ImGui.GetTextLineHeightWithSpacing() + 6f * Chrome.Scale),
+                             false);
+
+            var removeFav = -1;
+            var playFav = -1;
+            var queueFav = -1;
+
+            for (var i = 0; i < favs.Count; i++)
+            {
+                var fav = favs[i];
+                ImGui.PushID(i);
+
+                if (canPlay)
+                {
+                    if (ImGui.SmallButton(">")) playFav = i;
+                    if (ImGui.IsItemHovered()) ImGui.SetTooltip("Play this now");
+                    ImGui.SameLine();
+                }
+
+                if (canAdd)
+                {
+                    if (ImGui.SmallButton("+")) queueFav = i;
+                    if (ImGui.IsItemHovered()) ImGui.SetTooltip("Add to room queue");
+                    ImGui.SameLine();
+                }
+
+                if (ImGui.SmallButton("x")) removeFav = i;
+                if (ImGui.IsItemHovered()) ImGui.SetTooltip("Remove favorite");
+                ImGui.SameLine();
+
+                var label = fav.Title.Length > 0 ? fav.Title : Short(CollectionKey(fav.Source));
+                ImGui.TextUnformatted(label);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip(CollectionKey(fav.Source));
+
+                ImGui.PopID();
+            }
+
+            ImGui.EndChild();
+
+            if (removeFav >= 0 && removeFav < favs.Count)
+            {
+                favs.RemoveAt(removeFav);
+                plugin.Config.Save();
+            }
+            if (queueFav >= 0 && queueFav < favs.Count)
+            {
+                var f = favs[queueFav];
+                var retargeted = RetargetSource(f.Source);
+                if (retargeted.Length > 0)
+                {
+                    plugin.Cast.Queue.Add(new[] { new QueueItem { Source = retargeted, Title = f.Title } });
+                    return true;
+                }
+            }
+            if (playFav >= 0 && playFav < favs.Count && device is not null && location is { } hereFav)
+            {
+                var retargeted = RetargetSource(favs[playFav].Source);
+                if (retargeted.Length > 0)
+                {
+                    Report(plugin.Cast.Cast(retargeted, device.Name, hereFav.Id));
+                    return true;
+                }
+            }
+        }
+
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.Spacing();
+
+        Chrome.SectionLabel("Saved Queues");
+        if (savedQueues.Count == 0)
+        {
+            ImGui.TextDisabled("Use Save Queue on the Queue tab to save a playlist locally.");
+            return false;
+        }
+
+        var sqRows = Math.Min(savedQueues.Count, 6);
+        ImGui.BeginChild("##sq-rows",
+                         new Vector2(0f, sqRows * ImGui.GetTextLineHeightWithSpacing() + 6f * Chrome.Scale),
+                         false);
+
+        var removeSq = -1;
+        var playSq = -1;
+        var appendSq = -1;
+
+        for (var i = 0; i < savedQueues.Count; i++)
+        {
+            var sq = savedQueues[i];
+            ImGui.PushID(i);
+
+            if (canPlay && sq.Items.Count > 0)
+            {
+                if (ImGui.SmallButton(">")) playSq = i;
+                if (ImGui.IsItemHovered()) ImGui.SetTooltip("Replace queue and start from the top");
+                ImGui.SameLine();
+            }
+
+            if (canAdd && sq.Items.Count > 0)
+            {
+                if (ImGui.SmallButton("+")) appendSq = i;
+                if (ImGui.IsItemHovered()) ImGui.SetTooltip("Append all to current room queue");
+                ImGui.SameLine();
+            }
+
+            if (ImGui.SmallButton("x")) removeSq = i;
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip("Delete saved queue");
+            ImGui.SameLine();
+
+            var qName = sq.Name.Length > 0 ? sq.Name : "Saved Queue";
+            ImGui.TextUnformatted(qName);
+            if (ImGui.IsItemHovered() && sq.Items.Count > 0)
+            {
+                ImGui.BeginTooltip();
+                var shown = Math.Min(sq.Items.Count, 8);
+                for (var j = 0; j < shown; j++)
+                {
+                    var t = sq.Items[j].Title;
+                    ImGui.TextUnformatted($"{j + 1}. {(t.Length > 0 ? t : CollectionKey(sq.Items[j].Source))}");
+                }
+                if (sq.Items.Count > shown)
+                    ImGui.TextDisabled($"...and {sq.Items.Count - shown} more");
+                ImGui.EndTooltip();
+            }
+
+            ImGui.SameLine();
+            ImGui.TextDisabled($"({Ui.Count(sq.Items.Count, "item")})");
+
+            ImGui.PopID();
+        }
+
+        ImGui.EndChild();
+
+        if (removeSq >= 0 && removeSq < savedQueues.Count)
+        {
+            savedQueues.RemoveAt(removeSq);
+            plugin.Config.Save();
+        }
+        if (appendSq >= 0 && appendSq < savedQueues.Count)
+        {
+            var list = BuildQueueItems(savedQueues[appendSq].Items);
+            if (list.Count > 0)
+            {
+                plugin.Cast.Queue.Add(list);
+                return true;
+            }
+        }
+        if (playSq >= 0 && playSq < savedQueues.Count && device is not null && location is { } hereSq)
+        {
+            var list = BuildQueueItems(savedQueues[playSq].Items);
+            if (list.Count > 0)
+            {
+                plugin.ApplyQueueListing(list, list[0].Source, device.Name, hereSq.Id, start: true);
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private List<QueueItem> BuildQueueItems(List<SavedMedia> saved)
+    {
+        var list = new List<QueueItem>(saved.Count);
+        foreach (var m in saved)
+        {
+            var src = RetargetSource(m.Source);
+            if (src.Length == 0) continue;
+            list.Add(new QueueItem { Source = src, Title = m.Title });
+        }
+        return list;
+    }
+
+    private string RetargetSource(string source)
+    {
+        var page = CollectionKey(source);
+        if (page.Length == 0) return string.Empty;
+        return (PrefixFor() ? Plugin.MusicPrefix : Plugin.VideoPrefix) + page;
+    }
+
+    private static string CollectionKey(string source)
+    {
+        var url = Plugin.MediaPageUrl(source);
+        return url.Length > 0 ? url : source.Trim();
+    }
+
+    private string CollectionTitleFor(string source)
+    {
+        foreach (var q in plugin.Cast.Queue.Items)
+        {
+            if (string.Equals(CollectionKey(q.Source), CollectionKey(source), StringComparison.OrdinalIgnoreCase)
+                && q.Title.Length > 0)
+                return q.Title;
+        }
+        return Short(CollectionKey(source));
+    }
+
+    private bool IsFavorited(string source)
+    {
+        var key = CollectionKey(source);
+        if (key.Length == 0) return false;
+        var favs = plugin.Config.FavoriteVideos;
+        for (var i = 0; i < favs.Count; i++)
+        {
+            if (string.Equals(CollectionKey(favs[i].Source), key, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    private void ToggleFavorite(string source, string title)
+    {
+        var key = CollectionKey(source);
+        if (key.Length == 0) return;
+
+        var favs = plugin.Config.FavoriteVideos;
+        for (var i = 0; i < favs.Count; i++)
+        {
+            if (string.Equals(CollectionKey(favs[i].Source), key, StringComparison.OrdinalIgnoreCase))
+            {
+                favs.RemoveAt(i);
+                plugin.Config.Save();
+                return;
+            }
+        }
+
+        while (favs.Count >= 200) favs.RemoveAt(0);
+        favs.Add(new SavedMedia
+        {
+            Source = source,
+            Title = string.IsNullOrWhiteSpace(title) ? Short(key) : title.Trim(),
+        });
+        plugin.Config.Save();
+    }
+
+    private void SaveItemsAsCollection(string name, List<QueueItem> items)
+    {
+        var list = new List<SavedMedia>(items.Count);
+        foreach (var item in items)
+        {
+            if (item.Source.Length == 0) continue;
+            list.Add(new SavedMedia
+            {
+                Source = item.Source,
+                Title = item.Title.Length > 0 ? item.Title : item.Label,
+            });
+        }
+        SaveCollectionList(name, list);
+    }
+
+    private void SaveQueueItemsAsCollection(string name, IReadOnlyList<QueueItem> items)
+    {
+        var list = new List<SavedMedia>(items.Count);
+        for (var i = 0; i < items.Count; i++)
+        {
+            var item = items[i];
+            if (item.Source.Length == 0) continue;
+            list.Add(new SavedMedia
+            {
+                Source = item.Source,
+                Title = item.Title.Length > 0 ? item.Title : item.Label,
+            });
+        }
+        SaveCollectionList(name, list);
+    }
+
+    private void SaveCollectionList(string name, List<SavedMedia> list)
+    {
+        if (list.Count == 0) return;
+        var savedQueues = plugin.Config.SavedQueues;
+        for (var i = savedQueues.Count - 1; i >= 0; i--)
+        {
+            if (string.Equals(savedQueues[i].Name, name, StringComparison.OrdinalIgnoreCase))
+                savedQueues.RemoveAt(i);
+        }
+        while (savedQueues.Count >= 50) savedQueues.RemoveAt(0);
+        savedQueues.Add(new SavedCollection { Name = name, Items = list });
+        plugin.Config.Save();
     }
 
     private string barrierStatus = string.Empty;

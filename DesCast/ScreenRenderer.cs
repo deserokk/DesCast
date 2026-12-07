@@ -30,6 +30,7 @@ public sealed class ScreenRenderer : IDisposable
     private ID3D11RenderTargetView? targetRtv;
     private ID3D11ShaderResourceView? targetSrv;
     private int targetW, targetH;
+    private readonly ID3D11RenderTargetView[] savedRtvs = new ID3D11RenderTargetView[1];
 
     public bool Initialised { get; private set; }
 
@@ -605,7 +606,7 @@ float4 PSMain(VSOut i) : SV_Target
         Span<Vector4> uiRects = stackalloc Vector4[UiRects.Max];
         var uiRectCount = avoidGameUi ? UiRects.Collect(uiRects, width, height) : 0;
 
-        var savedRtvs = new ID3D11RenderTargetView[1];
+        savedRtvs[0] = null!;
         ctx.OMGetRenderTargets(1u, savedRtvs, out var savedDsv);
 
         try
@@ -718,6 +719,7 @@ float4 PSMain(VSOut i) : SV_Target
             ctx.PSSetShaderResource(2, null);
             ctx.OMSetRenderTargets(savedRtvs, savedDsv);
             foreach (var r in savedRtvs) r?.Dispose();
+            savedRtvs[0] = null!;
             savedDsv?.Dispose();
         }
     }

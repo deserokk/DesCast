@@ -11,6 +11,15 @@ public class ScreenPlacement
 
     public string Name { get; set; } = "Screen";
 
+    [NonSerialized] internal VolumeKeyCache? CachedVolumeKey;
+
+    internal sealed class VolumeKeyCache
+    {
+        internal ulong House;
+        internal Vector3 Pos;
+        internal string Key = string.Empty;
+    }
+
     public Vector3 Position { get; set; } = Vector3.Zero;
 
     public Vector3 RotationDegrees { get; set; } = Vector3.Zero;

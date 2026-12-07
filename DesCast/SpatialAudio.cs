@@ -119,15 +119,16 @@ internal sealed class SpatialAudio
 
     internal void Tick(
         Vector3 ear,
-        System.Collections.Generic.IEnumerable<ScreenPlacement> screens,
+        System.Collections.Generic.IReadOnlyList<ScreenPlacement> screens,
         bool outdoors)
     {
         var started = clock.ElapsedTicks;
         var budget = MaxProbesPerTick;
         var any = false;
 
-        foreach (var s in screens)
+        for (var i = 0; i < screens.Count; i++)
         {
+            var s = screens[i];
             any = true;
             var aim = s.Audio ??= new SpatialAim();
 

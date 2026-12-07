@@ -15,7 +15,7 @@ internal static class ScreenAim
     private const float EdgeOnEpsilon = 1e-4f;
 
     internal static ScreenPlacement? Pick(
-        GameView.CameraState cam, IEnumerable<ScreenPlacement> screens)
+        GameView.CameraState cam, IReadOnlyList<ScreenPlacement> screens)
     {
         if (Forward(cam) is not { } forward) return null;
 
@@ -25,8 +25,9 @@ internal static class ScreenAim
         ScreenPlacement? bestPadded = null;
         var bestPaddedScore = float.MaxValue;
 
-        foreach (var s in screens)
+        for (var i = 0; i < screens.Count; i++)
         {
+            var s = screens[i];
             var axisX = s.AxisX;
             var axisY = s.AxisY;
 

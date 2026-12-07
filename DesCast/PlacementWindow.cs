@@ -13,6 +13,8 @@ public sealed class PlacementWindow : Window
     private readonly Plugin plugin;
     private readonly Chrome.WindowScaler scaler = new(new Vector2(390, 320), new Vector2(430, 520), new Vector2(720, 1100));
 
+    internal bool Minimized { get; set; }
+
     private DateTimeOffset copiedAt = DateTimeOffset.MinValue;
     private string copiedMessage = string.Empty;
 
@@ -72,7 +74,7 @@ public sealed class PlacementWindow : Window
     public override void PreDraw()
     {
         Neon.Push();
-        scaler.PreDraw();
+        scaler.PreDraw(Minimized);
     }
 
     public override void PostDraw() => Neon.Pop();
@@ -82,7 +84,7 @@ public sealed class PlacementWindow : Window
         using var surface = Chrome.PushSurface();
         var pos = ImGui.GetWindowPos();
         var size = ImGui.GetWindowSize();
-        scaler.Record(size);
+        scaler.Record(size, Minimized);
         Chrome.PaintShell(pos, size);
 
         var here = plugin.Game.GetLocation();
@@ -92,13 +94,17 @@ public sealed class PlacementWindow : Window
                 : $"W{w.WardNumber} · P{w.PlotNumber}")
             : null;
 
-        if (Chrome.WindowHeader("DesCast", sub, out var closeLocalX, out var bodyTopY))
+        var min = Minimized;
+        if (Chrome.WindowHeader("DesCast", min ? null : sub, ref min, out var actionsRightX, out var bodyTopY))
             IsOpen = false;
+        Minimized = min;
+
+        if (Minimized) return;
 
         var rooms = plugin.Rooms;
         var btnBox = Chrome.HeaderButtonBox;
         var btnLocalY = MathF.Round((Chrome.HeaderHeight - btnBox) * 0.5f);
-        ImGui.SetCursorPos(new Vector2(closeLocalX - btnBox - 6f * Chrome.Scale, btnLocalY));
+        ImGui.SetCursorPos(new Vector2(actionsRightX - btnBox - 6f * Chrome.Scale, btnLocalY));
         if (Chrome.IconPill("##refresh", FontAwesomeIcon.Sync, btnBox, Neon.Accent,
                 disabled: rooms.Busy, subtle: true))
             rooms.RefreshNow();
