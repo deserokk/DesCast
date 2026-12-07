@@ -45,7 +45,32 @@ public sealed class ServerRoom
     public IReadOnlyList<ScreenPlacement> Placements { get; init; } = Array.Empty<ScreenPlacement>();
 
     public int Unplaceable { get; init; }
+
+    public int Revision { get; init; } = 1;
+
+    public bool CanEdit { get; init; }
+
+    public bool IsLandlord { get; init; }
+
+    public IReadOnlyList<string> Editors { get; init; } = Array.Empty<string>();
+
+    public bool IsEditor(string uid)
+    {
+        for (var i = 0; i < Editors.Count; i++)
+            if (string.Equals(Editors[i], uid, StringComparison.OrdinalIgnoreCase))
+                return true;
+        return false;
+    }
 }
+
+public sealed record ChamberSummary(
+    string Id,
+    string HouseId,
+    int RoomNumber,
+    string Name,
+    RoomVisibility Visibility,
+    int ScreenCount,
+    bool Mine);
 
 public sealed class RoomService
 {
@@ -96,6 +121,22 @@ public sealed class RoomService
     private string refusedFor = string.Empty;
 
     private int gate;
+
+    private readonly ConcurrentDictionary<string, IReadOnlyList<ChamberSummary>> chambersByEstate =
+        new(StringComparer.Ordinal);
+
+    private string? suppressedRoomId;
+
+    public string? SuppressedRoomId
+    {
+        get => suppressedRoomId;
+        set
+        {
+            if (string.Equals(suppressedRoomId, value, StringComparison.Ordinal)) return;
+            suppressedRoomId = value;
+            Reflatten();
+        }
+    }
 
     public IReadOnlyList<ScreenPlacement> Screens { get; private set; } = Array.Empty<ScreenPlacement>();
 
@@ -161,6 +202,31 @@ public sealed class RoomService
 
     public string? MyRoomIdFor(string houseId)
         => cfg.MyServerRooms.TryGetValue(houseId, out var id) && id.Length > 0 ? id : null;
+
+    public ServerRoom? FindRoom(string? roomId)
+    {
+        if (string.IsNullOrEmpty(roomId)) return null;
+        var held = rooms;
+        for (var i = 0; i < held.Count; i++)
+            if (held[i].Id == roomId) return held[i];
+        return null;
+    }
+
+    public ServerRoom? EditableSharedRoomFor(string houseId)
+    {
+        if (string.IsNullOrEmpty(houseId)) return null;
+        var held = rooms;
+        for (var i = 0; i < held.Count; i++)
+        {
+            var r = held[i];
+            if (r.HouseId == houseId && !r.Mine && r.CanEdit && !cfg.IsPaused(r.Id))
+                return r;
+        }
+        return null;
+    }
+
+    public IReadOnlyList<ChamberSummary>? ChambersFor(string estateRoomId)
+        => chambersByEstate.TryGetValue(estateRoomId, out var list) ? list : null;
 
     public static string? WhyUnpublishable(IReadOnlyList<ManifestScreen> screens)
     {
@@ -237,7 +303,7 @@ public sealed class RoomService
         Start(() => PublishAsync(room.HouseId, label, visibility ?? room.Visibility, payload, room.Id));
     }
 
-    public void Grant(string roomId, string uid)
+    public void Grant(string roomId, string uid, bool editor = false)
     {
         var who = CleanUid(uid);
         if (who.Length == 0)
@@ -247,8 +313,34 @@ public sealed class RoomService
             return;
         }
 
-        Start(() => GrantAsync(roomId, who, add: true));
+        Start(() => GrantAsync(roomId, who, add: true, editor: editor));
     }
+
+    public void SaveScreens(ServerRoom room, IReadOnlyList<ManifestScreen> screens,
+                            Action<bool, bool>? onDone = null)
+    {
+        if (!room.Mine && !room.CanEdit)
+        {
+            Fail("You do not have edit access on this room.");
+            onDone?.Invoke(false, false);
+            return;
+        }
+
+        if (WhyUnpublishable(screens) is { } problem)
+        {
+            Fail(problem);
+            onDone?.Invoke(false, false);
+            return;
+        }
+
+        Start(() => SaveScreensAsync(room.Id, room.Name, room.Revision, screens, onDone));
+    }
+
+    public void FetchChambers(string estateRoomId)
+        => Start(() => FetchChambersAsync(estateRoomId));
+
+    public void EvictChamber(string estateRoomId, string chamberRoomId)
+        => Start(() => EvictChamberAsync(estateRoomId, chamberRoomId));
 
     public void Revoke(string roomId, string uid)
     {
@@ -354,6 +446,8 @@ public sealed class RoomService
 
             ["screens"] = JArray.FromObject(screens),
         };
+        if (replacing && FindRoom(existingId) is { } existingRoom)
+            body["if_revision"] = existingRoom.Revision;
 
         var target = replacing ? $"{url}/v1/rooms/{existingId}" : $"{url}/v1/rooms";
         var method = replacing ? HttpMethod.Put : HttpMethod.Post;
@@ -367,6 +461,7 @@ public sealed class RoomService
 
                 Refuse(url, token, status, answer,
                        replacing ? "Could not update your room" : "Could not make your room");
+                if (status == HttpStatusCode.Conflict) RefreshNow();
                 return;
             }
 
@@ -393,7 +488,7 @@ public sealed class RoomService
         }
     }
 
-    private async Task GrantAsync(string roomId, string uid, bool add)
+    private async Task GrantAsync(string roomId, string uid, bool add, bool editor = false)
     {
         var url = Normalise(cfg.RelayUrl);
         var token = cfg.RelayToken;
@@ -403,13 +498,19 @@ public sealed class RoomService
             return;
         }
 
-        Progress = add ? "Adding them to the whitelist…" : "Removing them from the whitelist…";
+        Progress = add
+            ? (editor ? "Granting editor access…" : "Updating room access…")
+            : "Removing them from the whitelist…";
 
         try
         {
             var (status, body) = add
                 ? await SendAsync(HttpMethod.Post, $"{url}/v1/rooms/{roomId}/grants", token,
-                                  new JObject { ["uid"] = uid }).ConfigureAwait(false)
+                                  new JObject
+                                  {
+                                      ["uid"] = uid,
+                                      ["role"] = editor ? "editor" : "viewer",
+                                  }).ConfigureAwait(false)
 
                 : await SendAsync(HttpMethod.Delete, $"{url}/v1/rooms/{roomId}/grants/{uid}",
                                   token, null).ConfigureAwait(false);
@@ -421,11 +522,17 @@ public sealed class RoomService
                 return;
             }
 
-            Message = add
-                ? (JObject.Parse(body).Value<bool?>("added") == true
-                    ? $"{uid} can now see this room."
-                    : $"{uid} could already see this room.")
-                : $"{uid} can no longer see this room.";
+            if (add)
+            {
+                var changed = JObject.Parse(body).Value<bool?>("added") == true;
+                Message = editor
+                    ? (changed ? $"{uid} is now an editor." : $"{uid} is already an editor.")
+                    : (changed ? $"{uid} can now view this room." : $"{uid} already had access.");
+            }
+            else
+            {
+                Message = $"{uid} can no longer see this room.";
+            }
             LastError = null;
             Progress = null;
             RefreshNow();
@@ -433,6 +540,162 @@ public sealed class RoomService
         catch (Exception ex)
         {
             Fail($"Could not change the whitelist: {Plainly(ex)}");
+        }
+    }
+
+    private async Task SaveScreensAsync(string roomId, string roomName, int expectedRevision,
+                                        IReadOnlyList<ManifestScreen> screens,
+                                        Action<bool, bool>? onDone)
+    {
+        var url = Normalise(cfg.RelayUrl);
+        var token = cfg.RelayToken;
+        if (url.Length == 0 || token.Length == 0)
+        {
+            Fail("There is no server address or identity yet.");
+            onDone?.Invoke(false, false);
+            return;
+        }
+
+        Progress = $"Saving \"{roomName}\"…";
+        var body = new JObject
+        {
+            ["if_revision"] = expectedRevision,
+            ["screens"] = JArray.FromObject(screens),
+        };
+
+        try
+        {
+            var (status, answer) = await SendAsync(
+                HttpMethod.Put, $"{url}/v1/rooms/{roomId}/screens", token, body).ConfigureAwait(false);
+
+            if (status == HttpStatusCode.Conflict)
+            {
+                var isRevConflict = false;
+                try { isRevConflict = JObject.Parse(answer).Value<int?>("revision") is not null; }
+                catch { }
+                if (isRevConflict)
+                {
+                    LastError = "Another editor updated this room — refreshed to the latest version.";
+                    Progress = null;
+                    RefreshNow();
+                    onDone?.Invoke(false, true);
+                    return;
+                }
+                Refuse(url, token, status, answer, "Could not save screens");
+                onDone?.Invoke(false, false);
+                return;
+            }
+
+            if (status != HttpStatusCode.OK)
+            {
+                Refuse(url, token, status, answer, "Could not save screens");
+                onDone?.Invoke(false, false);
+                return;
+            }
+
+            Message = $"Saved {Ui.Count(screens.Count, "screen")} to \"{roomName}\".";
+            LastError = null;
+            Progress = null;
+            RefreshNow();
+            onDone?.Invoke(true, false);
+        }
+        catch (Exception ex)
+        {
+            Fail($"Could not save screens: {Plainly(ex)}");
+            onDone?.Invoke(false, false);
+        }
+    }
+
+    private async Task FetchChambersAsync(string estateRoomId)
+    {
+        var url = Normalise(cfg.RelayUrl);
+        var token = cfg.RelayToken;
+        if (url.Length == 0 || token.Length == 0)
+        {
+            Fail("There is no server address or identity yet.");
+            return;
+        }
+
+        Progress = "Checking registered FC chambers…";
+        try
+        {
+            var (status, body) = await SendAsync(
+                HttpMethod.Get, $"{url}/v1/rooms/{estateRoomId}/chambers", token, null).ConfigureAwait(false);
+
+            if (status != HttpStatusCode.OK)
+            {
+                Refuse(url, token, status, body, "Could not list FC chambers");
+                return;
+            }
+
+            var list = new List<ChamberSummary>();
+            if (JObject.Parse(body)["chambers"] is JArray arr)
+            {
+                foreach (var item in arr)
+                {
+                    if (item is not JObject c) continue;
+                    var id = c.Value<string>("id") ?? string.Empty;
+                    if (id.Length == 0) continue;
+                    list.Add(new ChamberSummary(
+                        Id: id,
+                        HouseId: c.Value<string>("house_id") ?? string.Empty,
+                        RoomNumber: c.Value<int?>("room_number") ?? 0,
+                        Name: c.Value<string>("name") ?? string.Empty,
+                        Visibility: Parse(c.Value<string>("visibility")),
+                        ScreenCount: c.Value<int?>("screen_count") ?? 0,
+                        Mine: c.Value<bool?>("mine") ?? false));
+                }
+            }
+
+            chambersByEstate[estateRoomId] = list;
+            LastError = null;
+            Progress = null;
+        }
+        catch (Exception ex)
+        {
+            Fail($"Could not list FC chambers: {Plainly(ex)}");
+        }
+    }
+
+    private async Task EvictChamberAsync(string estateRoomId, string chamberRoomId)
+    {
+        var url = Normalise(cfg.RelayUrl);
+        var token = cfg.RelayToken;
+        if (url.Length == 0 || token.Length == 0)
+        {
+            Fail("There is no server address or identity yet.");
+            return;
+        }
+
+        Progress = "Removing FC chamber room…";
+        try
+        {
+            var (status, body) = await SendAsync(
+                HttpMethod.Delete, $"{url}/v1/rooms/{estateRoomId}/chambers/{chamberRoomId}",
+                token, null).ConfigureAwait(false);
+
+            if (status != HttpStatusCode.OK)
+            {
+                Refuse(url, token, status, body, "Could not evict chamber room");
+                return;
+            }
+
+            if (chambersByEstate.TryGetValue(estateRoomId, out var existing))
+            {
+                var updated = new List<ChamberSummary>(existing.Count);
+                for (var i = 0; i < existing.Count; i++)
+                    if (existing[i].Id != chamberRoomId) updated.Add(existing[i]);
+                chambersByEstate[estateRoomId] = updated;
+            }
+
+            Message = "Chamber room evicted and permanently deleted.";
+            LastError = null;
+            Progress = null;
+            RefreshNow();
+        }
+        catch (Exception ex)
+        {
+            Fail($"Could not evict chamber room: {Plainly(ex)}");
         }
     }
 
@@ -560,6 +823,14 @@ public sealed class RoomService
                     if (!string.IsNullOrEmpty(uid)) grants.Add(uid);
                 }
 
+            var editors = new List<string>();
+            if (room["editors"] is JArray editorRoster)
+                foreach (var who in editorRoster)
+                {
+                    var uid = who.Value<string>();
+                    if (!string.IsNullOrEmpty(uid)) editors.Add(uid);
+                }
+
             out_.Add(new ServerRoom
             {
                 Id = id,
@@ -568,7 +839,11 @@ public sealed class RoomService
                 Visibility = Parse(room.Value<string>("visibility")),
                 UpdatedUtc = room.Value<string>("updated_utc") ?? string.Empty,
                 Mine = room.Value<bool?>("mine") ?? false,
+                CanEdit = room.Value<bool?>("can_edit") ?? false,
+                IsLandlord = room.Value<bool?>("is_landlord") ?? false,
+                Revision = room.Value<int?>("revision") ?? 1,
                 Grants = grants,
+                Editors = editors,
                 Screens = screens,
                 Placements = placements,
                 Unplaceable = unplaceable,
@@ -591,16 +866,33 @@ public sealed class RoomService
     {
         var all = new List<ScreenPlacement>();
         var held = rooms;
+        var suppressed = suppressedRoomId;
+
+        var bestTier = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var room in held)
+        {
+            if (cfg.IsPaused(room.Id)) continue;
+            var tier = TierOf(room);
+            if (!bestTier.TryGetValue(room.HouseId, out var cur) || tier > cur)
+                bestTier[room.HouseId] = tier;
+        }
 
         foreach (var room in held)
         {
 
             if (cfg.IsPaused(room.Id)) continue;
+            if (suppressed is not null && room.Id == suppressed) continue;
+            if (TierOf(room) < bestTier[room.HouseId]) continue;
             all.AddRange(room.Placements);
         }
 
         Screens = all;
     }
+
+    internal static int TierOf(ServerRoom room)
+        => (room.Mine || room.CanEdit) ? 3
+         : room.Visibility == RoomVisibility.Whitelist ? 2
+         : 1;
 
     private void WriteCache(JArray roomArray)
     {

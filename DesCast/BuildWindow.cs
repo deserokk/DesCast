@@ -1,5 +1,7 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Numerics;
+using System.Threading;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Windowing;
@@ -16,7 +18,32 @@ public sealed class BuildWindow : Window
     private bool showAppearance;
     private DateTimeOffset copiedAt = DateTimeOffset.MinValue;
 
+    private string draftRoomId = string.Empty;
+    private ulong draftHouseId;
+    private int draftBaseRevision;
+    private readonly List<ScreenPlacement> draftScreens = new();
+    private volatile IReadOnlyList<ScreenPlacement> activeDraftSnapshot = Array.Empty<ScreenPlacement>();
+    private int draftSelected = -1;
+    private bool editingShared;
+    private bool draftDirty;
+    private bool draftConflict;
+    private int saveSucceededFlag;
+    private int saveConflictFlag;
+
     internal bool Minimized { get; set; }
+
+    internal ulong ActiveSharedDraftHouseId => draftRoomId.Length > 0 ? draftHouseId : 0;
+
+    internal IReadOnlyList<ScreenPlacement> ActiveSharedDraftScreens => activeDraftSnapshot;
+
+    private void PublishDraftSnapshot()
+        => activeDraftSnapshot = draftScreens.Count == 0 ? Array.Empty<ScreenPlacement>() : draftScreens.ToArray();
+
+    internal void SyncDraftHouse(ulong currentHouseId)
+    {
+        if (draftHouseId != 0 && draftHouseId != currentHouseId)
+            ClearSharedDraft();
+    }
 
     private const string NoticeTooltip =
         "Add a text sign (type after text:, use \\n for new lines, or text:" + Plugin.BoardToken + ").";
@@ -36,9 +63,18 @@ public sealed class BuildWindow : Window
         };
 
     internal ScreenPlacement? SelectedScreen
-        => selected >= 0 && selected < plugin.Config.Screens.Count
-            ? plugin.Config.Screens[selected]
-            : null;
+    {
+        get
+        {
+            if (editingShared)
+                return draftSelected >= 0 && draftSelected < draftScreens.Count
+                    ? draftScreens[draftSelected]
+                    : null;
+            return selected >= 0 && selected < plugin.Config.Screens.Count
+                ? plugin.Config.Screens[selected]
+                : null;
+        }
+    }
 
     public BuildWindow(Plugin plugin)
         : base("Edit Screens##descast-build")
@@ -60,7 +96,11 @@ public sealed class BuildWindow : Window
 
     public override void PostDraw() => Neon.Pop();
 
-    public override void OnClose() => gizmo.Reset();
+    public override void OnClose()
+    {
+        gizmo.Reset();
+        if (!draftDirty) ClearSharedDraft();
+    }
 
     internal void DrawGizmo()
     {
@@ -71,7 +111,11 @@ public sealed class BuildWindow : Window
             return;
         }
         gizmo.Draw(plugin.Game, s, out var finishedDrag);
-        if (finishedDrag) plugin.Config.Save();
+        if (finishedDrag)
+        {
+            if (editingShared) draftDirty = true;
+            else plugin.Config.Save();
+        }
     }
 
     public override void Draw()
@@ -84,6 +128,38 @@ public sealed class BuildWindow : Window
 
         var location = plugin.Game.GetLocation();
         var canPlace = location is not null && plugin.Game.CanPlaceHere();
+
+        if (Interlocked.Exchange(ref saveSucceededFlag, 0) != 0)
+        {
+            draftDirty = false;
+            draftConflict = false;
+            if (plugin.Rooms.FindRoom(draftRoomId) is { } updatedRoom)
+                draftBaseRevision = Math.Max(draftBaseRevision, updatedRoom.Revision);
+        }
+        if (Interlocked.Exchange(ref saveConflictFlag, 0) != 0)
+            draftConflict = true;
+
+        var sharedRoom = location is { } syncLoc && canPlace
+            ? plugin.Rooms.EditableSharedRoomFor(syncLoc.Id.ToString())
+            : null;
+
+        if (location is { } activeLoc && sharedRoom is not null)
+        {
+            if (draftRoomId != sharedRoom.Id || draftHouseId != activeLoc.Id)
+                LoadSharedDraft(sharedRoom, activeLoc.Id);
+            else if (sharedRoom.Revision != draftBaseRevision)
+            {
+                if (!draftDirty)
+                    LoadSharedDraft(sharedRoom, activeLoc.Id);
+                else
+                    draftConflict = true;
+            }
+            plugin.Rooms.SuppressedRoomId = draftRoomId;
+        }
+        else if (!draftDirty || sharedRoom is null)
+        {
+            ClearSharedDraft();
+        }
 
         var min = Minimized;
         if (Chrome.WindowHeader("Edit Screens", null, ref min, out var actionsRightX, out var bodyTopY))
@@ -102,7 +178,7 @@ public sealed class BuildWindow : Window
             }
         }
 
-        DrawHeaderActions(actionsRightX, location, canPlace, mineCount);
+        DrawHeaderActions(actionsRightX, location, canPlace, mineCount, sharedRoom);
 
         var pad = Chrome.Pad;
         ImGui.SetCursorPos(new Vector2(pad, bodyTopY));
@@ -120,14 +196,15 @@ public sealed class BuildWindow : Window
             }
             else
             {
-                DrawBody(cfg, loc, canPlace);
+                DrawBody(cfg, loc, canPlace, mineCount, sharedRoom);
             }
         }
         ImGui.EndChild();
     }
 
     private void DrawHeaderActions(
-        float closeLocalX, GameView.HouseLocation? location, bool canPlace, int mineCount)
+        float closeLocalX, GameView.HouseLocation? location, bool canPlace, int mineCount,
+        ServerRoom? sharedRoom)
     {
         var scale = Chrome.Scale;
         var headerH = Chrome.HeaderHeight;
@@ -145,13 +222,16 @@ public sealed class BuildWindow : Window
         var exportX = addX - gap - btnBox;
         var exportY = MathF.Round((headerH - btnBox) * 0.5f);
 
+        var hasExportable = mineCount > 0 || (sharedRoom is not null && draftScreens.Count > 0);
         ImGui.SetCursorPos(new Vector2(exportX, exportY));
         if (Chrome.IconPill("##export", FontAwesomeIcon.Copy, btnBox, Neon.Accent,
-                            disabled: mineCount == 0, subtle: true)
+                            disabled: !hasExportable, subtle: true)
             && location is { } exportLoc)
         {
-            var mine = plugin.Config.Screens.FindAll(s => exportLoc.Matches(s));
-            ImGui.SetClipboardText(plugin.ExportManifest(mine, plugin.DescribeLocation(exportLoc)));
+            var sourceList = mineCount > 0
+                ? plugin.Config.Screens.FindAll(s => exportLoc.Matches(s))
+                : new List<ScreenPlacement>(draftScreens);
+            ImGui.SetClipboardText(plugin.ExportManifest(sourceList, plugin.DescribeLocation(exportLoc)));
             copiedAt = DateTimeOffset.UtcNow;
         }
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
@@ -159,12 +239,13 @@ public sealed class BuildWindow : Window
 
         ImGui.SetCursorPos(new Vector2(addX, addY));
         if (Chrome.NeonButton(addLabel, Neon.Green, primary: true, disabled: !canPlace))
-            PlaceInFrontOfPlayer(location);
+            PlaceInFrontOfPlayer(location, addToShared: sharedRoom is not null && (editingShared || mineCount == 0));
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip(canPlace ? "Place a new screen in front of you" : "No build permission here");
     }
 
-    private void DrawBody(Configuration cfg, GameView.HouseLocation loc, bool canPlace)
+    private void DrawBody(
+        Configuration cfg, GameView.HouseLocation loc, bool canPlace, int mineCount, ServerRoom? sharedRoom)
     {
         ImGui.TextColored(Neon.Dim, plugin.DescribeLocation(loc));
         if (DateTimeOffset.UtcNow - copiedAt < TimeSpan.FromSeconds(2))
@@ -174,47 +255,121 @@ public sealed class BuildWindow : Window
         }
         ImGui.Spacing();
 
-        Chrome.BeginCard();
-        Chrome.SectionLabel("Screens");
-
-        var anyLocal = false;
-        for (var i = 0; i < cfg.Screens.Count; i++)
+        if (sharedRoom is not null && draftRoomId == sharedRoom.Id)
         {
-            var item = cfg.Screens[i];
-            if (!loc.Matches(item)) continue;
-            anyLocal = true;
+            Chrome.BeginCard();
+            Chrome.SectionLabel($"Shared Room: {sharedRoom.Name} (Editor)");
 
-            ImGui.PushID(i);
-            if (ImGui.Selectable($"{item.Name}##sel", selected == i) && selected != i)
+            if (draftConflict)
             {
-                selected = i;
-                gizmo.Reset();
+                Ui.ErrorText("Updated by another editor — reload latest or save to overwrite.");
+                if (Chrome.NeonButton("Reload Latest", Neon.Amber))
+                    LoadSharedDraft(sharedRoom, loc.Id);
+                ImGui.Spacing();
             }
-            ImGui.PopID();
-        }
 
-        if (!anyLocal)
-            ImGui.TextColored(Neon.Dim, "No local screens in this room.");
+            if (draftScreens.Count == 0)
+            {
+                ImGui.TextColored(Neon.Dim, "No screens in this shared room.");
+            }
+            else
+            {
+                for (var i = 0; i < draftScreens.Count; i++)
+                {
+                    var item = draftScreens[i];
+                    ImGui.PushID(10000 + i);
+                    if (ImGui.Selectable($"{item.Name}##shared_sel", editingShared && draftSelected == i)
+                        && (!editingShared || draftSelected != i))
+                    {
+                        editingShared = true;
+                        draftSelected = i;
+                        selected = -1;
+                        gizmo.Reset();
+                    }
+                    ImGui.PopID();
+                }
+            }
 
-        var shared = 0;
-        foreach (var sh in plugin.Rooms.Screens)
-        {
-            if (!loc.Matches(sh)) continue;
-            if (shared++ == 0)
+            ImGui.Spacing();
+            var busy = plugin.Rooms.Busy;
+            if (Chrome.NeonButton("Save to Room", Neon.Green, primary: true, disabled: !draftDirty || busy))
+            {
+                var payload = new List<ManifestScreen>(draftScreens.Count);
+                for (var i = 0; i < draftScreens.Count; i++)
+                    payload.Add(ManifestScreen.From(draftScreens[i], string.Empty));
+                plugin.Rooms.SaveScreens(sharedRoom, payload, (ok, conflict) =>
+                {
+                    if (ok) Interlocked.Exchange(ref saveSucceededFlag, 1);
+                    else if (conflict) Interlocked.Exchange(ref saveConflictFlag, 1);
+                });
+            }
+            if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                ImGui.SetTooltip(draftDirty ? "Save changes directly to this shared room" : "No unsaved changes");
+
+            ImGui.SameLine();
+            if (Chrome.NeonButton("Discard", Neon.Dim, disabled: !draftDirty || busy))
+                LoadSharedDraft(sharedRoom, loc.Id);
+
+            if (plugin.Rooms.LastError is { } roomErr)
             {
                 ImGui.Spacing();
-                ImGui.TextColored(Neon.Dim, "Shared (read-only):");
+                Ui.ErrorText(roomErr);
             }
-            ImGui.TextColored(Neon.Dim, $"  {sh.Name}  ({Ui.Count(sh.Sources.Count, "image")})");
+            else if (plugin.Rooms.Message is { } roomMsg)
+            {
+                ImGui.Spacing();
+                ImGui.TextColored(Neon.Green, roomMsg);
+            }
+
+            Chrome.EndCard();
         }
-        if (shared > 0 && ImGui.IsItemHovered())
-            ImGui.SetTooltip("Published by the room owner.");
 
-        Chrome.EndCard();
-
-        if (selected >= 0 && selected < cfg.Screens.Count && loc.Matches(cfg.Screens[selected]))
+        if (mineCount > 0 || sharedRoom is null)
         {
-            var s = cfg.Screens[selected];
+            Chrome.BeginCard();
+            Chrome.SectionLabel("Screens");
+
+            var anyLocal = false;
+            for (var i = 0; i < cfg.Screens.Count; i++)
+            {
+                var item = cfg.Screens[i];
+                if (!loc.Matches(item)) continue;
+                anyLocal = true;
+
+                ImGui.PushID(i);
+                if (ImGui.Selectable($"{item.Name}##sel", !editingShared && selected == i)
+                    && (editingShared || selected != i))
+                {
+                    editingShared = false;
+                    selected = i;
+                    draftSelected = -1;
+                    gizmo.Reset();
+                }
+                ImGui.PopID();
+            }
+
+            if (!anyLocal)
+                ImGui.TextColored(Neon.Dim, "No local screens in this room.");
+
+            var shared = 0;
+            foreach (var sh in plugin.Rooms.Screens)
+            {
+                if (!loc.Matches(sh)) continue;
+                if (shared++ == 0)
+                {
+                    ImGui.Spacing();
+                    ImGui.TextColored(Neon.Dim, "Shared (read-only):");
+                }
+                ImGui.TextColored(Neon.Dim, $"  {sh.Name}  ({Ui.Count(sh.Sources.Count, "image")})");
+            }
+            if (shared > 0 && ImGui.IsItemHovered())
+                ImGui.SetTooltip("Published by the room owner.");
+
+            Chrome.EndCard();
+        }
+
+        if (SelectedScreen is { } targetScreen && loc.Matches(targetScreen))
+        {
             if (!canPlace)
             {
                 ImGui.TextColored(Neon.Amber, "No build permission here — read-only.");
@@ -222,14 +377,14 @@ public sealed class BuildWindow : Window
                 ImGui.BeginDisabled();
             }
 
-            DrawEditor(s, cfg);
+            DrawEditor(targetScreen, cfg, isSharedDraft: editingShared);
 
             if (!canPlace)
                 ImGui.EndDisabled();
         }
     }
 
-    private void DrawEditor(ScreenPlacement s, Configuration cfg)
+    private void DrawEditor(ScreenPlacement s, Configuration cfg, bool isSharedDraft)
     {
         var dirty = false;
         var scale = Chrome.Scale;
@@ -650,15 +805,28 @@ public sealed class BuildWindow : Window
         var ctrl = ImGui.GetIO().KeyCtrl;
         if (Chrome.NeonButton("Delete Screen", Neon.Red, primary: ctrl, disabled: !ctrl))
         {
-            cfg.Screens.Remove(s);
-            selected = -1;
+            if (isSharedDraft)
+            {
+                draftScreens.Remove(s);
+                PublishDraftSnapshot();
+                draftSelected = -1;
+            }
+            else
+            {
+                cfg.Screens.Remove(s);
+                selected = -1;
+            }
             gizmo.Reset();
             dirty = true;
         }
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip("Hold Ctrl to delete");
 
-        if (dirty) cfg.Save();
+        if (dirty)
+        {
+            if (isSharedDraft) draftDirty = true;
+            else cfg.Save();
+        }
     }
 
     private static bool AxisRow(string id, string label, float value, float step, out float next)
@@ -699,7 +867,7 @@ public sealed class BuildWindow : Window
         return changed;
     }
 
-    private void PlaceInFrontOfPlayer(GameView.HouseLocation? location)
+    private void PlaceInFrontOfPlayer(GameView.HouseLocation? location, bool addToShared)
     {
         var player = Plugin.Objects.LocalPlayer;
         if (player is null || location is null) return;
@@ -707,18 +875,74 @@ public sealed class BuildWindow : Window
         var yaw = player.Rotation;
         var forward = new Vector3(MathF.Sin(yaw), 0f, MathF.Cos(yaw));
 
+        var count = addToShared ? draftScreens.Count : plugin.Config.Screens.Count;
         var screen = new ScreenPlacement
         {
-            Name = $"Screen {plugin.Config.Screens.Count + 1}",
+            Name = $"Screen {count + 1}",
             Position = player.Position + forward * 2.0f + new Vector3(0f, 1.3f, 0f),
             HouseId = location.Value.Id,
         };
         screen.FaceToward(player.Position);
 
-        plugin.Config.Screens.Add(screen);
-        selected = plugin.Config.Screens.Count - 1;
+        if (addToShared)
+        {
+            draftScreens.Add(screen);
+            PublishDraftSnapshot();
+            editingShared = true;
+            draftSelected = draftScreens.Count - 1;
+            selected = -1;
+            draftDirty = true;
+        }
+        else
+        {
+            plugin.Config.Screens.Add(screen);
+            editingShared = false;
+            selected = plugin.Config.Screens.Count - 1;
+            draftSelected = -1;
+            plugin.Config.Save();
+        }
         gizmo.Reset();
-        plugin.Config.Save();
+    }
+
+    private void LoadSharedDraft(ServerRoom room, ulong houseId)
+    {
+        var sameRoom = draftRoomId == room.Id && draftHouseId == houseId;
+        var prevSelected = draftSelected;
+        draftRoomId = room.Id;
+        draftHouseId = houseId;
+        draftBaseRevision = room.Revision;
+        draftScreens.Clear();
+        for (var i = 0; i < room.Screens.Count; i++)
+        {
+            if (room.Screens[i].ToPlacement() is { } clone)
+                draftScreens.Add(clone);
+        }
+        draftSelected = sameRoom && prevSelected >= 0 && prevSelected < draftScreens.Count
+            ? prevSelected
+            : -1;
+        if (editingShared && draftSelected < 0) gizmo.Reset();
+        draftDirty = false;
+        draftConflict = false;
+        PublishDraftSnapshot();
+    }
+
+    private void ClearSharedDraft()
+    {
+        if (draftRoomId.Length == 0 && draftHouseId == 0) return;
+        draftRoomId = string.Empty;
+        draftHouseId = 0;
+        draftBaseRevision = 0;
+        draftScreens.Clear();
+        PublishDraftSnapshot();
+        if (editingShared)
+        {
+            editingShared = false;
+            gizmo.Reset();
+        }
+        draftSelected = -1;
+        draftDirty = false;
+        draftConflict = false;
+        plugin.Rooms.SuppressedRoomId = null;
     }
 
     private static int MatchSurface(ScreenPlacement s)

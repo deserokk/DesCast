@@ -29,6 +29,7 @@ public sealed class PlacementWindow : Window
     private string expanded = string.Empty;
     private string grantBuffer = string.Empty;
     private string confirmDelete = string.Empty;
+    private string evictConfirmId = string.Empty;
 
     private bool sharing;
     private string shareName = string.Empty;
@@ -388,6 +389,10 @@ public sealed class PlacementWindow : Window
                 };
                 pillX = DrawTagIfFits(pillX, pillY, maxPillX, pillGap, visTag);
             }
+            else if (room.CanEdit)
+            {
+                pillX = DrawTagIfFits(pillX, pillY, maxPillX, pillGap, "Editor");
+            }
 
             if (paused)
                 DrawTagIfFits(pillX, pillY, maxPillX, pillGap, "Paused");
@@ -472,19 +477,23 @@ public sealed class PlacementWindow : Window
         if (ImGui.Combo("##who", ref current, VisibilityLabels, VisibilityLabels.Length))
             rooms.Replace(room, visibility: VisibilityValues[current]);
 
-        if (room.Visibility == RoomVisibility.Whitelist)
+        if (room.Visibility is RoomVisibility.Whitelist or RoomVisibility.Public)
         {
+            var isPublic = room.Visibility == RoomVisibility.Public;
             ImGui.Spacing();
+            Chrome.SectionLabel(isPublic ? "Editors (can modify screens)" : "Whitelist & Editors");
 
             if (room.Grants.Count == 0)
-                ImGui.TextDisabled("No one added yet.");
+                ImGui.TextDisabled(isPublic ? "No editors added yet." : "No one added yet.");
 
             var smallBox = MathF.Round(24f * Chrome.Scale);
+            var roleW = MathF.Round(56f * Chrome.Scale);
             var uidGap = 6f * Chrome.Scale;
-            var uidLabelW = MathF.Max(60f, innerW - smallBox - uidGap);
+            var uidLabelW = MathF.Max(60f, innerW - roleW - smallBox - uidGap * 2f);
 
             foreach (var uid in room.Grants)
             {
+                var isEditor = room.IsEditor(uid);
                 ImGui.PushID(uid);
 
                 if (renaming == uid)
@@ -508,6 +517,13 @@ public sealed class PlacementWindow : Window
                             itemMin.Y + (smallBox - ImGui.GetTextLineHeight()) * 0.5f),
                         Neon.U(Neon.Body), fitted);
 
+                    ImGui.SetCursorScreenPos(new Vector2(rowOrigin.X + innerW - smallBox - uidGap - roleW, rowOrigin.Y));
+                    if (Chrome.NeonButton(isEditor ? "Editor##role" : "Viewer##role",
+                            isEditor ? Neon.Green : Neon.Dim, width: roleW, disabled: rooms.Busy))
+                        rooms.Grant(room.Id, uid, editor: !isEditor);
+                    if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                        ImGui.SetTooltip(isEditor ? "Click to demote to Viewer" : "Click to promote to Editor");
+
                     ImGui.SetCursorScreenPos(new Vector2(rowOrigin.X + innerW - smallBox, rowOrigin.Y));
                     if (Chrome.IconPill("##revoke", FontAwesomeIcon.Times, smallBox, Neon.Red))
                         rooms.Revoke(room.Id, uid);
@@ -520,20 +536,75 @@ public sealed class PlacementWindow : Window
             ImGui.Spacing();
             var addBox = MathF.Round(ImGui.GetFrameHeight());
             ImGui.SetNextItemWidth(MathF.Max(80f, innerW - addBox - uidGap));
-            var add = ImGui.InputTextWithHint("##grant", "User ID", ref grantBuffer, 32,
-                ImGuiInputTextFlags.EnterReturnsTrue);
+            var add = ImGui.InputTextWithHint("##grant", isPublic ? "Add Editor ID" : "User ID",
+                ref grantBuffer, 32, ImGuiInputTextFlags.EnterReturnsTrue);
             if (ImGui.IsItemHovered())
                 ImGui.SetTooltip("8-character DesCast ID (must have connected at least once).");
 
             ImGui.SameLine(0f, uidGap);
             if (Chrome.IconPill("##addgrant", FontAwesomeIcon.Plus, addBox, Neon.Green))
                 add = true;
-            if (ImGui.IsItemHovered()) ImGui.SetTooltip("Grant access");
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip(isPublic ? "Grant editor access" : "Grant access");
 
             if (add)
             {
-                if (grantBuffer.Trim().Length > 0) rooms.Grant(room.Id, grantBuffer);
+                if (grantBuffer.Trim().Length > 0)
+                    rooms.Grant(room.Id, grantBuffer, editor: isPublic);
                 grantBuffer = string.Empty;
+            }
+        }
+
+        if (room.IsLandlord)
+        {
+            ImGui.Spacing();
+            Chrome.Rule(ImGui.GetCursorScreenPos(), innerW);
+            ImGui.Dummy(new Vector2(0f, 6f * Chrome.Scale));
+            Chrome.SectionLabel("FC Chambers");
+
+            if (Chrome.NeonButton("Check Chambers", Neon.Accent, disabled: rooms.Busy))
+            {
+                evictConfirmId = string.Empty;
+                rooms.FetchChambers(room.Id);
+            }
+            if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                ImGui.SetTooltip("List DesCast rooms registered inside child FC chambers of this estate");
+
+            if (rooms.ChambersFor(room.Id) is { } chambers)
+            {
+                ImGui.Spacing();
+                if (chambers.Count == 0)
+                {
+                    ImGui.TextDisabled("No registered FC chambers found on this plot.");
+                }
+                else
+                {
+                    foreach (var c in chambers)
+                    {
+                        ImGui.PushID($"chm_{c.Id}");
+                        var chmLabel = c.Name.Length > 0 ? c.Name : "Unnamed";
+                        ImGui.TextUnformatted($"Room {c.RoomNumber} — {chmLabel} ({Ui.Count(c.ScreenCount, "screen")})");
+                        if (evictConfirmId == c.Id)
+                        {
+                            Ui.ErrorText($"Permanently delete Room {c.RoomNumber}'s DesCast room?");
+                            if (Chrome.NeonButton("Confirm Evict", Neon.Red, primary: true, disabled: rooms.Busy))
+                            {
+                                rooms.EvictChamber(room.Id, c.Id);
+                                evictConfirmId = string.Empty;
+                            }
+                            ImGui.SameLine();
+                            if (Chrome.NeonButton("Cancel##evict_cancel", Neon.Dim))
+                                evictConfirmId = string.Empty;
+                        }
+                        else
+                        {
+                            ImGui.SameLine();
+                            if (Chrome.NeonButton("Evict", Neon.Red, disabled: rooms.Busy))
+                                evictConfirmId = c.Id;
+                        }
+                        ImGui.PopID();
+                    }
+                }
             }
         }
 
@@ -560,6 +631,7 @@ public sealed class PlacementWindow : Window
         var rooms = plugin.Rooms;
         var houseId = location.Id.ToString();
         var existing = rooms.MyRoomIdFor(houseId);
+        var sharedEditable = existing is null ? rooms.EditableSharedRoomFor(houseId) : null;
         var count = CountScreensIn(location);
 
         ImGui.Spacing();
@@ -572,6 +644,10 @@ public sealed class PlacementWindow : Window
                 rooms.ForgetMyRoomId(houseId);
             if (ImGui.IsItemHovered())
                 ImGui.SetTooltip("Unlinks the missing room so you can publish a new one.");
+        }
+        else if (sharedEditable is not null && count == 0)
+        {
+            ImGui.TextWrapped($"You are an Editor on \"{sharedEditable.Name}\" — use Edit Screens to update it.");
         }
         else if (count == 0)
         {

@@ -513,6 +513,17 @@ public sealed class Plugin : IDalamudPlugin
             if (s.Enabled && (!poweredOnly || s.Powered) && location.Matches(s))
                 into.Add(s);
         }
+
+        if (buildWindow.ActiveSharedDraftHouseId == location.Id)
+        {
+            var draft = buildWindow.ActiveSharedDraftScreens;
+            for (var i = 0; i < draft.Count; i++)
+            {
+                var s = draft[i];
+                if (s.Enabled && (!poweredOnly || s.Powered) && location.Matches(s))
+                    into.Add(s);
+            }
+        }
     }
 
     internal int DeviceCountHere(GameView.HouseLocation location)
@@ -532,6 +543,16 @@ public sealed class Plugin : IDalamudPlugin
             if (s.Enabled && location.Matches(s)) count++;
         }
 
+        if (buildWindow.ActiveSharedDraftHouseId == location.Id)
+        {
+            var draft = buildWindow.ActiveSharedDraftScreens;
+            for (var i = 0; i < draft.Count; i++)
+            {
+                var s = draft[i];
+                if (s.Enabled && location.Matches(s)) count++;
+            }
+        }
+
         return count;
     }
 
@@ -543,6 +564,12 @@ public sealed class Plugin : IDalamudPlugin
         var shared = Rooms.Screens;
         for (var i = 0; i < shared.Count; i++)
             if (shared[i].Enabled && location.Matches(shared[i])) return true;
+        if (buildWindow.ActiveSharedDraftHouseId == location.Id)
+        {
+            var draft = buildWindow.ActiveSharedDraftScreens;
+            for (var i = 0; i < draft.Count; i++)
+                if (draft[i].Enabled && location.Matches(draft[i])) return true;
+        }
         return false;
     }
 
@@ -703,6 +730,11 @@ public sealed class Plugin : IDalamudPlugin
         {
 
             Log.Debug($"[relay] {ev.Type} #{ev.Id} stamped {ev.RelayStampMs}");
+            if (ev.Type == "room_updated")
+            {
+                Rooms.RefreshNow();
+                continue;
+            }
             Cast.Handle(ev);
         }
 
@@ -741,17 +773,23 @@ public sealed class Plugin : IDalamudPlugin
 
     private string? RoomFollowedHere(string houseId)
     {
-        string? first = null;
+        string? bestId = null;
+        var bestTier = -1;
 
         foreach (var room in Rooms.Rooms)
         {
             if (room.HouseId != houseId) continue;
             if (Config.IsPaused(room.Id)) continue;
             if (room.Mine) return room.Id;
-            first ??= room.Id;
+            var tier = RoomService.TierOf(room);
+            if (tier > bestTier)
+            {
+                bestTier = tier;
+                bestId = room.Id;
+            }
         }
 
-        return first;
+        return bestId;
     }
 
     private void DropCastContent(string source)
@@ -902,6 +940,7 @@ public sealed class Plugin : IDalamudPlugin
         }
 
         var location = Game.GetLocation();
+        buildWindow.SyncDraftHouse(location?.Id ?? 0);
         if (location is null)
         {
             FrameCost.Mark(FrameCost.Slot.Location);
