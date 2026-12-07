@@ -144,6 +144,8 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
 
     private int appliedVolume = -1;
 
+    private bool volumeSyncedPlaying;
+
     private Equalizer? eq;
 
     private float[]? bandHz;
@@ -525,7 +527,8 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
                 error ??= "VLC could not play it";
             };
 
-            player.Volume = Math.Clamp(volumePercent, 0, MaxVolume);
+            player.Mute = false;
+            player.Volume = Math.Clamp(volumePercent, 0, BaselineVolume);
 
             InstallEqualizer(player);
 
@@ -927,6 +930,8 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
                 p.Media = next;
                 media = next;
                 openedComplete = !System.IO.File.Exists(path + ".incomplete");
+                appliedVolume = -1;
+                volumeSyncedPlaying = false;
                 p.Play();
                 try { old?.Dispose(); } catch { }
             }
@@ -958,8 +963,6 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
     private const float AmpEpsilonDb = 0.25f;
 
     private const int BaselineVolume = 100;
-
-    private const int MaxVolume = 160;
 
     private const float MuteGain = 1e-3f;
 
@@ -1044,38 +1047,57 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
             var roomDb = spatialGain <= 1e-5f ? -120f : 20f * MathF.Log10(spatialGain);
 
             var userGain = aimUserGain;
-            var baseline = userGain <= MuteGain
-                ? 0
-                : Math.Clamp((int)MathF.Ceiling(BaselineVolume * MathF.Cbrt(userGain)), 1, MaxVolume);
+            var userDb = userGain <= MuteGain ? -120f : 20f * MathF.Log10(userGain);
 
-            var userRemainderDb = baseline <= 0
-                ? 0f
-                : 20f * MathF.Log10(userGain)
-                  - 60f * MathF.Log10(baseline / (float)BaselineVolume);
+            int baseline;
+            float userEqDb;
+            if (userGain <= MuteGain)
+            {
+                baseline = 0;
+                userEqDb = 0f;
+            }
+            else if (userDb >= 0f)
+            {
 
-            var db = roomDb + userRemainderDb + appliedTrimDb;
+                baseline = BaselineVolume;
+                userEqDb = userDb;
+            }
+            else
+            {
+                baseline = Math.Clamp(
+                    (int)MathF.Ceiling(BaselineVolume * MathF.Pow(10f, userDb / 60f)),
+                    1, BaselineVolume);
+                userEqDb = userDb - 60f * MathF.Log10(baseline / (float)BaselineVolume);
+            }
+
+            var db = roomDb + userEqDb + appliedTrimDb;
 
             var preampDb = eqInstalled
                 ? Math.Clamp(db + EqualizerUnityPreampDb, PreampFloorDb + EqualizerUnityPreampDb, 20f)
                 : 0f;
 
             var carriedDb = eqInstalled ? preampDb - EqualizerUnityPreampDb : 0f;
-            var residualDb = db - carriedDb;
+            var extraBoostDb = eqInstalled && db > carriedDb
+                ? Math.Clamp(db - carriedDb, 0f, 12f)
+                : 0f;
+            var residualDb = db - carriedDb - extraBoostDb;
 
             var volume = baseline <= 0
                 ? 0
                 : residualDb >= -0.01f
                     ? baseline
-                    : Math.Clamp((int)MathF.Round(baseline * MathF.Pow(10f, residualDb / 60f)), 0, MaxVolume);
+                    : Math.Clamp((int)MathF.Round(baseline * MathF.Pow(10f, residualDb / 60f)), 0, BaselineVolume);
 
-            if (volume != appliedVolume)
+            var needSync = !volumeSyncedPlaying && p.State == VLCState.Playing;
+            if (volume != appliedVolume || needSync)
             {
                 appliedVolume = volume;
+                if (needSync) volumeSyncedPlaying = true;
                 p.Volume = volume;
                 volumeWrites++;
             }
 
-            ApplyEqualizer(p, preampDb);
+            ApplyEqualizer(p, preampDb, extraBoostDb);
 
             if (traceTaken < TraceSamples)
             {
@@ -1088,7 +1110,7 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
                     var traceDb = spatialGain <= 1e-5f ? -120f : 20f * MathF.Log10(spatialGain);
                     log($"vlc trace +{sinceMs:0} ms: gain {spatialGain:0.0000} ({traceDb:0.00} dB)"
                         + $", muffle {spatialMuffle:0.000}, preamp {appliedPreampDb:0.00} dB abs"
-                        + $" ({appliedPreampDb - EqualizerUnityPreampDb:0.00} rel)"
+                        + $" ({appliedPreampDb - EqualizerUnityPreampDb:0.00} rel), +boost {extraBoostDb:0.00} dB"
                         + $", Volume {appliedVolume}, baseline {baseline}"
                         + $", trim {appliedTrimDb:0.00}/{loudnessTrimDb:0.00} dB"
                         + $", eq {(eqInstalled ? "in" : "OUT")}, primed {spatialPrimed}");
@@ -1145,9 +1167,8 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
         }
     }
 
-    private void ApplyEqualizer(MediaPlayer p, float preampDb)
+    private void ApplyEqualizer(MediaPlayer p, float preampDb, float extraBoostDb)
     {
-
         if (!eqInstalled || eq is null || bandHz is null || appliedAmps is null) return;
 
         var changed = false;
@@ -1161,7 +1182,7 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
 
         for (var i = 0; i < bandHz.Length; i++)
         {
-            var want = BandCutDb(bandHz[i], spatialMuffle, spatialDull);
+            var want = Math.Clamp(BandCutDb(bandHz[i], spatialMuffle, spatialDull) + extraBoostDb, -20f, 20f);
             if (MathF.Abs(want - appliedAmps[i]) < AmpEpsilonDb) continue;
             appliedAmps[i] = want;
             eq.SetAmp(want, (uint)i);
@@ -1210,8 +1231,6 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
             if (player is { } p)
             {
                 p.Mute = true;
-                p.Volume = 0;
-                appliedVolume = 0;
             }
         }
         catch { }

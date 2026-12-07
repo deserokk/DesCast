@@ -171,7 +171,9 @@ internal static class VolumeControl
     }
 
     private static float TargetDb(int percent)
-        => percent <= 0 ? MuteDb : 10f * MathF.Log2(percent / 50f);
+        => percent <= 0 ? MuteDb
+         : percent <= 50 ? 10f * MathF.Log2(percent / 50f)
+         : 14f * MathF.Log2(percent / 50f);
 
     private static float Amplitude(float db) => MathF.Pow(10f, db / 20f);
 

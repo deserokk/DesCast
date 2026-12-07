@@ -69,7 +69,7 @@ public sealed class CastSync
     public const int DriftCheckMinMs = 10_000;
     public const int DriftCheckMaxMs = 15_000;
 
-    public const int DriftSeekMs = 1000;
+    public const int DriftSeekMs = 2500;
 
     public const int LateStartSeekMs = 60;
 
@@ -150,6 +150,9 @@ public sealed class CastSync
     public long LastLatenessMs { get; private set; }
 
     public long LastDriftMs { get; private set; }
+
+    private long seekBiasMs;
+    private bool awaitKeyframeSettle;
 
     public CastState? Current => state;
 
@@ -627,6 +630,7 @@ public sealed class CastSync
 
         var moved = state is null || !SameSource(state.Source, src);
         var previous = state?.Source;
+        if (moved) { seekBiasMs = 0; awaitKeyframeSettle = false; }
         Adopt(next);
         State = Phase.Loading;
 
@@ -699,6 +703,7 @@ public sealed class CastSync
 
         var moved = state is null || !SameSource(state.Source, src);
         var previous = state?.Source;
+        if (moved) { seekBiasMs = 0; awaitKeyframeSettle = false; }
         Adopt(next);
         if (moved && previous is { Length: > 0 }) dropContent?.Invoke(previous);
         else if (!moved && heldPlayer is { Finished: true })
@@ -733,6 +738,17 @@ public sealed class CastSync
             State = moved || heldPlayer is null ? Phase.Loading : Phase.Waiting;
             LastLatenessMs = 0;
             log($"cast: release {seq} in {t - now}ms; holding at {Wrap(t - epoch, next.TotalMs)}ms");
+        }
+
+        if (next.PendingPosMs > 0)
+        {
+            seekBiasMs = 0;
+            awaitKeyframeSettle = true;
+        }
+        else
+        {
+            seekBiasMs = 0;
+            awaitKeyframeSettle = false;
         }
 
         ScheduleDriftCheck(now);
@@ -811,6 +827,8 @@ public sealed class CastSync
         State = Phase.Idle;
         heldPlayer = null;
         barrierSeq = null;
+        seekBiasMs = 0;
+        awaitKeyframeSettle = false;
         roster.Clear();
 
         queued = null;
@@ -1050,19 +1068,34 @@ public sealed class CastSync
 
         var expected = Wrap(now - s.EpochMs, s.TotalMs);
 
-        var err = ScheduleError(actual, expected, s.TotalMs);
+        if (awaitKeyframeSettle)
+        {
+            awaitKeyframeSettle = false;
+            var rawErr = ScheduleError(actual, expected, s.TotalMs);
+            if (rawErr < -500 && rawErr >= -12_000)
+            {
+                seekBiasMs = rawErr;
+                LastDriftMs = 0;
+                log($"cast: absorbed {seekBiasMs}ms keyframe snap after seek (at {actual}ms vs clock {expected}ms)");
+                return;
+            }
+        }
+
+        var target = Wrap(expected + seekBiasMs, s.TotalMs);
+        var err = ScheduleError(actual, target, s.TotalMs);
         LastDriftMs = err;
 
-        log($"cast: drift check expected={expected}ms reported={actual}ms err={err:+#;-#;0}ms "
+        log($"cast: drift check expected={target}ms reported={actual}ms err={err:+#;-#;0}ms "
             + $"(reporting quantum is {PositionQuantumMs}ms, so anything under that is noise)");
 
         if (Math.Abs(err) < DriftSeekMs) return;
 
-        if (player.SeekSeconds(expected / 1000.0))
+        if (player.SeekSeconds(target / 1000.0))
         {
             Seeks++;
+            awaitKeyframeSettle = true;
             log($"cast: {err:+#;-#;0}ms out, which is past {DriftSeekMs}ms - seeked to "
-                + $"{expected}ms. A seek is visible; being this far out is more so");
+                + $"{target}ms. A seek is visible; being this far out is more so");
         }
     }
 
@@ -1070,17 +1103,18 @@ public sealed class CastSync
     {
         if (player.Finished || s.HeldAtMs is not null || State != Phase.Running) return;
 
-        var expected = Wrap(relay.NowMs() - s.EpochMs, s.TotalMs);
+        var target = Wrap(Wrap(relay.NowMs() - s.EpochMs, s.TotalMs) + seekBiasMs, s.TotalMs);
         var actual = (long)(player.PresentedSeconds * 1000.0);
         if (actual <= 0) return;
-        var err = ScheduleError(actual, expected, s.TotalMs);
+        var err = ScheduleError(actual, target, s.TotalMs);
         if (Math.Abs(err) < DriftSeekMs) return;
 
-        if (player.SeekSeconds(expected / 1000.0))
+        if (player.SeekSeconds(target / 1000.0))
         {
             Seeks++;
+            awaitKeyframeSettle = true;
             log($"cast: back in the room {err:+#;-#;0}ms out of step with the schedule; "
-                + $"seeked to {expected}ms");
+                + $"seeked to {target}ms");
         }
     }
 
