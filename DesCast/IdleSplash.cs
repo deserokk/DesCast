@@ -91,6 +91,131 @@ internal static class IdleSplash
         return px;
     }
 
+    private static readonly Vector3[] DvdColors =
+    {
+        new(0.05f, 0.85f, 1.00f),
+        new(1.00f, 0.22f, 0.72f),
+        new(0.38f, 0.96f, 0.28f),
+        new(1.00f, 0.78f, 0.12f),
+        new(1.00f, 0.30f, 0.25f),
+        new(0.70f, 0.42f, 1.00f),
+        new(0.25f, 0.58f, 1.00f),
+    };
+
+    internal static byte[] RenderDvdLogo(out int width, out int height)
+    {
+        const int w = 256;
+        const int h = 128;
+        width = w;
+        height = h;
+        var cov = new float[w * h];
+
+        const float y0 = 14f;
+        const float gh = 54f;
+        const float slant = 14f;
+        const float stroke = 10.5f;
+
+        void StrokeItalic(Vector2[] path, float x0, float gw)
+        {
+            var sheared = new Vector2[path.Length];
+            for (var i = 0; i < path.Length; i++)
+            {
+                var p = path[i];
+                sheared[i] = new Vector2(
+                    (x0 + p.X * gw + (1f - p.Y) * slant) / w,
+                    (y0 + p.Y * gh) / h);
+            }
+            StrokePath(cov, w, h, sheared, 0f, 0f, w, h, stroke);
+        }
+
+        var dOuter = Ellipse(0.46f, 0.50f, 0.44f, 0.45f, 90f, -90f, 18);
+        var dStroke = new Vector2[dOuter.Length + 3];
+        dStroke[0] = new Vector2(0.06f, 0.95f);
+        dStroke[1] = new Vector2(0.06f, 0.05f);
+        Array.Copy(dOuter, 0, dStroke, 2, dOuter.Length);
+        dStroke[^1] = new Vector2(0.06f, 0.95f);
+
+        StrokeItalic(dStroke, 26f, 54f);
+        StrokeItalic(new[] { new Vector2(0.06f, 0.05f), new Vector2(0.48f, 0.95f), new Vector2(0.92f, 0.05f) }, 90f, 58f);
+        StrokeItalic(dStroke, 160f, 54f);
+
+        FillEllipseMask(cov, w, h, 124f, 96f, 98f, 17f, subtract: false);
+        FillEllipseMask(cov, w, h, 124f, 96f, 22f, 5.5f, subtract: true);
+
+        var px = new byte[w * h * 4];
+        for (var i = 0; i < cov.Length; i++)
+        {
+            var a = (byte)MathF.Round(Math.Clamp(cov[i], 0f, 1f) * 255f);
+            var o = i * 4;
+            px[o] = 255;
+            px[o + 1] = 255;
+            px[o + 2] = 255;
+            px[o + 3] = a;
+        }
+        return px;
+    }
+
+    internal static (Vector2 UvScale, Vector2 UvOffset, Vector3 Color) ComputeDvdBounce(
+        DateTimeOffset now, float panelAspect)
+    {
+        const float logoAspect = 2.0f;
+        var aspect = panelAspect > 0.05f && panelAspect < 50f ? panelAspect : 16f / 9f;
+
+        var logoH = MathF.Min(0.22f, 0.65f * aspect / logoAspect);
+        var logoW = logoH * logoAspect / aspect;
+        var hw = logoW * 0.5f;
+        var hh = logoH * 0.5f;
+
+        var spanX = MathF.Max(0.001f, 1f - logoW);
+        var spanY = MathF.Max(0.001f, 1f - logoH);
+
+        const double speed = 0.20;
+        var vx = speed / aspect;
+        var vy = speed;
+
+        var t = now.ToUnixTimeMilliseconds() / 1000.0;
+        var tx = t * vx / spanX;
+        var ty = t * vy / spanY;
+
+        var bx = (long)Math.Floor(tx);
+        var by = (long)Math.Floor(ty);
+        var fx = (float)(tx - bx);
+        var fy = (float)(ty - by);
+
+        var cx = hw + spanX * ((bx & 1) == 0 ? fx : 1f - fx);
+        var cy = hh + spanY * ((by & 1) == 0 ? fy : 1f - fy);
+
+        var idx = (int)((bx + by) % DvdColors.Length);
+        if (idx < 0) idx += DvdColors.Length;
+
+        return (new Vector2(1f / logoW, 1f / logoH), new Vector2(cx - 0.5f, cy - 0.5f), DvdColors[idx]);
+    }
+
+    private static void FillEllipseMask(
+        float[] cov, int w, int h, float cx, float cy, float rx, float ry, bool subtract)
+    {
+        var pad = Feather + 2f;
+        var minX = Math.Max(0, (int)MathF.Floor(cx - rx - pad));
+        var maxX = Math.Min(w - 1, (int)MathF.Ceiling(cx + rx + pad));
+        var minY = Math.Max(0, (int)MathF.Floor(cy - ry - pad));
+        var maxY = Math.Min(h - 1, (int)MathF.Ceiling(cy + ry + pad));
+
+        for (var py = minY; py <= maxY; py++)
+        for (var px = minX; px <= maxX; px++)
+        {
+            var nx = (px + 0.5f - cx) / rx;
+            var ny = (py + 0.5f - cy) / ry;
+            var d = MathF.Sqrt(nx * nx + ny * ny);
+            var grad = MathF.Sqrt((nx / rx) * (nx / rx) + (ny / ry) * (ny / ry));
+            var sd = grad < 1e-6f ? -MathF.Min(rx, ry) : d * (d - 1f) / grad;
+            var alpha = Math.Clamp((Feather * 0.5f - sd) / Feather, 0f, 1f);
+            if (alpha <= 0f) continue;
+
+            var idx = py * w + px;
+            cov[idx] = subtract ? MathF.Min(cov[idx], 1f - alpha) : MathF.Max(cov[idx], alpha);
+        }
+    }
+
     private static void DrawGlyph(
         float[] cov, int w, int h, float x, float y, float gw, float gh, float stroke)
     {

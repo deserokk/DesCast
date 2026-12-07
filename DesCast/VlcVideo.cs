@@ -525,7 +525,7 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
                 error ??= "VLC could not play it";
             };
 
-            player.Volume = Math.Clamp(volumePercent, 0, 100);
+            player.Volume = Math.Clamp(volumePercent, 0, MaxVolume);
 
             InstallEqualizer(player);
 
@@ -959,6 +959,8 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
 
     private const int BaselineVolume = 100;
 
+    private const int MaxVolume = 160;
+
     private const float MuteGain = 1e-3f;
 
     private const float EqualizerUnityPreampDb = 12.041f;
@@ -1044,12 +1046,12 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
             var userGain = aimUserGain;
             var baseline = userGain <= MuteGain
                 ? 0
-                : Math.Clamp((int)MathF.Ceiling(BaselineVolume * userGain), 1, BaselineVolume);
+                : Math.Clamp((int)MathF.Ceiling(BaselineVolume * MathF.Cbrt(userGain)), 1, MaxVolume);
 
             var userRemainderDb = baseline <= 0
                 ? 0f
                 : 20f * MathF.Log10(userGain)
-                  - 20f * MathF.Log10(baseline / (float)BaselineVolume);
+                  - 60f * MathF.Log10(baseline / (float)BaselineVolume);
 
             var db = roomDb + userRemainderDb + appliedTrimDb;
 
@@ -1064,7 +1066,7 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
                 ? 0
                 : residualDb >= -0.01f
                     ? baseline
-                    : (int)MathF.Round(baseline * MathF.Pow(10f, residualDb / 20f));
+                    : Math.Clamp((int)MathF.Round(baseline * MathF.Pow(10f, residualDb / 60f)), 0, MaxVolume);
 
             if (volume != appliedVolume)
             {

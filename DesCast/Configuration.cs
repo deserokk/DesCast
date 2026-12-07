@@ -30,9 +30,13 @@ public class Configuration : IPluginConfiguration
 
     public bool AvoidGameUi { get; set; } = true;
 
+    public bool DvdIdleScreen { get; set; } = false;
+
     public int MaxImageEdge { get; set; } = ImageDecode.DefaultMaxEdge;
 
-    public int VolumePercent { get; set; } = 100;
+    public int VolumePercent { get; set; } = 65;
+
+    public int VolumeCurveVersion { get; set; }
 
     public Dictionary<string, int> ScreenVolume { get; set; } = new();
 

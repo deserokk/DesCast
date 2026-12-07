@@ -246,55 +246,72 @@ float4 PSMain(VSOut i) : SV_Target
         return side;
     }
 
-    float2 uv = float2(u * 0.5 + 0.5, 0.5 - v * 0.5);
+    float2 baseUv = float2(u * 0.5 + 0.5, 0.5 - v * 0.5);
+    float4 c;
+    bool hasPicture = true;
 
-    // Fit the picture to a panel of a different shape. The scale is worked out on the CPU
-    // from the two aspect ratios: below 1 crops (fill), above 1 insets (letterbox), 1 is
-    // an untouched stretch.
-    uv = (uv - 0.5) * Uv.xy + 0.5;
-
-    // Letterboxing leaves real emptiness unless solid black screen backing is requested.
-    bool outside = (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0);
-    // Grade.w: 0 = no clip, 1 = transparent letterbox (discard), 2 = solid black screen backing.
-    if (Grade.w > 0.5 && Grade.w < 1.5 && outside) discard;
-
-    float4 c = (Grade.w >= 1.5 && outside)
-        ? float4(0.0, 0.0, 0.0, 1.0)
-        : Content.SampleLevel(LinearClamp, uv, 0);
-
-    bool hasPicture = !(Grade.w >= 1.5 && outside);
-
-    // Blend into the next slide. Both are resident already so it costs one extra lookup.
-    // Progress comes off the wall clock, so everyone in the room crosses over together.
-    float progress = Change.x;
-    if (progress > 0.0)
+    if (Grade.w >= 2.5)
     {
-        // The incoming picture gets its own fit, since an album's images are rarely all
-        // the same shape.
-        float2 nuv = (float2(u * 0.5 + 0.5, 0.5 - v * 0.5) - 0.5) * Change.zw + 0.5;
-        bool nOutside = (nuv.x < 0.0 || nuv.x > 1.0 || nuv.y < 0.0 || nuv.y > 1.0);
-        float4 nx = (Grade.w >= 1.5 && nOutside)
+        // Screensaver mode: charcoal vignette backing (distinct from flat black off state)
+        // with a bouncing logo texture tinted by Tint.rgb.
+        float vigR = min(1.0, length(float2(u, v)) * 0.78);
+        float3 bg = float3(0.065, 0.070, 0.082) * (1.0 - 0.45 * vigR * vigR);
+        float2 luv = (baseUv - (float2(0.5, 0.5) + Flags2.zw)) * Uv.xy + 0.5;
+        bool insideLogo = (luv.x >= 0.0 && luv.x <= 1.0 && luv.y >= 0.0 && luv.y <= 1.0);
+        float logoA = insideLogo ? Content.SampleLevel(LinearClamp, luv, 0).a : 0.0;
+        c = float4(lerp(bg, Tint.rgb, logoA), 1.0);
+        hasPicture = false;
+    }
+    else
+    {
+        // Fit the picture to a panel of a different shape. The scale is worked out on the CPU
+        // from the two aspect ratios: below 1 crops (fill), above 1 insets (letterbox), 1 is
+        // an untouched stretch.
+        float2 uv = (baseUv - 0.5) * Uv.xy + 0.5;
+
+        // Letterboxing leaves real emptiness unless solid black screen backing is requested.
+        bool outside = (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0);
+        // Grade.w: 0 = no clip, 1 = transparent letterbox (discard), 2 = solid black screen backing.
+        if (Grade.w > 0.5 && Grade.w < 1.5 && outside) discard;
+
+        c = (Grade.w >= 1.5 && outside)
             ? float4(0.0, 0.0, 0.0, 1.0)
-            : NextContent.SampleLevel(LinearClamp, nuv, 0);
+            : Content.SampleLevel(LinearClamp, uv, 0);
 
-        int mode = (int)Change.y;
-        float mix = progress;
+        hasPicture = !(Grade.w >= 1.5 && outside);
 
-        if (mode >= 2)
+        // Blend into the next slide. Both are resident already so it costs one extra lookup.
+        // Progress comes off the wall clock, so everyone in the room crosses over together.
+        float progress = Change.x;
+        if (progress > 0.0)
         {
-            // Wipes use a moving edge instead of a global fade. The soft band stops it
-            // looking like a hard line sweeping across.
-            float along = (mode == 2) ? (0.5 - v * 0.5)      // down
-                        : (mode == 3) ? (0.5 + v * 0.5)      // up
-                        : (mode == 4) ? (u * 0.5 + 0.5)      // right
-                                      : (0.5 - u * 0.5);     // left
+            // The incoming picture gets its own fit, since an album's images are rarely all
+            // the same shape.
+            float2 nuv = (baseUv - 0.5) * Change.zw + 0.5;
+            bool nOutside = (nuv.x < 0.0 || nuv.x > 1.0 || nuv.y < 0.0 || nuv.y > 1.0);
+            float4 nx = (Grade.w >= 1.5 && nOutside)
+                ? float4(0.0, 0.0, 0.0, 1.0)
+                : NextContent.SampleLevel(LinearClamp, nuv, 0);
 
-            float edge = progress * 1.2 - 0.1;
-            mix = smoothstep(edge - 0.08, edge + 0.08, 1.0 - along);
+            int mode = (int)Change.y;
+            float mix = progress;
+
+            if (mode >= 2)
+            {
+                // Wipes use a moving edge instead of a global fade. The soft band stops it
+                // looking like a hard line sweeping across.
+                float along = (mode == 2) ? (0.5 - v * 0.5)      // down
+                            : (mode == 3) ? (0.5 + v * 0.5)      // up
+                            : (mode == 4) ? (u * 0.5 + 0.5)      // right
+                                          : (0.5 - u * 0.5);     // left
+
+                float edge = progress * 1.2 - 0.1;
+                mix = smoothstep(edge - 0.08, edge + 0.08, 1.0 - along);
+            }
+
+            c = lerp(c, nx, saturate(mix));
+            hasPicture = hasPicture || !(Grade.w >= 1.5 && nOutside);
         }
-
-        c = lerp(c, nx, saturate(mix));
-        hasPicture = hasPicture || !(Grade.w >= 1.5 && nOutside);
     }
 
     if (hasPicture)
@@ -569,7 +586,9 @@ float4 PSMain(VSOut i) : SV_Target
         float ChangeProgress,
         int ChangeMode,
         Vector4 Osd = default,
-        bool BlackBacking = false);
+        bool BlackBacking = false,
+        Vector2 UvOffset = default,
+        bool Screensaver = false);
 
     public bool Render(
         int width, int height,
@@ -639,12 +658,12 @@ float4 PSMain(VSOut i) : SV_Target
                         disableOcclusion ? 1f : 0f,
                         game.RenderWidth > 0 ? game.RenderWidth : width,
                         game.RenderHeight > 0 ? game.RenderHeight : height),
-                    Flags2 = new Vector4(uiRectCount, MathF.Max(panel.Brightness, 0f), 0f, 0f),
+                    Flags2 = new Vector4(uiRectCount, MathF.Max(panel.Brightness, 0f), panel.UvOffset.X, panel.UvOffset.Y),
                     Grade = new Vector4(
                         MathF.Max(panel.Contrast, 0f),
                         MathF.Max(panel.Saturation, 0f),
                         Math.Clamp(panel.EdgeSoftness, 0f, 0.5f),
-                        panel.ClipOutside ? (panel.BlackBacking ? 2f : 1f) : 0f),
+                        panel.Screensaver ? 3f : (panel.ClipOutside ? (panel.BlackBacking ? 2f : 1f) : 0f)),
                     Tint = new Vector4(panel.Tint, 0f),
                     Uv = new Vector4(panel.UvScale, MathF.Max(panel.Thickness, 0f) * 0.5f, 0f),
                     Edge = new Vector4(panel.EdgeColour, 0f),

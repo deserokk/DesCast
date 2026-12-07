@@ -204,6 +204,14 @@ public sealed class SettingsWindow : Window
             cfg.Save();
         }
 
+        var dvdIdle = cfg.DvdIdleScreen;
+        if (ToggleRow("##dvd-idle", "Bouncing DVD Idle Screen", ref dvdIdle,
+                      "Show a color-changing bouncing DVD screensaver on idle TVs instead of NO SOURCE."))
+        {
+            cfg.DvdIdleScreen = dvdIdle;
+            cfg.Save();
+        }
+
         ImGui.Spacing();
         ImGui.TextUnformatted("Image Quality");
         if (ImGui.IsItemHovered())

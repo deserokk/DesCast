@@ -37,8 +37,6 @@ internal static class VolumeControl
 
     internal const int Step = 5;
 
-    private const float FloorDb = -40f;
-
     private const float MuteDb = -70f;
 
     private const float RampDbPerSecond = 60f;
@@ -72,7 +70,7 @@ internal static class VolumeControl
 
     private static string shownFor = string.Empty;
 
-    private static int shownPercent = 100;
+    private static int shownPercent = 65;
 
     private static string shownKey = string.Empty;
     private static bool shownIsRadio;
@@ -96,6 +94,15 @@ internal static class VolumeControl
     {
         cfg = config;
         openRemote = onRemoteKey;
+        if (config.VolumeCurveVersion < 2)
+        {
+            config.VolumePercent = MigratePercent(config.VolumePercent);
+            var keys = new List<string>(config.ScreenVolume.Keys);
+            foreach (var k in keys)
+                config.ScreenVolume[k] = MigratePercent(config.ScreenVolume[k]);
+            config.VolumeCurveVersion = 2;
+            config.Save();
+        }
         config.VolumePercent = Snap(config.VolumePercent);
         gainDb = TargetDb(config.VolumePercent);
         Gain = Amplitude(gainDb);
@@ -108,7 +115,7 @@ internal static class VolumeControl
         }
     }
 
-    internal static int Percent => cfg?.VolumePercent ?? 100;
+    internal static int Percent => cfg?.VolumePercent ?? 65;
 
     internal static int SegmentCount => 100 / Step;
 
@@ -145,6 +152,13 @@ internal static class VolumeControl
     private static int Snap(int percent)
         => Math.Clamp((int)Math.Round(percent / (double)Step) * Step, 0, 100);
 
+    private static int MigratePercent(int oldPercent)
+    {
+        if (oldPercent <= 0) return 0;
+        if (oldPercent >= 95) return 65;
+        return Math.Max(Step, Snap(oldPercent / 2));
+    }
+
     private static void Prune()
     {
         if (Levels.Count <= MaxRemembered) return;
@@ -157,7 +171,7 @@ internal static class VolumeControl
     }
 
     private static float TargetDb(int percent)
-        => percent <= 0 ? MuteDb : FloorDb * (1f - percent / 100f);
+        => percent <= 0 ? MuteDb : 10f * MathF.Log2(percent / 50f);
 
     private static float Amplitude(float db) => MathF.Pow(10f, db / 20f);
 

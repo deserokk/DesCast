@@ -265,7 +265,8 @@ public sealed class Plugin : IDalamudPlugin
 
     public Plugin()
     {
-        Config = PluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
+        var loaded = PluginInterface.GetPluginConfig() as Configuration;
+        Config = loaded ?? new Configuration { VolumeCurveVersion = 2 };
         Config.Initialise(PluginInterface);
 
         UiConfig = Config;
@@ -891,6 +892,34 @@ public sealed class Plugin : IDalamudPlugin
             var handle = GetContentHandle(
                 activeSlide, out var imageAspect, blankAspect);
             if (handle == 0) continue;
+
+            if (dvdLogo is not null && handle == (nint)dvdLogo.Handle.Handle)
+            {
+                var dvdAspect = s.Width / MathF.Max(s.Height, 0.0001f);
+                var (dvdScale, dvdOffset, dvdColor) = IdleSplash.ComputeDvdBounce(now, dvdAspect);
+                drawList.Add(new ScreenRenderer.Panel(
+                    s.Position,
+                    s.AxisX,
+                    s.AxisY,
+                    s.Opacity,
+                    1f, 1f, 1f,
+                    dvdColor,
+                    s.EdgeSoftness,
+                    dvdScale,
+                    false,
+                    s.Thickness,
+                    s.EdgeColour,
+                    handle,
+                    0,
+                    Vector2.One,
+                    0f,
+                    (int)ScreenPlacement.Transition.Cut,
+                    VolumeControl.OsdFor(s, dvdAspect),
+                    BlackBacking: false,
+                    UvOffset: dvdOffset,
+                    Screensaver: true));
+                continue;
+            }
 
             var isVideo = IsVideoSource(activeSlide);
 
@@ -2893,13 +2922,41 @@ public sealed class Plugin : IDalamudPlugin
             : 0;
 
     private readonly Dictionary<int, IDalamudTextureWrap?> noSourcePlates = new();
+    private IDalamudTextureWrap? dvdLogo;
+    private bool dvdLogoFailed;
 
     private const int MaxNoSourcePlates = 6;
+
+    private nint DvdLogoHandle()
+    {
+        if (dvdLogo is not null) return (nint)dvdLogo.Handle.Handle;
+        if (dvdLogoFailed) return 0;
+
+        try
+        {
+            var px = IdleSplash.RenderDvdLogo(out var w, out var h);
+            dvdLogo = Textures.CreateFromRaw(
+                RawImageSpecification.Bgra32(w, h), px, $"DesCast dvd logo {w}x{h}");
+            return (nint)dvdLogo.Handle.Handle;
+        }
+        catch (Exception ex)
+        {
+            dvdLogoFailed = true;
+            Log.Error($"Could not build the DVD logo texture: {ex.Message}");
+            return 0;
+        }
+    }
 
     private nint NoSourceHandle(float panelAspect)
     {
         var card = PlacementCardHandle();
         if (card != 0) return card;
+
+        if (Config.DvdIdleScreen)
+        {
+            var dvd = DvdLogoHandle();
+            if (dvd != 0) return dvd;
+        }
 
         var aspect = panelAspect > 0.01f && panelAspect < 100f ? panelAspect : 1f;
         var key = (int)MathF.Round(aspect * 100f);
@@ -3173,6 +3230,8 @@ public sealed class Plugin : IDalamudPlugin
 
         foreach (var plate in noSourcePlates.Values) plate?.Dispose();
         noSourcePlates.Clear();
+        dvdLogo?.Dispose();
+        dvdLogo = null;
 
         foreach (var notice in textPlates.Values) notice.Wrap?.Dispose();
         textPlates.Clear();
