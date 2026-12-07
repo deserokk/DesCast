@@ -73,7 +73,7 @@ internal static class VolumeControl
 
     private static string shownFor = string.Empty;
 
-    private static int shownPercent = 65;
+    private static int shownPercent = 25;
 
     private static string shownKey = string.Empty;
     private static bool shownIsRadio;
@@ -118,7 +118,7 @@ internal static class VolumeControl
         }
     }
 
-    internal static int Percent => cfg?.VolumePercent ?? 65;
+    internal static int Percent => cfg?.VolumePercent ?? 25;
 
     internal static int SegmentCount => 100 / Step;
 
@@ -166,7 +166,7 @@ internal static class VolumeControl
     private static int MigratePercent(int oldPercent)
     {
         if (oldPercent <= 0) return 0;
-        if (oldPercent >= 95) return 65;
+        if (oldPercent >= 95) return 25;
         return Math.Max(Step, Snap(oldPercent / 2));
     }
 

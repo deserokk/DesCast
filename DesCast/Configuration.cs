@@ -34,7 +34,7 @@ public class Configuration : IPluginConfiguration
 
     public int MaxImageEdge { get; set; } = ImageDecode.DefaultMaxEdge;
 
-    public int VolumePercent { get; set; } = 65;
+    public int VolumePercent { get; set; } = 25;
 
     public int VolumeCurveVersion { get; set; }
 
