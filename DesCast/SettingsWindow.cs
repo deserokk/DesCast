@@ -222,14 +222,6 @@ public sealed class SettingsWindow : Window
             cfg.Save();
         }
 
-        var dvdIdle = cfg.DvdIdleScreen;
-        if (ToggleRow("##dvd-idle", "Bouncing DVD Idle Screen", ref dvdIdle,
-                      "Show a color-changing bouncing DVD screensaver on idle TVs instead of NO SOURCE."))
-        {
-            cfg.DvdIdleScreen = dvdIdle;
-            cfg.Save();
-        }
-
         var dynLights = cfg.EnableDynamicLights;
         if (ToggleRow("##dyn-lights", "Dynamic World Lights", ref dynLights,
                       "Cast screen ambient bounce and dimming house point lights into the room."))

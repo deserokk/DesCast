@@ -95,6 +95,12 @@ public sealed class ManifestScreen
     [JsonProperty("lightFade", NullValueHandling = NullValueHandling.Ignore)]
     public float? LightFade { get; set; }
 
+    [JsonProperty("idleMode", NullValueHandling = NullValueHandling.Ignore)]
+    public string? IdleMode { get; set; }
+
+    [JsonProperty("boostChannel", NullValueHandling = NullValueHandling.Ignore)]
+    public string? BoostChannel { get; set; }
+
     [JsonProperty("sources", ObjectCreationHandling = ObjectCreationHandling.Replace)]
     public List<string> Sources { get; set; } = new();
 
@@ -117,7 +123,13 @@ public sealed class ManifestScreen
         {
             Name = string.IsNullOrWhiteSpace(Name) ? "Screen" : Name,
             Kind = parsedKind,
+            IdleMode = IdleMode?.ToLowerInvariant() switch
+            {
+                "dvd" or "dvdbounce" => ScreenPlacement.IdleScreenMode.DvdBounce,
+                _ => ScreenPlacement.IdleScreenMode.NoSource,
+            },
             Channel = ScreenPlacement.NormaliseChannel(Channel),
+            BoostChannel = ScreenPlacement.NormaliseChannel(BoostChannel),
             Depth = Depth is > 0.1f ? Depth.Value : 4.0f,
             AllowedDevices = AllowedDevices is not null ? new List<string>(AllowedDevices) : new List<string>(),
             DampenerStrength = DampenerStrength is { } ds ? Math.Clamp(ds, 0f, 100f) : 100f,
@@ -209,7 +221,11 @@ public sealed class ManifestScreen
             Change = s.Change.ToString().ToLowerInvariant(),
             ChangeSeconds = s.ChangeSeconds,
             Kind = s.Kind == ScreenPlacement.EmitterKind.Video ? null : s.Kind.ToString().ToLowerInvariant(),
+            IdleMode = s.Kind == ScreenPlacement.EmitterKind.Video && s.IdleMode == ScreenPlacement.IdleScreenMode.DvdBounce ? "dvd" : null,
             Channel = string.IsNullOrEmpty(s.Channel) ? null : ScreenPlacement.NormaliseChannel(s.Channel),
+            BoostChannel = s.Kind == ScreenPlacement.EmitterKind.Music && !string.IsNullOrEmpty(s.BoostChannel)
+                ? ScreenPlacement.NormaliseChannel(s.BoostChannel)
+                : null,
             Depth = s.Kind == ScreenPlacement.EmitterKind.Dampener ? s.Depth : null,
             AllowedDevices = s.Kind == ScreenPlacement.EmitterKind.Dampener && s.AllowedDevices.Count > 0
                 ? new List<string>(s.AllowedDevices)

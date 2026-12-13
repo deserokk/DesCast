@@ -295,6 +295,17 @@ public sealed class Plugin : IDalamudPlugin
 
         var migratedAtLoad = false;
         foreach (var s in Config.Screens) migratedAtLoad |= s.MigrateSources();
+        if (Config.DvdIdleScreen)
+        {
+            foreach (var s in Config.Screens)
+            {
+                if (s.Kind == ScreenPlacement.EmitterKind.Video
+                    && s.IdleMode == ScreenPlacement.IdleScreenMode.NoSource)
+                    s.IdleMode = ScreenPlacement.IdleScreenMode.DvdBounce;
+            }
+            Config.DvdIdleScreen = false;
+            migratedAtLoad = true;
+        }
         if (migratedAtLoad) Config.Save();
 
         Game = new GameView();
@@ -779,14 +790,64 @@ public sealed class Plugin : IDalamudPlugin
     private readonly List<ScreenPlacement> relayScreensScratch = new(16);
     private readonly HashSet<string> priorityActiveSources = new(StringComparer.Ordinal);
     private readonly HashSet<string> priorityPausedSources = new(StringComparer.Ordinal);
+    private readonly HashSet<string> activeVideoChannels = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, ScreenPlacement> primaryVideoByChannel = new(StringComparer.Ordinal);
+
+    private void RefreshVideoChannelIndex(List<ScreenPlacement> screens)
+    {
+        activeVideoChannels.Clear();
+        primaryVideoByChannel.Clear();
+        for (var i = 0; i < screens.Count; i++)
+        {
+            var s = screens[i];
+            if (!s.Enabled || !s.Powered || s.Kind != ScreenPlacement.EmitterKind.Video) continue;
+            var ch = ScreenPlacement.NormaliseChannel(s.Channel);
+            activeVideoChannels.Add(ch);
+            primaryVideoByChannel.TryAdd(ch, s);
+        }
+    }
+
+    private bool TryGetBoostOverlay(ScreenPlacement s, out string boostCh, out List<string> sources)
+    {
+        boostCh = string.Empty;
+        sources = null!;
+        if (s.Kind != ScreenPlacement.EmitterKind.Music) return false;
+        if (!ScreenPlacement.TryResolveBoostChannel(s.BoostChannel, out boostCh)) return false;
+
+        var hasVideo = activeVideoChannels.Contains(boostCh);
+        if (Casts.ForChannel(boostCh).ActiveChannelOverlay(s.HouseId, musicOnly: !hasVideo) is { Count: > 0 } castOverlay)
+        {
+            sources = castOverlay;
+            return true;
+        }
+
+        if (primaryVideoByChannel.TryGetValue(boostCh, out var pv) && pv.Sources.Count > 0)
+        {
+            for (var i = 0; i < pv.Sources.Count; i++)
+            {
+                var src = pv.Sources[i];
+                if (!IsVideoSource(src)) continue;
+                if (content.TryGetValue(NormalisePath(src), out var ce)
+                    && ce.Video is { Running: true, Finished: false })
+                {
+                    sources = pv.Sources;
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
 
     private void EvaluatePriorityGroups(List<ScreenPlacement> screens)
     {
+        RefreshVideoChannelIndex(screens);
         priorityGroupMax.Clear();
         for (var i = 0; i < screens.Count; i++)
         {
             var s = screens[i];
-            if (!s.Enabled || !s.Powered || s.PriorityGroup.Length == 0) continue;
+            s.BoostActive = s.Enabled && s.Powered && TryGetBoostOverlay(s, out _, out _);
+            if (!s.Enabled || !s.Powered || s.BoostActive || s.PriorityGroup.Length == 0) continue;
             if (s.Kind is ScreenPlacement.EmitterKind.Info
                     or ScreenPlacement.EmitterKind.Dampener
                     or ScreenPlacement.EmitterKind.HouseLight) continue;
@@ -794,7 +855,7 @@ public sealed class Plugin : IDalamudPlugin
             var ch = ScreenPlacement.NormaliseChannel(s.Channel);
             var cs = Casts.ForChannel(ch);
             bool active;
-            if (cs.SourcesForChannel(s.HouseId, s.Name, ch, musicOnly: IsSilentSpeaker(s)) is not null)
+            if (cs.SourcesForChannel(s.HouseId, s.Name, ch, musicOnly: IsSilentSpeaker(s) && !activeVideoChannels.Contains(ch)) is not null)
             {
                 active = cs.Current is { HeldAtMs: null }
                          && cs.State is CastSync.Phase.Running or CastSync.Phase.Waiting or CastSync.Phase.Loading;
@@ -827,7 +888,7 @@ public sealed class Plugin : IDalamudPlugin
         for (var i = 0; i < screens.Count; i++)
         {
             var s = screens[i];
-            if (s.PriorityGroup.Length == 0 || !s.Enabled || !s.Powered
+            if (s.BoostActive || s.PriorityGroup.Length == 0 || !s.Enabled || !s.Powered
                 || s.Kind is ScreenPlacement.EmitterKind.Info
                     or ScreenPlacement.EmitterKind.Dampener
                     or ScreenPlacement.EmitterKind.HouseLight)
@@ -860,7 +921,7 @@ public sealed class Plugin : IDalamudPlugin
                 continue;
 
             firstTarget ??= s.Name;
-            if (!s.PriorityDucked) allDucked = false;
+            if (!s.PriorityDucked && !s.BoostActive) allDucked = false;
         }
         return (firstTarget, firstTarget is not null && allDucked);
     }
@@ -1533,12 +1594,18 @@ public sealed class Plugin : IDalamudPlugin
 
         for (var i = 0; i < drawScreensScratch.Count; i++)
         {
+            var ps = drawScreensScratch[i];
+            if (ps.Kind is ScreenPlacement.EmitterKind.Dampener or ScreenPlacement.EmitterKind.HouseLight) continue;
+            ApplySyncedPower(ps);
+        }
+        RefreshVideoChannelIndex(drawScreensScratch);
+
+        for (var i = 0; i < drawScreensScratch.Count; i++)
+        {
             var s = drawScreensScratch[i];
             var now = relayNow;
 
             if (s.Kind is ScreenPlacement.EmitterKind.Dampener or ScreenPlacement.EmitterKind.HouseLight) continue;
-
-            ApplySyncedPower(s);
 
             if (!s.Powered)
             {
@@ -1586,11 +1653,18 @@ public sealed class Plugin : IDalamudPlugin
             }
 
             var handle = GetContentHandle(
-                activeSlide, out var imageAspect, out var isWaiting, blankAspect);
+                activeSlide, out var imageAspect, out var isWaiting, blankAspect, s.IdleMode);
             if (handle == 0) continue;
 
             if (dvdLogo is not null && handle == (nint)dvdLogo.Handle.Handle)
             {
+                var key = VolumeControl.KeyFor(s);
+                var currentFade = screenFade.TryGetValue(key, out var existing) ? existing : 1f;
+                var dt = Math.Clamp(ImGui.GetIO().DeltaTime, 0f, 0.25f);
+                currentFade = MathF.Min(1f, currentFade + dt / 0.45f);
+                screenFade[key] = currentFade;
+                s.LastFade = 0f;
+
                 var dvdAspect = s.Width / MathF.Max(s.Height, 0.0001f);
                 var (dvdScale, dvdOffset, dvdColor) = IdleSplash.ComputeDvdBounce(now, dvdAspect);
                 drawList.Add(new ScreenRenderer.Panel(
@@ -1598,7 +1672,7 @@ public sealed class Plugin : IDalamudPlugin
                     s.AxisX,
                     s.AxisY,
                     s.Opacity,
-                    1f, 1f, 1f,
+                    currentFade, 1f, 1f,
                     dvdColor,
                     s.EdgeSoftness,
                     dvdScale,
@@ -1692,8 +1766,7 @@ public sealed class Plugin : IDalamudPlugin
             if (csDriven && activeCast is not null)
             {
                 var ending = activeCast.RemainingMs >= 0
-                          && activeCast.RemainingMs <= 450
-                          && activeCast.PrefetchSource is not null;
+                          && activeCast.RemainingMs <= 450;
                 var targetFade = ending ? 0f : 1f;
                 var key = VolumeControl.KeyFor(s);
                 var currentFade = screenFade.TryGetValue(key, out var existing) ? existing : targetFade;
@@ -1704,6 +1777,17 @@ public sealed class Plugin : IDalamudPlugin
                     : MathF.Max(targetFade, currentFade - step);
                 screenFade[key] = currentFade;
                 fade = currentFade;
+            }
+            else if (activeSlide.Length == 0 && s.Kind == ScreenPlacement.EmitterKind.Video)
+            {
+                var key = VolumeControl.KeyFor(s);
+                if (screenFade.TryGetValue(key, out var existing) && existing < 0.999f)
+                {
+                    var dt = Math.Clamp(ImGui.GetIO().DeltaTime, 0f, 0.25f);
+                    existing = MathF.Min(1f, existing + dt / 0.45f);
+                    screenFade[key] = existing;
+                    fade = existing;
+                }
             }
             s.LastFade = fade;
 
@@ -1767,12 +1851,17 @@ public sealed class Plugin : IDalamudPlugin
     private List<string> ExpandSources(ScreenPlacement s)
     {
 
+        if (s.Kind == ScreenPlacement.EmitterKind.Music
+            && TryGetBoostOverlay(s, out _, out var boosted))
+            return boosted;
+
         if (s.Kind != ScreenPlacement.EmitterKind.Info)
         {
             var channel = ScreenPlacement.NormaliseChannel(s.Channel);
+            var musicOnly = s.Kind == ScreenPlacement.EmitterKind.Music && !activeVideoChannels.Contains(channel);
             if (Casts.ForChannel(channel).SourcesForChannel(
                     s.HouseId, s.Name, channel,
-                    musicOnly: s.Kind == ScreenPlacement.EmitterKind.Music) is { Count: > 0 } cast)
+                    musicOnly: musicOnly) is { Count: > 0 } cast)
                 return cast;
         }
 
@@ -1832,10 +1921,14 @@ public sealed class Plugin : IDalamudPlugin
         return e.Video is not { } v || v.Error is not null || !v.Running;
     }
 
-    private nint GetContentHandle(string rawPath, out float aspect, float panelAspect = 0f)
-        => GetContentHandle(rawPath, out aspect, out _, panelAspect);
+    private nint GetContentHandle(
+        string rawPath, out float aspect, float panelAspect = 0f,
+        ScreenPlacement.IdleScreenMode idleMode = ScreenPlacement.IdleScreenMode.NoSource)
+        => GetContentHandle(rawPath, out aspect, out _, panelAspect, idleMode);
 
-    private nint GetContentHandle(string rawPath, out float aspect, out bool isWaiting, float panelAspect = 0f)
+    private nint GetContentHandle(
+        string rawPath, out float aspect, out bool isWaiting, float panelAspect = 0f,
+        ScreenPlacement.IdleScreenMode idleMode = ScreenPlacement.IdleScreenMode.NoSource)
     {
         aspect = 0f;
         isWaiting = false;
@@ -1844,7 +1937,7 @@ public sealed class Plugin : IDalamudPlugin
         if (string.IsNullOrWhiteSpace(path))
         {
 
-            return NoSourceHandle(panelAspect);
+            return NoSourceHandle(panelAspect, idleMode);
         }
 
         if (IsTextSource(path)) return TextHandle(path, panelAspect, out isWaiting);
@@ -1893,7 +1986,7 @@ public sealed class Plugin : IDalamudPlugin
                 return anim.HandleAt(DateTimeOffset.UtcNow);
             }
 
-            if (entry.VideoGaveUp) return NoSourceHandle(panelAspect);
+            if (entry.VideoGaveUp) return NoSourceHandle(panelAspect, idleMode);
 
             var stillComing = IsPlayableMedia(path) ? !entry.VideoFinal : entry.Error is null;
             if (entry.Wrap is not { } w)
@@ -2398,6 +2491,20 @@ public sealed class Plugin : IDalamudPlugin
         var dull = SpatialAudio.DistanceDull(aim.Distance);
 
         var userGain = VolumeControl.GainFor(s);
+        if (s.Kind == ScreenPlacement.EmitterKind.Music)
+        {
+            if (s.BoostActive
+                && ScreenPlacement.TryResolveBoostChannel(s.BoostChannel, out var bCh)
+                && primaryVideoByChannel.TryGetValue(bCh, out var bPrimary))
+            {
+                userGain = VolumeControl.GainFor(bPrimary);
+            }
+            else if (primaryVideoByChannel.TryGetValue(
+                         ScreenPlacement.NormaliseChannel(s.Channel), out var sameChPrimary))
+            {
+                userGain = VolumeControl.GainFor(sameChPrimary);
+            }
+        }
         var effectiveGain = aim.Gain * s.PriorityGain;
         var pausePriority = s.PriorityDucked && s.PriorityGain <= 0.005f;
 
@@ -3783,12 +3890,14 @@ public sealed class Plugin : IDalamudPlugin
         }
     }
 
-    private nint NoSourceHandle(float panelAspect)
+    private nint NoSourceHandle(
+        float panelAspect,
+        ScreenPlacement.IdleScreenMode idleMode = ScreenPlacement.IdleScreenMode.NoSource)
     {
         var card = PlacementCardHandle();
         if (card != 0) return card;
 
-        if (Config.DvdIdleScreen)
+        if (idleMode == ScreenPlacement.IdleScreenMode.DvdBounce)
         {
             var dvd = DvdLogoHandle();
             if (dvd != 0) return dvd;

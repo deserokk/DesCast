@@ -20,9 +20,33 @@ public class ScreenPlacement
         HouseLight = 4,
     }
 
+    public enum IdleScreenMode
+    {
+        NoSource = 0,
+        DvdBounce = 1,
+    }
+
     public EmitterKind Kind { get; set; } = EmitterKind.Video;
 
+    public IdleScreenMode IdleMode { get; set; } = IdleScreenMode.NoSource;
+
     public string Channel { get; set; } = string.Empty;
+
+    public string BoostChannel { get; set; } = string.Empty;
+
+    [NonSerialized] internal bool BoostActive;
+
+    public static bool TryResolveBoostChannel(string? raw, out string channel)
+    {
+        var norm = NormaliseChannel(raw);
+        if (norm.Length == 0)
+        {
+            channel = string.Empty;
+            return false;
+        }
+        channel = string.Equals(norm, "main", StringComparison.Ordinal) ? string.Empty : norm;
+        return true;
+    }
 
     public static string NormaliseChannel(string? raw)
     {
@@ -70,7 +94,8 @@ public class ScreenPlacement
     public static float DampenerRampSeconds(float aggression)
     {
         var a = Math.Clamp(aggression / 100f, 0f, 1f);
-        return 0.08f + MathF.Pow(1f - a, 1.6f) * 1.92f;
+        if (a >= 0.999f) return 0f;
+        return MathF.Pow(1f - a, 2.0f) * 10.0f;
     }
 
     public string PriorityGroup { get; set; } = string.Empty;

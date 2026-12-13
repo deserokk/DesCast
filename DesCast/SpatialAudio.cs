@@ -200,9 +200,17 @@ internal sealed class SpatialAudio
             }
 
             var rampSec = ScreenPlacement.DampenerRampSeconds(aim.LastDampenerAggression);
-            var dampStep = dt / rampSec;
-            aim.DampenerMult = Approach(aim.DampenerMult, targetMult, dampStep);
-            aim.DampenerMuffle = Approach(aim.DampenerMuffle, targetExtraMuffle, dampStep);
+            if (rampSec <= 0.001f)
+            {
+                aim.DampenerMult = targetMult;
+                aim.DampenerMuffle = targetExtraMuffle;
+            }
+            else
+            {
+                var dampStep = dt / rampSec;
+                aim.DampenerMult = Approach(aim.DampenerMult, targetMult, dampStep);
+                aim.DampenerMuffle = Approach(aim.DampenerMuffle, targetExtraMuffle, dampStep);
+            }
             aim.Dampened = targetMult < 0.999f;
 
             if (targetMult <= 0.001f && aim.DampenerMult <= 0.001f)

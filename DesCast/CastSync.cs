@@ -210,6 +210,13 @@ public sealed class CastSync
         return null;
     }
 
+    public List<string>? ActiveChannelOverlay(ulong house, bool musicOnly = false)
+    {
+        if (state is not { } s || overlay is null) return null;
+        if (s.House != 0 && s.House != house) return null;
+        return musicOnly ? (overlayMusic ?? overlay) : overlay;
+    }
+
     private List<string>? overlay;
     private List<string>? overlayMusic;
 

@@ -58,6 +58,8 @@ public sealed class BuildWindow : Window
     };
 
     private static readonly string[] PriorityLabels = { "Low", "Normal", "High", "Top" };
+    private static readonly string[] IdleModeLabels = { "No Source", "Bouncing DVD" };
+    private readonly List<string> boostPresetScratch = new();
 
     private static readonly (string Label, string Value)[] ChannelPresets =
     {
@@ -483,6 +485,83 @@ public sealed class BuildWindow : Window
                 }
             }
 
+            if (s.Kind == ScreenPlacement.EmitterKind.Video)
+            {
+                var idleIdx = Math.Clamp((int)s.IdleMode, 0, IdleModeLabels.Length - 1);
+                ImGui.SetNextItemWidth(controlW);
+                if (ImGui.Combo("Idle Screen", ref idleIdx, IdleModeLabels, IdleModeLabels.Length))
+                {
+                    s.IdleMode = (ScreenPlacement.IdleScreenMode)idleIdx;
+                    dirty = true;
+                }
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("What this screen displays when powered on with nothing playing");
+            }
+            else if (s.Kind == ScreenPlacement.EmitterKind.Music)
+            {
+                var boost = s.BoostChannel;
+                ImGui.SetNextItemWidth(controlW);
+                if (ImGui.InputTextWithHint("Boost Channel", "Off (radio only)", ref boost, 32))
+                {
+                    var normBoost = ScreenPlacement.NormaliseChannel(boost);
+                    if (!string.Equals(normBoost, s.BoostChannel, StringComparison.Ordinal))
+                    {
+                        s.BoostChannel = normBoost;
+                        dirty = true;
+                    }
+                }
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Mirror audio from a Video channel (e.g. movie or main) with zero echo whenever it plays; returns to this speaker's own playlist when idle.");
+
+                boostPresetScratch.Clear();
+                if (isSharedDraft)
+                {
+                    for (var i = 0; i < draftScreens.Count; i++)
+                    {
+                        var d = draftScreens[i];
+                        if (d.Kind != ScreenPlacement.EmitterKind.Video) continue;
+                        var ch = ScreenPlacement.NormaliseChannel(d.Channel);
+                        var token = ch.Length == 0 ? "main" : ch;
+                        if (!boostPresetScratch.Contains(token)) boostPresetScratch.Add(token);
+                    }
+                }
+                else if (plugin.Game.GetLocation() is { } hereLoc)
+                {
+                    foreach (var d in plugin.DevicesHere(hereLoc))
+                    {
+                        if (d.Kind != ScreenPlacement.EmitterKind.Video) continue;
+                        var ch = ScreenPlacement.NormaliseChannel(d.Channel);
+                        var token = ch.Length == 0 ? "main" : ch;
+                        if (!boostPresetScratch.Contains(token)) boostPresetScratch.Add(token);
+                    }
+                }
+
+                var offActive = s.BoostChannel.Length == 0;
+                if (Chrome.NeonButton("Off##boost_off", Neon.Accent, primary: offActive) && !offActive)
+                {
+                    s.BoostChannel = string.Empty;
+                    dirty = true;
+                }
+                for (var bi = 0; bi < boostPresetScratch.Count; bi++)
+                {
+                    var token = boostPresetScratch[bi];
+                    var label = string.Equals(token, "main", StringComparison.Ordinal) ? "Main" : token;
+                    var isCur = string.Equals(s.BoostChannel, token, StringComparison.Ordinal);
+                    ImGui.SameLine(0f, 6f * scale);
+                    if (Chrome.NeonButton($"{label}##boost_{bi}", Neon.Accent, primary: isCur) && !isCur)
+                    {
+                        s.BoostChannel = token;
+                        dirty = true;
+                    }
+                }
+
+                if (s.BoostActive)
+                {
+                    var activeName = string.Equals(s.BoostChannel, "main", StringComparison.Ordinal) ? "Main" : s.BoostChannel;
+                    ImGui.TextColored(Neon.Green, $"Boosting {activeName} audio");
+                }
+            }
+
             if (s.Kind != ScreenPlacement.EmitterKind.HouseLight)
             {
                 var pGroup = s.PriorityGroup;
@@ -746,9 +825,10 @@ public sealed class BuildWindow : Window
                 dirty = true;
             }
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("How fast audio fades when crossing this zone (0% = 2.0s gentle, 100% = instant)");
+                ImGui.SetTooltip("How fast audio fades when crossing this zone (0% = 10.0s gentle fade, 100% = instant)");
 
-            ImGui.TextColored(Neon.Dim, $"Fade time: {ScreenPlacement.DampenerRampSeconds(s.DampenerAggression):0.00} s");
+            var ramp = ScreenPlacement.DampenerRampSeconds(s.DampenerAggression);
+            ImGui.TextColored(Neon.Dim, ramp <= 0.001f ? "Fade time: Instant" : $"Fade time: {ramp:0.00} s");
             ImGui.Spacing();
 
             var candidates = new List<ScreenPlacement>();

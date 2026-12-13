@@ -262,7 +262,7 @@ float4 PSMain(VSOut i) : SV_Target
         float2 luv = (baseUv - (float2(0.5, 0.5) + Flags2.zw)) * Uv.xy + 0.5;
         bool insideLogo = (luv.x >= 0.0 && luv.x <= 1.0 && luv.y >= 0.0 && luv.y <= 1.0);
         float logoA = insideLogo ? Content.SampleLevel(LinearClamp, luv, 0).a : 0.0;
-        c = float4(lerp(bg, Tint.rgb, logoA), 1.0);
+        c = float4(lerp(bg, Tint.rgb, logoA) * Flags2.y, 1.0);
         hasPicture = false;
     }
     else
