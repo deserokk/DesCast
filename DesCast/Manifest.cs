@@ -53,6 +53,48 @@ public sealed class ManifestScreen
 
     [JsonProperty("changeSeconds")] public float ChangeSeconds { get; set; } = 0.8f;
 
+    [JsonProperty("kind", NullValueHandling = NullValueHandling.Ignore)]
+    public string? Kind { get; set; }
+
+    [JsonProperty("channel", NullValueHandling = NullValueHandling.Ignore)]
+    public string? Channel { get; set; }
+
+    [JsonProperty("depth", NullValueHandling = NullValueHandling.Ignore)]
+    public float? Depth { get; set; }
+
+    [JsonProperty("allowedDevices", NullValueHandling = NullValueHandling.Ignore)]
+    public List<string>? AllowedDevices { get; set; }
+
+    [JsonProperty("dampStrength", NullValueHandling = NullValueHandling.Ignore)]
+    public float? DampenerStrength { get; set; }
+
+    [JsonProperty("dampAggression", NullValueHandling = NullValueHandling.Ignore)]
+    public float? DampenerAggression { get; set; }
+
+    [JsonProperty("priorityGroup", NullValueHandling = NullValueHandling.Ignore)]
+    public string? PriorityGroup { get; set; }
+
+    [JsonProperty("priority", NullValueHandling = NullValueHandling.Ignore)]
+    public int? Priority { get; set; }
+
+    [JsonProperty("ambientLight", NullValueHandling = NullValueHandling.Ignore)]
+    public bool? AmbientLight { get; set; }
+
+    [JsonProperty("lightColor", NullValueHandling = NullValueHandling.Ignore)]
+    public float[]? LightColor { get; set; }
+
+    [JsonProperty("lightIntensity", NullValueHandling = NullValueHandling.Ignore)]
+    public float? LightIntensity { get; set; }
+
+    [JsonProperty("lightRange", NullValueHandling = NullValueHandling.Ignore)]
+    public float? LightRange { get; set; }
+
+    [JsonProperty("lightOffset", NullValueHandling = NullValueHandling.Ignore)]
+    public float? LightOffset { get; set; }
+
+    [JsonProperty("lightFade", NullValueHandling = NullValueHandling.Ignore)]
+    public float? LightFade { get; set; }
+
     [JsonProperty("sources", ObjectCreationHandling = ObjectCreationHandling.Replace)]
     public List<string> Sources { get; set; } = new();
 
@@ -60,9 +102,36 @@ public sealed class ManifestScreen
     {
         if (!ulong.TryParse(House, out var houseId) || houseId == 0) return null;
 
+        var srcs = Sources ?? new List<string>();
+        var parsedKind = Kind?.ToLowerInvariant() switch
+        {
+            "info" => ScreenPlacement.EmitterKind.Info,
+            "music" => ScreenPlacement.EmitterKind.Music,
+            "dampener" => ScreenPlacement.EmitterKind.Dampener,
+            "houselight" => ScreenPlacement.EmitterKind.HouseLight,
+            "video" => ScreenPlacement.EmitterKind.Video,
+            _ => AllMusicSources(srcs) ? ScreenPlacement.EmitterKind.Music : ScreenPlacement.EmitterKind.Video,
+        };
+
         return new ScreenPlacement
         {
             Name = string.IsNullOrWhiteSpace(Name) ? "Screen" : Name,
+            Kind = parsedKind,
+            Channel = ScreenPlacement.NormaliseChannel(Channel),
+            Depth = Depth is > 0.1f ? Depth.Value : 4.0f,
+            AllowedDevices = AllowedDevices is not null ? new List<string>(AllowedDevices) : new List<string>(),
+            DampenerStrength = DampenerStrength is { } ds ? Math.Clamp(ds, 0f, 100f) : 100f,
+            DampenerAggression = DampenerAggression is { } da ? Math.Clamp(da, 0f, 100f) : 50f,
+            PriorityGroup = ScreenPlacement.NormaliseChannel(PriorityGroup),
+            Priority = Priority ?? 0,
+            AmbientLight = AmbientLight ?? false,
+            LightColor = LightColor is { Length: >= 3 } lc
+                ? new Vector3(lc[0], lc[1], lc[2])
+                : new Vector3(1.0f, 0.88f, 0.72f),
+            LightIntensity = LightIntensity is > 0.01f ? LightIntensity.Value : 1.6f,
+            LightRange = LightRange is > 0.5f ? LightRange.Value : 8.0f,
+            LightOffset = LightOffset is > 0.1f ? LightOffset.Value : 1.75f,
+            LightFadeSeconds = LightFade is > 0.1f ? LightFade.Value : 2.5f,
             HouseId = houseId,
             Position = new Vector3(At(Pos, 0), At(Pos, 1), At(Pos, 2)),
             RotationDegrees = new Vector3(At(Rot, 0), At(Rot, 1), At(Rot, 2)),
@@ -96,36 +165,68 @@ public sealed class ManifestScreen
                 _ => ScreenPlacement.Transition.Crossfade,
             },
             ChangeSeconds = ChangeSeconds,
-            Sources = Sources ?? new List<string>(),
+            Sources = srcs,
             Enabled = true,
         };
     }
 
+    private static bool AllMusicSources(List<string> srcs)
+    {
+        if (srcs.Count == 0) return false;
+        for (var i = 0; i < srcs.Count; i++)
+            if (!srcs[i].TrimStart().StartsWith("music:", StringComparison.OrdinalIgnoreCase))
+                return false;
+        return true;
+    }
+
     private static float At(float[]? a, int i) => a is not null && a.Length > i ? a[i] : 0f;
 
-    public static ManifestScreen From(ScreenPlacement s, string whereLabel) => new()
+    public static ManifestScreen From(ScreenPlacement s, string whereLabel)
     {
-        Id = Guid.NewGuid().ToString("N")[..8],
-        Name = s.Name,
-        House = s.HouseId.ToString(),
-        Where = whereLabel,
-        Pos = new[] { s.Position.X, s.Position.Y, s.Position.Z },
-        Rot = new[] { s.RotationDegrees.X, s.RotationDegrees.Y, s.RotationDegrees.Z },
-        Width = s.Width,
-        Height = s.Height,
-        Fit = s.FitToImage,
-        Opacity = s.Opacity,
-        Brightness = s.Brightness,
-        Contrast = s.Contrast,
-        Saturation = s.Saturation,
-        EdgeSoftness = s.EdgeSoftness,
-        Thickness = s.Thickness,
-        EdgeColour = new[] { s.EdgeColour.X, s.EdgeColour.Y, s.EdgeColour.Z },
-        Tint = s.Tint == Vector3.One ? null : new[] { s.Tint.X, s.Tint.Y, s.Tint.Z },
-        Fitting = s.Fit.ToString().ToLowerInvariant(),
-        Dwell = s.DwellSeconds,
-        Change = s.Change.ToString().ToLowerInvariant(),
-        ChangeSeconds = s.ChangeSeconds,
-        Sources = new List<string>(s.Sources),
-    };
+        var hasLight = s.Kind == ScreenPlacement.EmitterKind.HouseLight
+                       || (s.Kind == ScreenPlacement.EmitterKind.Video && s.AmbientLight);
+        return new()
+        {
+            Id = Guid.NewGuid().ToString("N")[..8],
+            Name = s.Name,
+            House = s.HouseId.ToString(),
+            Where = whereLabel,
+            Pos = new[] { s.Position.X, s.Position.Y, s.Position.Z },
+            Rot = new[] { s.RotationDegrees.X, s.RotationDegrees.Y, s.RotationDegrees.Z },
+            Width = s.Width,
+            Height = s.Height,
+            Fit = s.FitToImage,
+            Opacity = s.Opacity,
+            Brightness = s.Brightness,
+            Contrast = s.Contrast,
+            Saturation = s.Saturation,
+            EdgeSoftness = s.EdgeSoftness,
+            Thickness = s.Thickness,
+            EdgeColour = new[] { s.EdgeColour.X, s.EdgeColour.Y, s.EdgeColour.Z },
+            Tint = s.Tint == Vector3.One ? null : new[] { s.Tint.X, s.Tint.Y, s.Tint.Z },
+            Fitting = s.Fit.ToString().ToLowerInvariant(),
+            Dwell = s.DwellSeconds,
+            Change = s.Change.ToString().ToLowerInvariant(),
+            ChangeSeconds = s.ChangeSeconds,
+            Kind = s.Kind == ScreenPlacement.EmitterKind.Video ? null : s.Kind.ToString().ToLowerInvariant(),
+            Channel = string.IsNullOrEmpty(s.Channel) ? null : ScreenPlacement.NormaliseChannel(s.Channel),
+            Depth = s.Kind == ScreenPlacement.EmitterKind.Dampener ? s.Depth : null,
+            AllowedDevices = s.Kind == ScreenPlacement.EmitterKind.Dampener && s.AllowedDevices.Count > 0
+                ? new List<string>(s.AllowedDevices)
+                : null,
+            DampenerStrength = s.Kind == ScreenPlacement.EmitterKind.Dampener ? s.DampenerStrength : null,
+            DampenerAggression = s.Kind == ScreenPlacement.EmitterKind.Dampener ? s.DampenerAggression : null,
+            PriorityGroup = s.PriorityGroup.Length > 0 ? s.PriorityGroup : null,
+            Priority = s.Priority != 0 ? s.Priority : null,
+            AmbientLight = s.Kind == ScreenPlacement.EmitterKind.Video && s.AmbientLight ? true : null,
+            LightColor = s.Kind == ScreenPlacement.EmitterKind.HouseLight
+                ? new[] { s.LightColor.X, s.LightColor.Y, s.LightColor.Z }
+                : null,
+            LightIntensity = hasLight ? s.LightIntensity : null,
+            LightRange = hasLight ? s.LightRange : null,
+            LightOffset = s.Kind == ScreenPlacement.EmitterKind.Video && s.AmbientLight ? s.LightOffset : null,
+            LightFade = s.Kind == ScreenPlacement.EmitterKind.HouseLight ? s.LightFadeSeconds : null,
+            Sources = new List<string>(s.Sources),
+        };
+    }
 }

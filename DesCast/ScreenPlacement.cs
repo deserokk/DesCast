@@ -11,6 +11,36 @@ public class ScreenPlacement
 
     public string Name { get; set; } = "Screen";
 
+    public enum EmitterKind
+    {
+        Video = 0,
+        Info = 1,
+        Music = 2,
+        Dampener = 3,
+        HouseLight = 4,
+    }
+
+    public EmitterKind Kind { get; set; } = EmitterKind.Video;
+
+    public string Channel { get; set; } = string.Empty;
+
+    public static string NormaliseChannel(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+        Span<char> buf = stackalloc char[32];
+        var n = 0;
+        var trimmed = raw.Trim();
+        for (var i = 0; i < trimmed.Length && n < 32; i++)
+        {
+            var c = trimmed[i];
+            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-')
+                buf[n++] = c;
+            else if (c >= 'A' && c <= 'Z')
+                buf[n++] = (char)(c + ('a' - 'A'));
+        }
+        return n == 0 ? string.Empty : new string(buf[..n]);
+    }
+
     [NonSerialized] internal VolumeKeyCache? CachedVolumeKey;
 
     internal sealed class VolumeKeyCache
@@ -27,6 +57,44 @@ public class ScreenPlacement
     public float Width { get; set; } = 3.0f;
 
     public float Height { get; set; } = 1.6875f;
+
+    public float Depth { get; set; } = 4.0f;
+
+    [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
+    public List<string> AllowedDevices { get; set; } = new();
+
+    public float DampenerStrength { get; set; } = 100f;
+
+    public float DampenerAggression { get; set; } = 50f;
+
+    public static float DampenerRampSeconds(float aggression)
+    {
+        var a = Math.Clamp(aggression / 100f, 0f, 1f);
+        return 0.08f + MathF.Pow(1f - a, 1.6f) * 1.92f;
+    }
+
+    public string PriorityGroup { get; set; } = string.Empty;
+
+    public int Priority { get; set; } = 0;
+
+    [NonSerialized] internal bool PriorityDucked;
+    [NonSerialized] internal float PriorityGain = 1f;
+    [NonSerialized] internal bool DampenerContainsEar;
+
+    public bool AmbientLight { get; set; } = false;
+
+    public Vector3 LightColor { get; set; } = new(1.0f, 0.88f, 0.72f);
+
+    public float LightIntensity { get; set; } = 1.6f;
+
+    public float LightRange { get; set; } = 8.0f;
+
+    public float LightOffset { get; set; } = 1.75f;
+
+    public float LightFadeSeconds { get; set; } = 2.5f;
+
+    [NonSerialized] internal float LastFade = 1f;
+    [NonSerialized] internal bool LightDimmed;
 
     public bool FitToImage { get; set; } = true;
 
@@ -164,6 +232,20 @@ public class ScreenPlacement
     public Vector3 AxisX => Vector3.Transform(Vector3.UnitX * (Width * 0.5f), RotationMatrix);
 
     public Vector3 AxisY => Vector3.Transform(Vector3.UnitY * (Height * 0.5f), RotationMatrix);
+
+    public Vector3 AxisZ => Vector3.Transform(Vector3.UnitZ * (Depth * 0.5f), RotationMatrix);
+
+    public bool ContainsPoint(Vector3 point)
+    {
+        var rot = RotationMatrix;
+        var ux = Vector3.Transform(Vector3.UnitX, rot);
+        var uy = Vector3.Transform(Vector3.UnitY, rot);
+        var uz = Vector3.Transform(Vector3.UnitZ, rot);
+        var delta = point - Position;
+        return MathF.Abs(Vector3.Dot(delta, ux)) <= Width * 0.5f
+            && MathF.Abs(Vector3.Dot(delta, uy)) <= Height * 0.5f
+            && MathF.Abs(Vector3.Dot(delta, uz)) <= Depth * 0.5f;
+    }
 
     public float WidthFor(float imageAspect)
     {

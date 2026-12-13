@@ -351,7 +351,7 @@ public sealed class PlacementWindow : Window
                 plugin.Rooms.RefreshFlattened();
             }
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip(paused ? "Resume showing screens" : "Pause screens locally");
+                ImGui.SetTooltip(paused ? "Resume showing devices" : "Pause devices locally");
 
             ImGui.SetCursorScreenPos(new Vector2(rowOrigin.X + innerW - btnBox, rowOrigin.Y));
             if (Chrome.IconPill("##menu", FontAwesomeIcon.Bars, btnBox, Neon.Accent))
@@ -360,7 +360,7 @@ public sealed class PlacementWindow : Window
                 ImGui.SetTooltip("Room options");
 
             var metaPos = ImGui.GetCursorScreenPos();
-            var metaText = paused ? "Paused" : Ui.Count(room.Placements.Count, "screen");
+            var metaText = paused ? "Paused" : Ui.Count(room.Placements.Count, "device");
             var metaSize = ImGui.CalcTextSize(metaText);
 
             float pillH;
@@ -402,7 +402,7 @@ public sealed class PlacementWindow : Window
             if (room.Unplaceable > 0)
             {
                 ImGui.Spacing();
-                Ui.ErrorText($"{Ui.Count(room.Unplaceable, "screen")} could not be placed in any known house.");
+                Ui.ErrorText($"{Ui.Count(room.Unplaceable, "device")} could not be placed in any known house.");
             }
 
             if (expanded == room.Id)
@@ -481,7 +481,7 @@ public sealed class PlacementWindow : Window
         {
             var isPublic = room.Visibility == RoomVisibility.Public;
             ImGui.Spacing();
-            Chrome.SectionLabel(isPublic ? "Editors (can modify screens)" : "Whitelist & Editors");
+            Chrome.SectionLabel(isPublic ? "Editors (can modify devices)" : "Whitelist & Editors");
 
             if (room.Grants.Count == 0)
                 ImGui.TextDisabled(isPublic ? "No editors added yet." : "No one added yet.");
@@ -583,7 +583,7 @@ public sealed class PlacementWindow : Window
                     {
                         ImGui.PushID($"chm_{c.Id}");
                         var chmLabel = c.Name.Length > 0 ? c.Name : "Unnamed";
-                        ImGui.TextUnformatted($"Room {c.RoomNumber} — {chmLabel} ({Ui.Count(c.ScreenCount, "screen")})");
+                        ImGui.TextUnformatted($"Room {c.RoomNumber} — {chmLabel} ({Ui.Count(c.ScreenCount, "device")})");
                         if (evictConfirmId == c.Id)
                         {
                             Ui.ErrorText($"Permanently delete Room {c.RoomNumber}'s DesCast room?");
@@ -647,17 +647,17 @@ public sealed class PlacementWindow : Window
         }
         else if (sharedEditable is not null && count == 0)
         {
-            ImGui.TextWrapped($"You are an Editor on \"{sharedEditable.Name}\" — use Edit Screens to update it.");
+            ImGui.TextWrapped($"You are an Editor on \"{sharedEditable.Name}\" — use Edit Devices to update it.");
         }
         else if (count == 0)
         {
-            ImGui.TextDisabled("Add a screen to publish this room.");
+            ImGui.TextDisabled("Add a device to publish this room.");
         }
         else if (!sharing)
         {
             var btnLabel = existing is null
                 ? "Publish Room"
-                : $"Update Room ({Ui.Count(count, "screen")})";
+                : $"Update Room ({Ui.Count(count, "device")})";
 
             if (Chrome.NeonButton(btnLabel, Neon.Green, primary: true))
             {
@@ -793,13 +793,13 @@ public sealed class PlacementWindow : Window
 
         ImGui.SameLine(0f, 8f * Chrome.Scale);
         var canPlace = plugin.Game.CanPlaceHere();
-        if (Chrome.NeonButton("Edit Screens", Neon.Accent, disabled: !canPlace))
+        if (Chrome.NeonButton("Edit Devices", Neon.Accent, disabled: !canPlace))
             plugin.BuildWindowOpen = true;
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
         {
             ImGui.SetTooltip(canPlace
-                ? "Place or adjust screens in this room"
-                : (here is null ? "Step inside a house to edit screens" : "No build permission here"));
+                ? "Place or adjust devices in this room"
+                : (here is null ? "Step inside a house to edit devices" : "No build permission here"));
         }
 
         if (DateTimeOffset.UtcNow - copiedAt < TimeSpan.FromSeconds(2))

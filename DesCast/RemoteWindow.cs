@@ -14,6 +14,24 @@ public sealed class RemoteWindow : Window
     private readonly Plugin plugin;
 
     private ScreenPlacement? device;
+    private string activeChannel = string.Empty;
+
+    private CastSync ActiveCast => plugin.CastFor(activeChannel);
+
+    private void SelectDevice(ScreenPlacement picked)
+    {
+        var nextCh = ScreenPlacement.NormaliseChannel(picked.Channel);
+        if (!string.Equals(nextCh, activeChannel, StringComparison.Ordinal))
+        {
+            pendingSeekMs = null;
+            dragging = false;
+            cachedBarrierReady = -1;
+            cachedBarrierTotal = -1;
+            headingFor = int.MinValue;
+        }
+        device = picked;
+        activeChannel = nextCh;
+    }
 
     private const double SettleSeconds = 0.40;
 
@@ -34,11 +52,26 @@ public sealed class RemoteWindow : Window
     private string lastProbedUrl = string.Empty;
     private double linkDebounceLeft;
 
-    private bool songsWanted;
+    private bool songsOpen;
+    private bool focusSongsNext;
+    private readonly Chrome.WindowScaler queueScaler = new(
+        new Vector2(460, 360), new Vector2(540, 520), new Vector2(820, 960));
+    private readonly List<ScreenPlacement> controllableScratch = new();
 
     private bool showCollectionTab;
     private bool savingQueuePrompt;
     private string saveQueueName = string.Empty;
+    private int renamingFavIndex = -1;
+    private int renamingSqIndex = -1;
+    private string renameBuffer = string.Empty;
+    private bool focusRenameNext;
+
+    private void ClearRename()
+    {
+        renamingFavIndex = -1;
+        renamingSqIndex = -1;
+        focusRenameNext = false;
+    }
 
     public RemoteWindow(Plugin plugin)
         : base("DesCast remote##descast-remote")
@@ -67,7 +100,9 @@ public sealed class RemoteWindow : Window
     public override void OnClose()
     {
         Flush(force: true);
-        songsWanted = false;
+        songsOpen = false;
+        focusSongsNext = false;
+        ClearRename();
         plugin.ClearLinkPreview();
     }
 
@@ -123,16 +158,16 @@ public sealed class RemoteWindow : Window
     public override void Draw()
     {
         using var surface = Chrome.PushSurface();
-        var cast = plugin.Cast.Current;
         plugin.TargetHere(out var location, out _);
+        ResolveDevice(location);
+
+        var cast = ActiveCast.Current;
 
         if (cast is null)
         {
             pendingSeekMs = null;
             dragging = false;
         }
-
-        ResolveDevice(location);
 
         var isHost = plugin.Game.CanPlaceHere();
         var passed = plugin.Cast.RemotePassed;
@@ -158,7 +193,7 @@ public sealed class RemoteWindow : Window
         draw.AddRectFilled(new Vector2(barX, barY), new Vector2(barX + barW, barY + barH),
                            Neon.U(accent with { W = 0.55f }), 999f);
 
-        DrawPowerRow(l, accent);
+        DrawPowerRow(l, at, draw, accent);
         DrawPosition(l, at, draw, cast, canDrive, accent);
         DrawTransport(l, cast, canDrive, location, accent);
         DrawAddRow(l, cast, canDrive, location, accent);
@@ -167,7 +202,7 @@ public sealed class RemoteWindow : Window
         DrawHandRow(l, passed, canDrive, isHost, accent);
 
         DrawStatus(l, at, draw, location, devicesHereCount);
-        DrawBodyMenu();
+        DrawBodyMenu(location);
 
         Flush(force: false);
         DrawSongs(location, canDrive);
@@ -175,25 +210,64 @@ public sealed class RemoteWindow : Window
 
     private void ResolveDevice(GameView.HouseLocation? location)
     {
-        if (VolumeControl.AimedScreen is { } aimed) { device = aimed; return; }
+        if (VolumeControl.AimedScreen is { } aimed
+            && aimed.Kind is not (ScreenPlacement.EmitterKind.Info
+                or ScreenPlacement.EmitterKind.Dampener
+                or ScreenPlacement.EmitterKind.HouseLight))
+        {
+            SelectDevice(aimed);
+            return;
+        }
 
         if (location is not { } here) { device = null; return; }
-        if (device is not null && here.Matches(device)) return;
+        if (device is not null
+            && device.Kind is not (ScreenPlacement.EmitterKind.Info
+                or ScreenPlacement.EmitterKind.Dampener
+                or ScreenPlacement.EmitterKind.HouseLight)
+            && here.Matches(device))
+        {
+            SelectDevice(device);
+            return;
+        }
 
         device = null;
 
-        ScreenPlacement? only = null;
-        var count = 0;
-        foreach (var s in plugin.DevicesHere(here))
-        {
-            only = s;
-            if (++count > 1) return;
-        }
-
-        if (count == 1) device = only;
+        CollectControllableDevices(here, controllableScratch);
+        if (controllableScratch.Count == 1)
+            SelectDevice(controllableScratch[0]);
     }
 
-    private void DrawPowerRow(RemoteLayout l, Vector4 accent)
+    private static bool SameControllable(ScreenPlacement a, ScreenPlacement b)
+    {
+        var aMusic = a.Kind == ScreenPlacement.EmitterKind.Music || Plugin.IsSilentSpeaker(a);
+        var bMusic = b.Kind == ScreenPlacement.EmitterKind.Music || Plugin.IsSilentSpeaker(b);
+        return aMusic == bMusic
+            && string.Equals(a.Name.Trim(), b.Name.Trim(), StringComparison.OrdinalIgnoreCase)
+            && string.Equals(
+                ScreenPlacement.NormaliseChannel(a.Channel),
+                ScreenPlacement.NormaliseChannel(b.Channel),
+                StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void CollectControllableDevices(GameView.HouseLocation location, List<ScreenPlacement> into)
+    {
+        into.Clear();
+        foreach (var s in plugin.DevicesHere(location))
+        {
+            if (s.Kind is ScreenPlacement.EmitterKind.Info
+                    or ScreenPlacement.EmitterKind.Dampener
+                    or ScreenPlacement.EmitterKind.HouseLight) continue;
+
+            var dup = false;
+            for (var i = 0; i < into.Count; i++)
+            {
+                if (SameControllable(into[i], s)) { dup = true; break; }
+            }
+            if (!dup) into.Add(s);
+        }
+    }
+
+    private void DrawPowerRow(RemoteLayout l, Vector2 at, ImDrawListPtr draw, Vector4 accent)
     {
         var on = device?.Powered ?? false;
 
@@ -209,6 +283,22 @@ public sealed class RemoteWindow : Window
                 : on ? $"Switch “{Short(device.Name)}” off"
                      : $"Switch “{Short(device.Name)}” on");
 
+        var isMusic = device is not null
+                      && (device.Kind == ScreenPlacement.EmitterKind.Music || Plugin.IsSilentSpeaker(device));
+        if (activeChannel.Length > 0 || isMusic)
+        {
+            var badge = isMusic
+                ? (activeChannel.Length > 0 ? $"MUSIC · {activeChannel}" : "MUSIC")
+                : activeChannel.ToUpperInvariant();
+            using (Chrome.PushLabelFont())
+            {
+                var bs = ImGui.CalcTextSize(Chrome.Fit(badge, l.Unit * 1.15f));
+                var bx = at.X + l.Col1 + (l.Unit - bs.X) * 0.5f;
+                var by = at.Y + l.YPower + (l.Unit - bs.Y) * 0.5f;
+                draw.AddText(new Vector2(bx, by), Neon.U(isMusic ? accent : Neon.Dim), Chrome.Fit(badge, l.Unit * 1.15f));
+            }
+        }
+
         ImGui.SetCursorPos(new Vector2(l.Col2, l.YPower));
         if (Chrome.IconPill("close", FontAwesomeIcon.Times, l.Unit, accent, subtle: true))
             IsOpen = false;
@@ -220,7 +310,7 @@ public sealed class RemoteWindow : Window
         CastState? cast, bool canDrive, Vector4 accent)
     {
         var total = cast is null ? 0 : TotalMs(cast);
-        var room = cast is null ? 0 : pendingSeekMs ?? plugin.Cast.PositionMs;
+        var room = cast is null ? 0 : pendingSeekMs ?? ActiveCast.PositionMs;
 
         if (!dragging) scrubMs = room;
 
@@ -291,11 +381,11 @@ public sealed class RemoteWindow : Window
         ImGui.SetCursorPos(new Vector2(l.Col0, l.YTransport));
         if (Chrome.IconPill("back", FontAwesomeIcon.Backward, l.Unit, accent,
                             disabled: !live || !canDrive))
-            Want((pendingSeekMs ?? plugin.Cast.PositionMs) - SkipMs, total);
+            Want((pendingSeekMs ?? ActiveCast.PositionMs) - SkipMs, total);
         Tip(!live ? "Nothing is playing"
             : canDrive ? "Back 10 seconds" : "Ask the house owner to pass the remote");
 
-        var hasQueue = plugin.Cast.Queue.Items.Count > 0;
+        var hasQueue = ActiveCast.Queue.Items.Count > 0;
         var cannotCast = CannotCast(location);
         var canStartQueue = !live && hasQueue && canDrive && cannotCast is null
                             && device is not null && location is not null;
@@ -312,11 +402,11 @@ public sealed class RemoteWindow : Window
             if (!live)
             {
                 if (device is not null && location is { } here)
-                    Report(plugin.Cast.PlayQueue(device.Name, here.Id));
+                    Report(ActiveCast.PlayQueue(device.Name, here.Id));
             }
             else
             {
-                Report(paused ? plugin.Cast.ResumeCast() : plugin.Cast.PauseCast());
+                Report(paused ? ActiveCast.ResumeCast() : ActiveCast.PauseCast());
             }
         }
 
@@ -331,7 +421,7 @@ public sealed class RemoteWindow : Window
         ImGui.SetCursorPos(new Vector2(l.Col2, l.YTransport));
         if (Chrome.IconPill("fwd", FontAwesomeIcon.Forward, l.Unit, accent,
                             disabled: !live || !canDrive))
-            Want((pendingSeekMs ?? plugin.Cast.PositionMs) + SkipMs, total);
+            Want((pendingSeekMs ?? ActiveCast.PositionMs) + SkipMs, total);
         Tip(!live ? "Nothing is playing"
             : canDrive ? "Forward 10 seconds" : "Ask the house owner to pass the remote");
     }
@@ -340,12 +430,12 @@ public sealed class RemoteWindow : Window
         RemoteLayout l, CastState? cast, bool canDrive, GameView.HouseLocation? location,
         Vector4 accent)
     {
-        var repeat = plugin.Cast.Queue.Repeat;
+        var repeat = ActiveCast.Queue.Repeat;
         var canRepeat = canDrive && plugin.Relay.Live;
         ImGui.SetCursorPos(new Vector2(l.Col0, l.YAdd));
         if (Chrome.IconPill("repeat", FontAwesomeIcon.Sync, l.Unit, accent,
                             disabled: !canRepeat, lit: repeat))
-            plugin.Cast.Queue.SetRepeat(!repeat);
+            ActiveCast.Queue.SetRepeat(!repeat);
         Tip(!canDrive ? "Ask the house owner to pass the remote"
             : !plugin.Relay.Live ? "Not connected"
             : repeat ? "Repeat: ON — click to stop at end of queue"
@@ -355,13 +445,16 @@ public sealed class RemoteWindow : Window
         var cannotAdd = CannotAdd(location);
         if (Chrome.IconPill("add", FontAwesomeIcon.Plus, l.Unit, accent,
                             disabled: cannotAdd is not null))
-            songsWanted = true;
-        Tip(cannotAdd ?? "Put something on — opens the songs window");
+        {
+            songsOpen = true;
+            focusSongsNext = true;
+        }
+        Tip(cannotAdd ?? "Open Queue Manager");
 
         ImGui.SetCursorPos(new Vector2(l.Col2, l.YAdd));
         if (Chrome.IconPill("next", FontAwesomeIcon.StepForward, l.Unit, accent,
                             disabled: cast is null || !canDrive))
-            Report(plugin.Cast.NextInQueue());
+            Report(ActiveCast.NextInQueue());
         Tip(cast is null ? "Nothing to skip"
             : canDrive ? "Next in the queue" : "Take the remote to skip");
     }
@@ -422,8 +515,8 @@ public sealed class RemoteWindow : Window
                             glow: armed ? MathF.Round(9.5f * Chrome.Scale) : 0f))
         {
             pendingSeekMs = null;
-            Report(plugin.Cast.StopCast());
-            plugin.Cast.Queue.Clear();
+            Report(ActiveCast.StopCast());
+            ActiveCast.Queue.Clear();
         }
 
         Tip(!canDrive ? "Ask the house owner to pass the remote"
@@ -435,15 +528,15 @@ public sealed class RemoteWindow : Window
         GameView.HouseLocation? location, int screensHere)
     {
         var said = problem
-                   ?? plugin.Cast.LastSendProblem
-                   ?? plugin.Cast.Queue.Problem
+                   ?? ActiveCast.LastSendProblem
+                   ?? ActiveCast.Queue.Problem
                    ?? (plugin.QueueReading ? "reading that link…" : null)
                    ?? (plugin.Deps.Busy ? "Installing media tools…" : null)
-                   ?? (plugin.Cast.BarrierActive ? BarrierStatusText() : null)
-                   ?? (plugin.Cast.State == CastSync.Phase.Loading ? "Buffering…" : null)
-                   ?? (plugin.Cast.State == CastSync.Phase.Waiting ? "Ready — starting…" : null)
+                   ?? (ActiveCast.BarrierActive ? BarrierStatusText() : null)
+                   ?? (ActiveCast.State == CastSync.Phase.Loading ? "Buffering…" : null)
+                   ?? (ActiveCast.State == CastSync.Phase.Waiting ? "Ready — starting…" : null)
                    ?? (device is null ? WhyNoDevice(location, screensHere) : null)
-                   ?? (plugin.Cast.State == CastSync.Phase.Failed
+                   ?? (ActiveCast.State == CastSync.Phase.Failed
                            ? "this one would not play here" : null);
 
         ImGui.SetCursorPos(new Vector2(l.Pad, l.YStatus));
@@ -462,9 +555,30 @@ public sealed class RemoteWindow : Window
          : screensHere == 0 ? null
          : "look at a screen";
 
-    private void DrawBodyMenu()
+    private void DrawBodyMenu(GameView.HouseLocation? location)
     {
         if (!ImGui.BeginPopupContextWindow("##remote-menu")) return;
+
+        if (location is { } loc)
+        {
+            CollectControllableDevices(loc, controllableScratch);
+            if (controllableScratch.Count > 0)
+            {
+                ImGui.TextDisabled("Device / Channel");
+                for (var i = 0; i < controllableScratch.Count; i++)
+                {
+                    var s = controllableScratch[i];
+                    var kindTag = s.Kind == ScreenPlacement.EmitterKind.Music || Plugin.IsSilentSpeaker(s)
+                        ? "Music" : "Video";
+                    var ch = ScreenPlacement.NormaliseChannel(s.Channel);
+                    var chTag = ch.Length > 0 ? $" · {ch}" : " · Main";
+                    var isSelected = device is not null && SameControllable(s, device);
+                    if (ImGui.MenuItem($"{Short(s.Name)} ({kindTag}{chTag})##dev_{i}", string.Empty, isSelected))
+                        SelectDevice(s);
+                }
+                ImGui.Separator();
+            }
+        }
 
         if (ImGui.MenuItem("Close")) IsOpen = false;
 
@@ -481,240 +595,295 @@ public sealed class RemoteWindow : Window
 
     private void DrawSongs(GameView.HouseLocation? location, bool canDrive)
     {
-        const string id = "##descast-songs";
-
-        if (songsWanted)
+        if (!songsOpen)
         {
-            ImGui.OpenPopup(id);
-            songsWanted = false;
-        }
-
-        var centre = ImGui.GetMainViewport().GetCenter();
-        ImGui.SetNextWindowPos(centre, ImGuiCond.Appearing, new Vector2(0.5f, 0.5f));
-        ImGui.SetNextWindowSize(
-            new Vector2(MathF.Min(MathF.Round(490f * Chrome.Scale), ImGui.GetMainViewport().Size.X * 0.90f), 0f),
-            ImGuiCond.Always);
-
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding,
-                           new Vector2(Chrome.Pad, Chrome.Pad));
-
-        if (!ImGui.BeginPopup(id))
-        {
-            ImGui.PopStyleVar();
             lastInputText = string.Empty;
             lastProbedUrl = string.Empty;
             linkDebounceLeft = 0.0;
             savingQueuePrompt = false;
+            ClearRename();
             return;
         }
 
-        if (Chrome.NeonButton("Queue##tab-q", Neon.Accent, primary: !showCollectionTab))
-            showCollectionTab = false;
-
-        ImGui.SameLine();
-
-        var collCount = plugin.Config.FavoriteVideos.Count + plugin.Config.SavedQueues.Count;
-        var collLabel = collCount > 0 ? $"Video Collection ({collCount})##tab-c" : "Video Collection##tab-c";
-        if (Chrome.NeonButton(collLabel, Neon.Accent, primary: showCollectionTab))
-            showCollectionTab = true;
-
-        ImGui.Spacing();
-        ImGui.Separator();
-        ImGui.Spacing();
-
-        if (showCollectionTab)
+        queueScaler.PreDraw();
+        var centre = ImGui.GetMainViewport().GetCenter();
+        ImGui.SetNextWindowPos(centre, ImGuiCond.FirstUseEver, new Vector2(0.5f, 0.5f));
+        if (focusSongsNext)
         {
-            if (DrawCollection(canDrive, location)) Finish();
+            ImGui.SetNextWindowFocus();
+            focusSongsNext = false;
         }
-        else
+
+        const ImGuiWindowFlags queueFlags = ImGuiWindowFlags.NoTitleBar
+            | ImGuiWindowFlags.NoCollapse
+            | ImGuiWindowFlags.NoBackground
+            | ImGuiWindowFlags.NoScrollbar
+            | ImGuiWindowFlags.NoScrollWithMouse;
+
+        var visible = ImGui.Begin("Queue Manager##descast-songs", ref songsOpen, queueFlags);
+        if (visible)
         {
-            var pasteBox = ImGui.GetFrameHeight();
-            var pasteReserve = pasteBox + 6f * Chrome.Scale;
-            ImGui.SetNextItemWidth(MathF.Max(120f, ImGui.GetContentRegionAvail().X - pasteReserve));
-            var edited = ImGui.InputTextWithHint("##link", "paste a link", ref linkBuffer, 2048);
-            var deactivatedAfterEdit = ImGui.IsItemDeactivatedAfterEdit();
-            var enterWhileFocused = ImGui.IsItemFocused() && ImGui.IsKeyPressed(ImGuiKey.Enter);
+            var pos = ImGui.GetWindowPos();
+            var size = ImGui.GetWindowSize();
+            queueScaler.Record(size);
+            Chrome.PaintShell(pos, size);
 
-            ImGui.SameLine(0f, 6f * Chrome.Scale);
-            var pastedClipboard = false;
-            if (Chrome.IconPill("##paste-link", FontAwesomeIcon.Paste, pasteBox, Neon.Accent))
+            if (Chrome.WindowHeader("Queue Manager", null, out var bodyTopY))
+                CloseSongs();
+
+            if (songsOpen)
             {
-                var clip = ImGui.GetClipboardText();
-                if (!string.IsNullOrWhiteSpace(clip))
-                {
-                    linkBuffer = clip.Trim();
-                    pastedClipboard = true;
-                }
-            }
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Paste link from clipboard");
+                var pad = Chrome.Pad;
+                ImGui.SetCursorPos(new Vector2(pad, bodyTopY));
+                var bodySize = new Vector2(
+                    MathF.Max(1f, size.X - pad * 2f),
+                    MathF.Max(1f, size.Y - bodyTopY - pad));
 
-            var trimmed = linkBuffer.Trim();
-            if (edited || pastedClipboard || !string.Equals(linkBuffer, lastInputText, StringComparison.Ordinal))
-            {
-                var jumped = pastedClipboard || Math.Abs(linkBuffer.Length - lastInputText.Length) >= 8;
-                lastInputText = linkBuffer;
-
-                if (trimmed.Length == 0)
+                if (ImGui.BeginChild("##queue-body", bodySize, false))
                 {
-                    lastProbedUrl = string.Empty;
-                    linkDebounceLeft = 0.0;
-                    problem = null;
-                    plugin.ClearLinkPreview();
-                }
-                else if (Plugin.IsWebUrl(trimmed))
-                {
-                    problem = null;
-                    if (!string.Equals(trimmed, lastProbedUrl, StringComparison.Ordinal))
+                    if (location is { } locTarget)
                     {
-                        if (jumped)
+                        CollectControllableDevices(locTarget, controllableScratch);
+                        var currentLabel = device is null
+                            ? "Select device / channel..."
+                            : $"{Short(device.Name)} ({(PrefixFor() ? "Music" : "Video")}{(activeChannel.Length > 0 ? $" · {activeChannel}" : " · Main")})";
+                        ImGui.SetNextItemWidth(ImGui.GetContentRegionAvail().X);
+                        if (ImGui.BeginCombo("##target-dev", currentLabel))
                         {
-                            lastProbedUrl = trimmed;
-                            linkDebounceLeft = 0.0;
-                            plugin.BeginLinkPreview(trimmed, PrefixFor());
+                            for (var i = 0; i < controllableScratch.Count; i++)
+                            {
+                                var s = controllableScratch[i];
+                                var isMusic = s.Kind == ScreenPlacement.EmitterKind.Music || Plugin.IsSilentSpeaker(s);
+                                var ch = ScreenPlacement.NormaliseChannel(s.Channel);
+                                var label = $"{Short(s.Name)} ({(isMusic ? "Music" : "Video")}{(ch.Length > 0 ? $" · {ch}" : " · Main")})##pick_{i}";
+                                if (ImGui.Selectable(label, device is not null && SameControllable(s, device)))
+                                    SelectDevice(s);
+                            }
+                            ImGui.EndCombo();
                         }
-                        else
+                        ImGui.Spacing();
+                    }
+
+                    if (Chrome.NeonButton("Queue##tab-q", Neon.Accent, primary: !showCollectionTab))
+                    {
+                        showCollectionTab = false;
+                        ClearRename();
+                    }
+
+                    ImGui.SameLine();
+
+                    var collCount = plugin.Config.FavoriteVideos.Count + plugin.Config.SavedQueues.Count;
+                    var collLabel = collCount > 0 ? $"Video Collection ({collCount})##tab-c" : "Video Collection##tab-c";
+                    if (Chrome.NeonButton(collLabel, Neon.Accent, primary: showCollectionTab))
+                        showCollectionTab = true;
+
+                    ImGui.Spacing();
+                    ImGui.Separator();
+                    ImGui.Spacing();
+
+                    if (showCollectionTab)
+                    {
+                        DrawCollection(canDrive, location);
+                    }
+                    else
+                    {
+                        var pasteBox = ImGui.GetFrameHeight();
+                        var pasteReserve = pasteBox + 6f * Chrome.Scale;
+                        ImGui.SetNextItemWidth(MathF.Max(120f, ImGui.GetContentRegionAvail().X - pasteReserve));
+                        var edited = ImGui.InputTextWithHint("##link", "Paste a link...", ref linkBuffer, 2048);
+                        var deactivatedAfterEdit = ImGui.IsItemDeactivatedAfterEdit();
+                        var enterWhileFocused = ImGui.IsItemFocused() && ImGui.IsKeyPressed(ImGuiKey.Enter);
+
+                        ImGui.SameLine(0f, 6f * Chrome.Scale);
+                        var pastedClipboard = false;
+                        if (Chrome.IconPill("##paste-link", FontAwesomeIcon.Paste, pasteBox, Neon.Accent))
                         {
-                            linkDebounceLeft = 0.45;
+                            var clip = ImGui.GetClipboardText();
+                            if (!string.IsNullOrWhiteSpace(clip))
+                            {
+                                linkBuffer = clip.Trim();
+                                pastedClipboard = true;
+                            }
                         }
+                        if (ImGui.IsItemHovered())
+                            ImGui.SetTooltip("Paste link from clipboard");
+
+                        var trimmed = linkBuffer.Trim();
+                        if (edited || pastedClipboard || !string.Equals(linkBuffer, lastInputText, StringComparison.Ordinal))
+                        {
+                            var jumped = pastedClipboard || Math.Abs(linkBuffer.Length - lastInputText.Length) >= 8;
+                            lastInputText = linkBuffer;
+
+                            if (trimmed.Length == 0)
+                            {
+                                lastProbedUrl = string.Empty;
+                                linkDebounceLeft = 0.0;
+                                problem = null;
+                                plugin.ClearLinkPreview();
+                            }
+                            else if (Plugin.IsWebUrl(trimmed))
+                            {
+                                problem = null;
+                                if (!string.Equals(trimmed, lastProbedUrl, StringComparison.Ordinal))
+                                {
+                                    if (jumped)
+                                    {
+                                        lastProbedUrl = trimmed;
+                                        linkDebounceLeft = 0.0;
+                                        plugin.BeginLinkPreview(trimmed, PrefixFor());
+                                    }
+                                    else
+                                    {
+                                        linkDebounceLeft = 0.45;
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                linkDebounceLeft = 0.0;
+                            }
+                        }
+
+                        if (deactivatedAfterEdit || enterWhileFocused)
+                        {
+                            if (trimmed.Length > 0 && Plugin.IsWebUrl(trimmed))
+                            {
+                                problem = null;
+                                linkDebounceLeft = 0.0;
+                                if (!string.Equals(trimmed, lastProbedUrl, StringComparison.Ordinal))
+                                {
+                                    lastProbedUrl = trimmed;
+                                    plugin.BeginLinkPreview(trimmed, PrefixFor());
+                                }
+                            }
+                            else if (trimmed.Length > 0)
+                            {
+                                problem = "That does not look like a link. Paste a YouTube or video address.";
+                                plugin.ClearLinkPreview();
+                            }
+                        }
+                        else if (linkDebounceLeft > 0.0)
+                        {
+                            linkDebounceLeft -= Math.Clamp(ImGui.GetIO().DeltaTime, 0f, 0.25f);
+                            if (linkDebounceLeft <= 0.0 && Plugin.IsWebUrl(trimmed)
+                                && !string.Equals(trimmed, lastProbedUrl, StringComparison.Ordinal))
+                            {
+                                lastProbedUrl = trimmed;
+                                plugin.BeginLinkPreview(trimmed, PrefixFor());
+                            }
+                        }
+
+                        var preview = plugin.Preview;
+                        if (preview is { Reading: true })
+                        {
+                            ImGui.Spacing();
+                            ImGui.TextDisabled("Reading link...");
+                        }
+                        else if (preview is { Failure: { } failure })
+                        {
+                            ImGui.Spacing();
+                            Ui.ErrorText(failure);
+                        }
+                        else if (preview is not null)
+                        {
+                            ImGui.Spacing();
+                            DrawPreview(preview);
+                        }
+                        else if (problem is { Length: > 0 })
+                        {
+                            ImGui.Spacing();
+                            Ui.ErrorText(problem);
+                        }
+
+                        ImGui.Spacing();
+                        ImGui.Separator();
+                        ImGui.Spacing();
+
+                        var cannotAdd = CannotAdd(location);
+                        var ready = preview is { Reading: false, Failure: null, Count: > 0 };
+
+                        if (Chrome.NeonButton("Add to queue", Neon.Accent, primary: false,
+                                              disabled: !ready || cannotAdd is not null)
+                            && preview is not null)
+                        {
+                            plugin.CommitLinkPreview(preview, start: false, target: string.Empty, house: 0, channel: activeChannel);
+                            ClearLinkInput();
+                        }
+
+                        ImGui.SameLine();
+
+                        var cannotCast = CannotCast(location);
+                        var playable = ready && canDrive && cannotCast is null;
+
+                        if (Chrome.NeonButton(preview is { Count: > 1 } ? "Play the whole list" : "Play it now",
+                                              Neon.Green, primary: true, disabled: !playable)
+                            && preview is not null && device is not null && location is { } here)
+                        {
+                            plugin.CommitLinkPreview(preview, start: true, target: device.Name, house: here.Id, channel: activeChannel);
+                            ClearLinkInput();
+                        }
+
+                        if (ready && preview is not null)
+                        {
+                            ImGui.SameLine();
+                            if (preview.Items.Count == 1)
+                            {
+                                var pItem = preview.Items[0];
+                                var starred = IsFavorited(pItem.Source);
+                                if (Chrome.IconPill("##fav-preview", FontAwesomeIcon.Star, ImGui.GetFrameHeight(),
+                                                    starred ? Neon.Amber : Neon.Dim, lit: starred))
+                                    ToggleFavorite(pItem.Source, pItem.Title.Length > 0 ? pItem.Title : preview.Heading);
+                                if (ImGui.IsItemHovered())
+                                    ImGui.SetTooltip(starred ? "Remove from Video Collection" : "Save to Video Collection");
+                            }
+                            else
+                            {
+                                if (Chrome.IconPill("##save-preview-col", FontAwesomeIcon.Bookmark, ImGui.GetFrameHeight(), Neon.Accent))
+                                {
+                                    var name = preview.Heading.Length > 0 ? preview.Heading : "Saved Playlist";
+                                    SaveItemsAsCollection(name, preview.Items);
+                                    problem = $"Saved \"{name}\" to Video Collection.";
+                                }
+                                if (ImGui.IsItemHovered())
+                                    ImGui.SetTooltip("Save playlist to Video Collection");
+                            }
+                        }
+
+                        if ((cannotAdd ?? (canDrive ? cannotCast : null)) is { } why)
+                        {
+                            ImGui.SameLine();
+                            ImGui.TextDisabled(why);
+                        }
+
+                        ImGui.Spacing();
+                        DrawQueue(canDrive, location);
                     }
                 }
-                else
-                {
-                    linkDebounceLeft = 0.0;
-                }
+                ImGui.EndChild();
             }
-
-            if (deactivatedAfterEdit || enterWhileFocused)
-            {
-                if (trimmed.Length > 0 && Plugin.IsWebUrl(trimmed))
-                {
-                    problem = null;
-                    linkDebounceLeft = 0.0;
-                    if (!string.Equals(trimmed, lastProbedUrl, StringComparison.Ordinal))
-                    {
-                        lastProbedUrl = trimmed;
-                        plugin.BeginLinkPreview(trimmed, PrefixFor());
-                    }
-                }
-                else if (trimmed.Length > 0)
-                {
-                    problem = "That does not look like a link. Paste a YouTube or video address.";
-                    plugin.ClearLinkPreview();
-                }
-            }
-            else if (linkDebounceLeft > 0.0)
-            {
-                linkDebounceLeft -= Math.Clamp(ImGui.GetIO().DeltaTime, 0f, 0.25f);
-                if (linkDebounceLeft <= 0.0 && Plugin.IsWebUrl(trimmed)
-                    && !string.Equals(trimmed, lastProbedUrl, StringComparison.Ordinal))
-                {
-                    lastProbedUrl = trimmed;
-                    plugin.BeginLinkPreview(trimmed, PrefixFor());
-                }
-            }
-
-            var preview = plugin.Preview;
-            ImGui.Spacing();
-
-            if (preview is null)
-                ImGui.TextDisabled("Paste a link — reads automatically. Nothing is added until you say so.");
-            else if (preview.Reading)
-                ImGui.TextDisabled("reading that link…");
-            else if (preview.Failure is { } failure)
-                Ui.ErrorText(failure);
-            else
-                DrawPreview(preview);
-
-            ImGui.Spacing();
-            ImGui.Separator();
-            ImGui.Spacing();
-
-            var cannotAdd = CannotAdd(location);
-            var ready = preview is { Reading: false, Failure: null, Count: > 0 };
-
-            if (Chrome.NeonButton("Add to queue", Neon.Accent, primary: false,
-                                  disabled: !ready || cannotAdd is not null)
-                && preview is not null)
-            {
-                plugin.CommitLinkPreview(preview, start: false, target: string.Empty, house: 0);
-                Finish();
-            }
-
-            ImGui.SameLine();
-
-            var cannotCast = CannotCast(location);
-            var playable = ready && canDrive && cannotCast is null;
-
-            if (Chrome.NeonButton(preview is { Count: > 1 } ? "Play the whole list" : "Play it now",
-                                  Neon.Green, primary: true, disabled: !playable)
-                && preview is not null && device is not null && location is { } here)
-            {
-                plugin.CommitLinkPreview(preview, start: true, target: device.Name, house: here.Id);
-                Finish();
-            }
-
-            if (ready && preview is not null)
-            {
-                ImGui.SameLine();
-                if (preview.Items.Count == 1)
-                {
-                    var pItem = preview.Items[0];
-                    var starred = IsFavorited(pItem.Source);
-                    if (Chrome.IconPill("##fav-preview", FontAwesomeIcon.Star, ImGui.GetFrameHeight(),
-                                        starred ? Neon.Accent : Neon.Dim, lit: starred))
-                        ToggleFavorite(pItem.Source, pItem.Title.Length > 0 ? pItem.Title : preview.Heading);
-                    if (ImGui.IsItemHovered())
-                        ImGui.SetTooltip(starred ? "Remove from Video Collection" : "Save to Video Collection");
-                }
-                else
-                {
-                    if (Chrome.IconPill("##save-preview-col", FontAwesomeIcon.Bookmark, ImGui.GetFrameHeight(), Neon.Accent))
-                    {
-                        var name = preview.Heading.Length > 0 ? preview.Heading : "Saved Playlist";
-                        SaveItemsAsCollection(name, preview.Items);
-                        problem = $"Saved \"{name}\" to Video Collection.";
-                    }
-                    if (ImGui.IsItemHovered())
-                        ImGui.SetTooltip("Save playlist to Video Collection");
-                }
-            }
-
-            ImGui.SameLine();
-            if (Chrome.NeonButton("Close", Neon.Dim, primary: false)) Finish();
-
-            if ((cannotAdd ?? (canDrive ? cannotCast : null)) is { } why)
-            {
-                ImGui.SameLine();
-                ImGui.TextDisabled(why);
-            }
-
-            ImGui.Spacing();
-            if (DrawQueue(canDrive, location)) Finish();
         }
+        ImGui.End();
 
-        if (showCollectionTab)
-        {
-            ImGui.Spacing();
-            if (Chrome.NeonButton("Close##col-close", Neon.Dim, primary: false)) Finish();
-        }
-
-        ImGui.EndPopup();
-        ImGui.PopStyleVar();
-
-        void Finish()
+        void ClearLinkInput()
         {
             linkBuffer = string.Empty;
             lastInputText = string.Empty;
             lastProbedUrl = string.Empty;
             linkDebounceLeft = 0.0;
-            savingQueuePrompt = false;
+            problem = null;
             plugin.ClearLinkPreview();
-            ImGui.CloseCurrentPopup();
+        }
+
+        void CloseSongs()
+        {
+            ClearLinkInput();
+            savingQueuePrompt = false;
+            ClearRename();
+            songsOpen = false;
         }
     }
 
-    private bool PrefixFor() => device is not null && Plugin.IsSilentSpeaker(device);
+    private bool PrefixFor() => device is not null && (device.Kind == ScreenPlacement.EmitterKind.Music || Plugin.IsSilentSpeaker(device));
 
     private static void DrawPreview(Plugin.LinkPreview preview)
     {
@@ -736,20 +905,44 @@ public sealed class RemoteWindow : Window
         ImGui.EndChild();
     }
 
-    private bool DrawQueue(bool canDrive, GameView.HouseLocation? location)
+    private void DrawQueue(bool canDrive, GameView.HouseLocation? location)
     {
-        var queue = plugin.Cast.Queue;
+        var queue = ActiveCast.Queue;
         var count = queue.Items.Count;
 
+        var toggleLine = MathF.Max(20f * Chrome.TextScale, ImGui.GetTextLineHeight());
+        var labelOffY = (toggleLine - ImGui.GetTextLineHeight()) * 0.5f;
+        var toggleY = ImGui.GetCursorPosY();
+
         var bucket = queue.Bucket;
-        if (ImGui.Checkbox("Let everyone add", ref bucket)) queue.SetBucket(bucket);
+        if (Chrome.Toggle("##bucket", ref bucket)) queue.SetBucket(bucket);
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip(
                 "Everybody in the room gets this window, and can take their own items back "
                 + "out.\nPlay, skip and reordering stay with whoever is holding the remote.\n"
                 + "Pause is everybody's either way.");
+        ImGui.SameLine(0f, 8f * Chrome.Scale);
+        ImGui.SetCursorPosY(toggleY + labelOffY);
+        ImGui.TextUnformatted("Let everyone add");
 
-        var cast = plugin.Cast.Current;
+        var autoplay = queue.Autoplay;
+        ImGui.SameLine(0f, 18f * Chrome.Scale);
+        ImGui.SetCursorPosY(toggleY);
+        if (!canDrive) ImGui.BeginDisabled();
+        if (Chrome.Toggle("##autoplay", ref autoplay)) queue.SetAutoplay(autoplay);
+        if (!canDrive) ImGui.EndDisabled();
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip(canDrive
+                ? "Continuously run this queue against UTC time, even when entering an empty room."
+                : "Ask the house owner to pass the remote to change Autoplay.");
+        ImGui.SameLine(0f, 8f * Chrome.Scale);
+        ImGui.SetCursorPosY(toggleY + labelOffY);
+        if (canDrive) ImGui.TextUnformatted("Autoplay (UTC)");
+        else ImGui.TextDisabled("Autoplay (UTC)");
+
+        ImGui.SetCursorPosY(toggleY + toggleLine + 6f * Chrome.Scale);
+
+        var cast = ActiveCast.Current;
         var playing = cast is null ? -1 : queue.IndexOf(cast.Source);
 
         if (count == 0)
@@ -757,13 +950,15 @@ public sealed class RemoteWindow : Window
             if (cast is not null)
             {
                 var playingFav = IsFavorited(cast.Source);
-                if (ImGui.SmallButton(playingFav ? "Saved *" : "Save current *"))
+                if (Chrome.NeonButton(playingFav ? "Saved to Collection" : "Save Current",
+                                      playingFav ? Neon.Amber : Neon.Accent, primary: playingFav))
                     ToggleFavorite(cast.Source, CollectionTitleFor(cast.Source));
                 if (ImGui.IsItemHovered())
                     ImGui.SetTooltip(playingFav ? "Remove current video from Video Collection" : "Save current video to Video Collection");
+                ImGui.Spacing();
             }
             ImGui.TextDisabled("Nothing queued.");
-            return false;
+            return;
         }
 
         if (headingFor != playing || headingOf != count)
@@ -775,9 +970,13 @@ public sealed class RemoteWindow : Window
                 : $"{Ui.Count(count, "item")} queued";
         }
 
+        var headY = ImGui.GetCursorPosY();
+        var btnH = ImGui.GetFrameHeight();
+        ImGui.SetCursorPosY(headY + MathF.Max(0f, (btnH - ImGui.GetTextLineHeight()) * 0.5f));
         ImGui.TextDisabled(heading);
-        ImGui.SameLine();
-        if (ImGui.SmallButton("Save Queue"))
+        ImGui.SameLine(0f, 12f * Chrome.Scale);
+        ImGui.SetCursorPosY(headY);
+        if (Chrome.NeonButton("Save Queue", Neon.Accent, primary: false))
         {
             savingQueuePrompt = true;
             var seed = queue.Items[0].Title.Length > 0 ? queue.Items[0].Title : "Watch Party";
@@ -788,12 +987,13 @@ public sealed class RemoteWindow : Window
 
         if (savingQueuePrompt)
         {
+            ImGui.Spacing();
             ImGui.SetNextItemWidth(220f * Chrome.Scale);
             var saveEnter = ImGui.InputTextWithHint(
                 "##saveq-name", "Collection name", ref saveQueueName, 48,
                 ImGuiInputTextFlags.EnterReturnsTrue);
             ImGui.SameLine();
-            if ((ImGui.SmallButton("Save##do-saveq") || saveEnter) && count > 0)
+            if ((Chrome.NeonButton("Save##do-saveq", Neon.Green, primary: true) || saveEnter) && count > 0)
             {
                 var name = saveQueueName.Trim();
                 if (name.Length == 0) name = "Saved Queue";
@@ -801,17 +1001,22 @@ public sealed class RemoteWindow : Window
                 savingQueuePrompt = false;
             }
             ImGui.SameLine();
-            if (ImGui.SmallButton("Cancel##cancel-saveq"))
+            if (Chrome.NeonButton("Cancel##cancel-saveq", Neon.Dim, primary: false))
                 savingQueuePrompt = false;
         }
+
+        ImGui.Spacing();
 
         var canPlayRow = canDrive && CannotCast(location) is null
                          && device is not null && location is not null;
 
-        var rows = Math.Min(count, 6);
-        ImGui.BeginChild("##queue-rows",
-                         new Vector2(0f, rows * ImGui.GetTextLineHeightWithSpacing() + 6f * Chrome.Scale),
-                         false);
+        var listH = MathF.Max(110f * Chrome.Scale, ImGui.GetContentRegionAvail().Y);
+        ImGui.BeginChild("##queue-rows", new Vector2(0f, listH), false);
+
+        var rowBtn = MathF.Round(24f * Chrome.Scale);
+        var btnGap = MathF.Round(4f * Chrome.Scale);
+        var rowPadX = MathF.Round(6f * Chrome.Scale);
+        var rowGap = MathF.Round(4f * Chrome.Scale);
 
         var playIdx = -1;
         var remove = -1;
@@ -821,59 +1026,93 @@ public sealed class RemoteWindow : Window
         for (var i = 0; i < count; i++)
         {
             var item = queue.Items[i];
+            var isPlayingRow = i == playing;
 
             ImGui.PushID(i);
 
+            BeginStyledRow(rowBtn, isPlayingRow, out var rowMin, out var rowMax, out var rowW, out var cx, out var cy, out var textY);
+
             if (canPlayRow)
             {
-                if (ImGui.SmallButton(">")) playIdx = i;
-                if (ImGui.IsItemHovered()) ImGui.SetTooltip("Play this now");
-                ImGui.SameLine();
+                ImGui.SetCursorScreenPos(new Vector2(cx, cy));
+                if (Chrome.IconPill("play", FontAwesomeIcon.Play, rowBtn, Neon.Green, lit: isPlayingRow, subtle: !isPlayingRow))
+                    playIdx = i;
+                Tip("Play now");
+                cx += rowBtn + btnGap;
             }
 
             if (canDrive)
             {
-                if (ImGui.SmallButton("^")) { moveFrom = i; moveBy = -1; }
-                ImGui.SameLine();
-                if (ImGui.SmallButton("v")) { moveFrom = i; moveBy = +1; }
-                ImGui.SameLine();
+                ImGui.SetCursorScreenPos(new Vector2(cx, cy));
+                if (Chrome.IconPill("up", FontAwesomeIcon.ChevronUp, rowBtn, Neon.Dim, disabled: i == 0, subtle: true))
+                {
+                    moveFrom = i;
+                    moveBy = -1;
+                }
+                Tip("Move up");
+                cx += rowBtn + btnGap;
+
+                ImGui.SetCursorScreenPos(new Vector2(cx, cy));
+                if (Chrome.IconPill("dn", FontAwesomeIcon.ChevronDown, rowBtn, Neon.Dim, disabled: i == count - 1, subtle: true))
+                {
+                    moveFrom = i;
+                    moveBy = +1;
+                }
+                Tip("Move down");
+                cx += rowBtn + btnGap;
             }
+
+            var fav = IsFavorited(item.Source);
+            ImGui.SetCursorScreenPos(new Vector2(cx, cy));
+            if (Chrome.IconPill("fav", FontAwesomeIcon.Star, rowBtn, fav ? Neon.Amber : Neon.Dim, lit: fav, subtle: !fav))
+                ToggleFavorite(item.Source, item.Title.Length > 0 ? item.Title : item.Label);
+            Tip(fav ? "Remove from Video Collection" : "Save to Video Collection");
+            cx += rowBtn + btnGap;
 
             var mine = item.By.Length > 0 && item.By == plugin.Relay.Tag;
             if (canDrive || mine)
             {
-                if (ImGui.SmallButton("x")) remove = i;
-                ImGui.SameLine();
+                ImGui.SetCursorScreenPos(new Vector2(cx, cy));
+                if (Chrome.IconPill("rm", FontAwesomeIcon.Times, rowBtn, Neon.Red, subtle: true))
+                    remove = i;
+                Tip("Remove from queue");
+                cx += rowBtn + btnGap;
             }
 
-            var fav = IsFavorited(item.Source);
-            ImGui.PushStyleColor(ImGuiCol.Text, fav ? Neon.Accent : Neon.Dim);
-            var starHit = ImGui.SmallButton("*");
-            ImGui.PopStyleColor();
-            if (starHit)
-                ToggleFavorite(item.Source, item.Title.Length > 0 ? item.Title : item.Label);
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip(fav ? "Remove from Video Collection" : "Favorite to Video Collection");
-            ImGui.SameLine();
-
-            ImGui.TextUnformatted(item.Label);
-
-            if (i == playing)
-            {
-                ImGui.SameLine();
-                ImGui.TextDisabled("(on now)");
-            }
+            cx += MathF.Round(4f * Chrome.Scale);
 
             var who = mine ? "you" : plugin.NameForTag(item.By);
+            var rightReserve = 0f;
+            if (isPlayingRow)
+                rightReserve += ImGui.CalcTextSize(" (on now)").X;
+            if (who.Length > 0)
+                rightReserve += ImGui.CalcTextSize(" —").X + 4f * Chrome.Scale + ImGui.CalcTextSize(who).X;
+
+            var availTextW = MathF.Max(40f * Chrome.Scale, rowMax.X - rowPadX - cx - rightReserve);
+            var shownTitle = Chrome.Fit(item.Label, availTextW);
+            ImGui.SetCursorScreenPos(new Vector2(cx, textY));
+            ImGui.TextUnformatted(shownTitle);
+            if (ImGui.IsItemHovered() && !string.Equals(shownTitle, item.Label, StringComparison.Ordinal))
+                ImGui.SetTooltip(item.Label);
+
+            cx += ImGui.CalcTextSize(shownTitle).X;
+            if (isPlayingRow)
+            {
+                ImGui.SetCursorScreenPos(new Vector2(cx, textY));
+                ImGui.TextColored(Neon.Green, " (on now)");
+                cx += ImGui.CalcTextSize(" (on now)").X;
+            }
+
             if (who.Length > 0)
             {
-
-                ImGui.SameLine();
-                ImGui.TextDisabled("—");
-                ImGui.SameLine();
+                ImGui.SetCursorScreenPos(new Vector2(cx, textY));
+                ImGui.TextDisabled(" —");
+                cx += ImGui.CalcTextSize(" —").X + 4f * Chrome.Scale;
+                ImGui.SetCursorScreenPos(new Vector2(cx, textY));
                 ImGui.TextDisabled(who);
             }
 
+            EndStyledRow(rowMin, rowMax, rowW, rowGap);
             ImGui.PopID();
         }
 
@@ -882,20 +1121,23 @@ public sealed class RemoteWindow : Window
         if (moveFrom >= 0) queue.Move(moveFrom, moveBy);
         if (remove >= 0) queue.RemoveAt(remove);
         if (playIdx >= 0 && device is not null && location is { } here)
-        {
-            Report(plugin.Cast.Cast(queue.Items[playIdx].Source, device.Name, here.Id));
-            return true;
-        }
-        return false;
+            Report(ActiveCast.Cast(queue.Items[playIdx].Source, device.Name, here.Id));
     }
 
-    private bool DrawCollection(bool canDrive, GameView.HouseLocation? location)
+    private void DrawCollection(bool canDrive, GameView.HouseLocation? location)
     {
         var favs = plugin.Config.FavoriteVideos;
         var savedQueues = plugin.Config.SavedQueues;
         var cannotAdd = CannotAdd(location);
         var canAdd = cannotAdd is null;
         var canPlay = canDrive && CannotCast(location) is null && device is not null && location is not null;
+
+        var rowBtn = MathF.Round(24f * Chrome.Scale);
+        var btnGap = MathF.Round(4f * Chrome.Scale);
+        var rowPadX = MathF.Round(6f * Chrome.Scale);
+        var rowPadY = MathF.Round(4f * Chrome.Scale);
+        var rowGap = MathF.Round(4f * Chrome.Scale);
+        var rowStep = rowBtn + rowPadY * 2f + rowGap;
 
         Chrome.SectionLabel("Favorites");
         if (favs.Count == 0)
@@ -904,10 +1146,8 @@ public sealed class RemoteWindow : Window
         }
         else
         {
-            var rows = Math.Min(favs.Count, 6);
-            ImGui.BeginChild("##fav-rows",
-                             new Vector2(0f, rows * ImGui.GetTextLineHeightWithSpacing() + 6f * Chrome.Scale),
-                             false);
+            var rows = Math.Min(favs.Count, 5);
+            ImGui.BeginChild("##fav-rows", new Vector2(0f, rows * rowStep + 2f * Chrome.Scale), false);
 
             var removeFav = -1;
             var playFav = -1;
@@ -918,29 +1158,74 @@ public sealed class RemoteWindow : Window
                 var fav = favs[i];
                 ImGui.PushID(i);
 
+                BeginStyledRow(rowBtn, active: false, out var rowMin, out var rowMax, out var rowW, out var cx, out var cy, out var textY);
+
                 if (canPlay)
                 {
-                    if (ImGui.SmallButton(">")) playFav = i;
-                    if (ImGui.IsItemHovered()) ImGui.SetTooltip("Play this now");
-                    ImGui.SameLine();
+                    ImGui.SetCursorScreenPos(new Vector2(cx, cy));
+                    if (Chrome.IconPill("play", FontAwesomeIcon.Play, rowBtn, Neon.Green, subtle: true))
+                        playFav = i;
+                    Tip("Play now (adds to #1 in queue)");
+                    cx += rowBtn + btnGap;
                 }
 
                 if (canAdd)
                 {
-                    if (ImGui.SmallButton("+")) queueFav = i;
-                    if (ImGui.IsItemHovered()) ImGui.SetTooltip("Add to room queue");
-                    ImGui.SameLine();
+                    ImGui.SetCursorScreenPos(new Vector2(cx, cy));
+                    if (Chrome.IconPill("add", FontAwesomeIcon.Plus, rowBtn, Neon.Accent, subtle: true))
+                        queueFav = i;
+                    Tip("Add to queue");
+                    cx += rowBtn + btnGap;
                 }
 
-                if (ImGui.SmallButton("x")) removeFav = i;
-                if (ImGui.IsItemHovered()) ImGui.SetTooltip("Remove favorite");
-                ImGui.SameLine();
+                if (i == renamingFavIndex)
+                {
+                    DrawInlineRenameRow("##rename-fav", rowBtn, btnGap, rowPadX, rowMax, cx, cy,
+                                        out var committed, out var cancelled);
+                    if (committed)
+                    {
+                        var nextName = renameBuffer.Trim();
+                        if (nextName.Length > 0)
+                        {
+                            fav.Title = nextName;
+                            plugin.Config.Save();
+                        }
+                        ClearRename();
+                    }
+                    else if (cancelled)
+                    {
+                        ClearRename();
+                    }
+                }
+                else
+                {
+                    ImGui.SetCursorScreenPos(new Vector2(cx, cy));
+                    if (Chrome.IconPill("ren", FontAwesomeIcon.Pen, rowBtn, Neon.Dim, subtle: true))
+                    {
+                        renamingFavIndex = i;
+                        renamingSqIndex = -1;
+                        renameBuffer = fav.Title.Length > 0 ? fav.Title : Short(CollectionKey(fav.Source));
+                        focusRenameNext = true;
+                    }
+                    Tip("Rename");
+                    cx += rowBtn + btnGap;
 
-                var label = fav.Title.Length > 0 ? fav.Title : Short(CollectionKey(fav.Source));
-                ImGui.TextUnformatted(label);
-                if (ImGui.IsItemHovered())
-                    ImGui.SetTooltip(CollectionKey(fav.Source));
+                    ImGui.SetCursorScreenPos(new Vector2(cx, cy));
+                    if (Chrome.IconPill("rm", FontAwesomeIcon.Times, rowBtn, Neon.Red, subtle: true))
+                        removeFav = i;
+                    Tip("Remove favorite");
+                    cx += rowBtn + btnGap + MathF.Round(4f * Chrome.Scale);
 
+                    var label = fav.Title.Length > 0 ? fav.Title : Short(CollectionKey(fav.Source));
+                    var availW = MathF.Max(40f * Chrome.Scale, rowMax.X - rowPadX - cx);
+                    var shown = Chrome.Fit(label, availW);
+                    ImGui.SetCursorScreenPos(new Vector2(cx, textY));
+                    ImGui.TextUnformatted(shown);
+                    if (ImGui.IsItemHovered())
+                        ImGui.SetTooltip(CollectionKey(fav.Source));
+                }
+
+                EndStyledRow(rowMin, rowMax, rowW, rowGap);
                 ImGui.PopID();
             }
 
@@ -948,6 +1233,7 @@ public sealed class RemoteWindow : Window
 
             if (removeFav >= 0 && removeFav < favs.Count)
             {
+                ClearRename();
                 favs.RemoveAt(removeFav);
                 plugin.Config.Save();
             }
@@ -956,18 +1242,16 @@ public sealed class RemoteWindow : Window
                 var f = favs[queueFav];
                 var retargeted = RetargetSource(f.Source);
                 if (retargeted.Length > 0)
-                {
-                    plugin.Cast.Queue.Add(new[] { new QueueItem { Source = retargeted, Title = f.Title } });
-                    return true;
-                }
+                    ActiveCast.Queue.Add(new[] { new QueueItem { Source = retargeted, Title = f.Title, DurationSeconds = f.DurationSeconds } });
             }
             if (playFav >= 0 && playFav < favs.Count && device is not null && location is { } hereFav)
             {
-                var retargeted = RetargetSource(favs[playFav].Source);
+                var f = favs[playFav];
+                var retargeted = RetargetSource(f.Source);
                 if (retargeted.Length > 0)
                 {
-                    Report(plugin.Cast.Cast(retargeted, device.Name, hereFav.Id));
-                    return true;
+                    ActiveCast.Queue.InsertFirst(new QueueItem { Source = retargeted, Title = f.Title, DurationSeconds = f.DurationSeconds });
+                    Report(ActiveCast.Cast(retargeted, device.Name, hereFav.Id));
                 }
             }
         }
@@ -980,13 +1264,11 @@ public sealed class RemoteWindow : Window
         if (savedQueues.Count == 0)
         {
             ImGui.TextDisabled("Use Save Queue on the Queue tab to save a playlist locally.");
-            return false;
+            return;
         }
 
-        var sqRows = Math.Min(savedQueues.Count, 6);
-        ImGui.BeginChild("##sq-rows",
-                         new Vector2(0f, sqRows * ImGui.GetTextLineHeightWithSpacing() + 6f * Chrome.Scale),
-                         false);
+        var sqH = MathF.Max(90f * Chrome.Scale, ImGui.GetContentRegionAvail().Y);
+        ImGui.BeginChild("##sq-rows", new Vector2(0f, sqH), false);
 
         var removeSq = -1;
         var playSq = -1;
@@ -997,43 +1279,92 @@ public sealed class RemoteWindow : Window
             var sq = savedQueues[i];
             ImGui.PushID(i);
 
+            BeginStyledRow(rowBtn, active: false, out var rowMin, out var rowMax, out var rowW, out var cx, out var cy, out var textY);
+
             if (canPlay && sq.Items.Count > 0)
             {
-                if (ImGui.SmallButton(">")) playSq = i;
-                if (ImGui.IsItemHovered()) ImGui.SetTooltip("Replace queue and start from the top");
-                ImGui.SameLine();
+                ImGui.SetCursorScreenPos(new Vector2(cx, cy));
+                if (Chrome.IconPill("play", FontAwesomeIcon.Play, rowBtn, Neon.Green, subtle: true))
+                    playSq = i;
+                Tip("Replace queue and start from the top");
+                cx += rowBtn + btnGap;
             }
 
             if (canAdd && sq.Items.Count > 0)
             {
-                if (ImGui.SmallButton("+")) appendSq = i;
-                if (ImGui.IsItemHovered()) ImGui.SetTooltip("Append all to current room queue");
-                ImGui.SameLine();
+                ImGui.SetCursorScreenPos(new Vector2(cx, cy));
+                if (Chrome.IconPill("add", FontAwesomeIcon.Plus, rowBtn, Neon.Accent, subtle: true))
+                    appendSq = i;
+                Tip("Append all to current room queue");
+                cx += rowBtn + btnGap;
             }
 
-            if (ImGui.SmallButton("x")) removeSq = i;
-            if (ImGui.IsItemHovered()) ImGui.SetTooltip("Delete saved queue");
-            ImGui.SameLine();
-
-            var qName = sq.Name.Length > 0 ? sq.Name : "Saved Queue";
-            ImGui.TextUnformatted(qName);
-            if (ImGui.IsItemHovered() && sq.Items.Count > 0)
+            if (i == renamingSqIndex)
             {
-                ImGui.BeginTooltip();
-                var shown = Math.Min(sq.Items.Count, 8);
-                for (var j = 0; j < shown; j++)
+                DrawInlineRenameRow("##rename-sq", rowBtn, btnGap, rowPadX, rowMax, cx, cy,
+                                    out var committed, out var cancelled);
+                if (committed)
                 {
-                    var t = sq.Items[j].Title;
-                    ImGui.TextUnformatted($"{j + 1}. {(t.Length > 0 ? t : CollectionKey(sq.Items[j].Source))}");
+                    var nextName = renameBuffer.Trim();
+                    if (nextName.Length > 0)
+                    {
+                        sq.Name = nextName;
+                        plugin.Config.Save();
+                    }
+                    ClearRename();
                 }
-                if (sq.Items.Count > shown)
-                    ImGui.TextDisabled($"...and {sq.Items.Count - shown} more");
-                ImGui.EndTooltip();
+                else if (cancelled)
+                {
+                    ClearRename();
+                }
+            }
+            else
+            {
+                ImGui.SetCursorScreenPos(new Vector2(cx, cy));
+                if (Chrome.IconPill("ren", FontAwesomeIcon.Pen, rowBtn, Neon.Dim, subtle: true))
+                {
+                    renamingSqIndex = i;
+                    renamingFavIndex = -1;
+                    renameBuffer = sq.Name.Length > 0 ? sq.Name : "Saved Queue";
+                    focusRenameNext = true;
+                }
+                Tip("Rename");
+                cx += rowBtn + btnGap;
+
+                ImGui.SetCursorScreenPos(new Vector2(cx, cy));
+                if (Chrome.IconPill("rm", FontAwesomeIcon.Times, rowBtn, Neon.Red, subtle: true))
+                    removeSq = i;
+                Tip("Delete saved queue");
+                cx += rowBtn + btnGap + MathF.Round(4f * Chrome.Scale);
+
+                var qName = sq.Name.Length > 0 ? sq.Name : "Saved Queue";
+                var countTag = $"({Ui.Count(sq.Items.Count, "item")})";
+                var countW = ImGui.CalcTextSize(countTag).X + 6f * Chrome.Scale;
+                var availW = MathF.Max(40f * Chrome.Scale, rowMax.X - rowPadX - cx - countW);
+                var shown = Chrome.Fit(qName, availW);
+
+                ImGui.SetCursorScreenPos(new Vector2(cx, textY));
+                ImGui.TextUnformatted(shown);
+                if (ImGui.IsItemHovered() && sq.Items.Count > 0)
+                {
+                    ImGui.BeginTooltip();
+                    var tooltipShown = Math.Min(sq.Items.Count, 8);
+                    for (var j = 0; j < tooltipShown; j++)
+                    {
+                        var t = sq.Items[j].Title;
+                        ImGui.TextUnformatted($"{j + 1}. {(t.Length > 0 ? t : CollectionKey(sq.Items[j].Source))}");
+                    }
+                    if (sq.Items.Count > tooltipShown)
+                        ImGui.TextDisabled($"...and {sq.Items.Count - tooltipShown} more");
+                    ImGui.EndTooltip();
+                }
+
+                cx += ImGui.CalcTextSize(shown).X + 6f * Chrome.Scale;
+                ImGui.SetCursorScreenPos(new Vector2(cx, textY));
+                ImGui.TextDisabled(countTag);
             }
 
-            ImGui.SameLine();
-            ImGui.TextDisabled($"({Ui.Count(sq.Items.Count, "item")})");
-
+            EndStyledRow(rowMin, rowMax, rowW, rowGap);
             ImGui.PopID();
         }
 
@@ -1041,6 +1372,7 @@ public sealed class RemoteWindow : Window
 
         if (removeSq >= 0 && removeSq < savedQueues.Count)
         {
+            ClearRename();
             savedQueues.RemoveAt(removeSq);
             plugin.Config.Save();
         }
@@ -1048,22 +1380,78 @@ public sealed class RemoteWindow : Window
         {
             var list = BuildQueueItems(savedQueues[appendSq].Items);
             if (list.Count > 0)
-            {
-                plugin.Cast.Queue.Add(list);
-                return true;
-            }
+                ActiveCast.Queue.Add(list);
         }
         if (playSq >= 0 && playSq < savedQueues.Count && device is not null && location is { } hereSq)
         {
             var list = BuildQueueItems(savedQueues[playSq].Items);
             if (list.Count > 0)
-            {
-                plugin.ApplyQueueListing(list, list[0].Source, device.Name, hereSq.Id, start: true);
-                return true;
-            }
+                plugin.ApplyQueueListing(list, list[0].Source, device.Name, hereSq.Id, start: true, channel: activeChannel);
         }
+    }
 
-        return false;
+    private static void BeginStyledRow(
+        float rowBtn, bool active,
+        out Vector2 rowMin, out Vector2 rowMax, out float rowW,
+        out float cx, out float cy, out float textY)
+    {
+        var padX = MathF.Round(6f * Chrome.Scale);
+        var padY = MathF.Round(4f * Chrome.Scale);
+        var rowH = rowBtn + padY * 2f;
+
+        rowMin = ImGui.GetCursorScreenPos();
+        rowW = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
+        rowMax = new Vector2(rowMin.X + rowW, rowMin.Y + rowH);
+
+        var draw = ImGui.GetWindowDrawList();
+        var rounding = 6f * Chrome.Scale;
+        draw.AddRectFilled(rowMin, rowMax, Neon.U(active ? Neon.Well : Neon.Panel), rounding);
+        draw.AddRect(rowMin, rowMax, Neon.U(active ? Neon.Green with { W = 0.65f } : Neon.Edge),
+                     rounding, ImDrawFlags.None, MathF.Max(1f, Chrome.Scale));
+
+        cx = rowMin.X + padX;
+        cy = rowMin.Y + padY;
+        textY = rowMin.Y + (rowH - ImGui.GetTextLineHeight()) * 0.5f;
+    }
+
+    private void DrawInlineRenameRow(
+        string inputId, float rowBtn, float btnGap, float rowPadX,
+        Vector2 rowMax, float cx, float cy, out bool committed, out bool cancelled)
+    {
+        var rightBtns = rowBtn * 2f + btnGap;
+        var inputW = MathF.Max(60f * Chrome.Scale, rowMax.X - rowPadX - cx - rightBtns - btnGap);
+        var framePadY = MathF.Max(1f, (rowBtn - ImGui.GetTextLineHeight()) * 0.5f);
+
+        ImGui.SetCursorScreenPos(new Vector2(cx, cy));
+        ImGui.SetNextItemWidth(inputW);
+        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(6f * Chrome.Scale, framePadY));
+        if (focusRenameNext)
+        {
+            ImGui.SetKeyboardFocusHere();
+            focusRenameNext = false;
+        }
+        var enter = ImGui.InputText(inputId, ref renameBuffer, 80,
+            ImGuiInputTextFlags.EnterReturnsTrue | ImGuiInputTextFlags.AutoSelectAll);
+        var esc = ImGui.IsItemFocused() && ImGui.IsKeyPressed(ImGuiKey.Escape);
+        ImGui.PopStyleVar();
+
+        var saveX = cx + inputW + btnGap;
+        ImGui.SetCursorScreenPos(new Vector2(saveX, cy));
+        var checkHit = Chrome.IconPill("ok", FontAwesomeIcon.Check, rowBtn, Neon.Green);
+        Tip("Save name");
+
+        ImGui.SetCursorScreenPos(new Vector2(saveX + rowBtn + btnGap, cy));
+        var cancelHit = Chrome.IconPill("no", FontAwesomeIcon.Times, rowBtn, Neon.Dim, subtle: true);
+        Tip("Cancel rename");
+
+        committed = enter || checkHit;
+        cancelled = esc || cancelHit;
+    }
+
+    private static void EndStyledRow(Vector2 rowMin, Vector2 rowMax, float rowW, float rowGap)
+    {
+        ImGui.SetCursorScreenPos(new Vector2(rowMin.X, rowMax.Y));
+        ImGui.Dummy(new Vector2(rowW, rowGap));
     }
 
     private List<QueueItem> BuildQueueItems(List<SavedMedia> saved)
@@ -1073,7 +1461,7 @@ public sealed class RemoteWindow : Window
         {
             var src = RetargetSource(m.Source);
             if (src.Length == 0) continue;
-            list.Add(new QueueItem { Source = src, Title = m.Title });
+            list.Add(new QueueItem { Source = src, Title = m.Title, DurationSeconds = m.DurationSeconds });
         }
         return list;
     }
@@ -1093,7 +1481,7 @@ public sealed class RemoteWindow : Window
 
     private string CollectionTitleFor(string source)
     {
-        foreach (var q in plugin.Cast.Queue.Items)
+        foreach (var q in ActiveCast.Queue.Items)
         {
             if (string.Equals(CollectionKey(q.Source), CollectionKey(source), StringComparison.OrdinalIgnoreCase)
                 && q.Title.Length > 0)
@@ -1132,10 +1520,20 @@ public sealed class RemoteWindow : Window
         }
 
         while (favs.Count >= 200) favs.RemoveAt(0);
+        var durSecs = 0;
+        foreach (var q in ActiveCast.Queue.Items)
+        {
+            if (string.Equals(CollectionKey(q.Source), key, StringComparison.OrdinalIgnoreCase))
+            {
+                durSecs = q.DurationSeconds;
+                break;
+            }
+        }
         favs.Add(new SavedMedia
         {
             Source = source,
             Title = string.IsNullOrWhiteSpace(title) ? Short(key) : title.Trim(),
+            DurationSeconds = durSecs,
         });
         plugin.Config.Save();
     }
@@ -1150,6 +1548,7 @@ public sealed class RemoteWindow : Window
             {
                 Source = item.Source,
                 Title = item.Title.Length > 0 ? item.Title : item.Label,
+                DurationSeconds = item.DurationSeconds,
             });
         }
         SaveCollectionList(name, list);
@@ -1166,6 +1565,7 @@ public sealed class RemoteWindow : Window
             {
                 Source = item.Source,
                 Title = item.Title.Length > 0 ? item.Title : item.Label,
+                DurationSeconds = item.DurationSeconds,
             });
         }
         SaveCollectionList(name, list);
@@ -1191,8 +1591,8 @@ public sealed class RemoteWindow : Window
 
     private string BarrierStatusText()
     {
-        var ready = plugin.Cast.BarrierReadyCount;
-        var total = plugin.Cast.BarrierTotalCount;
+        var ready = ActiveCast.BarrierReadyCount;
+        var total = ActiveCast.BarrierTotalCount;
         if (ready != cachedBarrierReady || total != cachedBarrierTotal)
         {
             cachedBarrierReady = ready;
@@ -1269,7 +1669,7 @@ public sealed class RemoteWindow : Window
         }
 
         pendingSeekMs = null;
-        Report(plugin.Cast.SeekCast(want));
+        Report(ActiveCast.SeekCast(want));
     }
 
     private long TotalMs(CastState cast)

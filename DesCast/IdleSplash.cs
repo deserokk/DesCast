@@ -1,5 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Drawing.Text;
 using System.Numerics;
 
 namespace DesCast;
@@ -17,19 +21,7 @@ internal static class IdleSplash
 
     internal static byte[] Render(float panelAspect, out int width, out int height)
     {
-        var aspect = panelAspect > 0.01f && panelAspect < 100f ? panelAspect : 1f;
-
-        if (aspect >= 1f)
-        {
-            width = LongEdge;
-            height = Math.Max(32, (int)MathF.Round(LongEdge / aspect));
-        }
-        else
-        {
-            height = LongEdge;
-            width = Math.Max(32, (int)MathF.Round(LongEdge * aspect));
-        }
-
+        (width, height) = PlateDimensions(panelAspect);
         var w = width;
         var h = height;
 
@@ -62,6 +54,71 @@ internal static class IdleSplash
         DrawGlyph(coverage, w, h, (w - glyphW) * 0.5f, top, glyphW, glyphH, stroke);
         DrawText(coverage, w, h, label, (w - textW) * 0.5f, top + glyphH + gap, capH, stroke);
 
+        return CompositeVignettePlate(coverage, w, h, Ink);
+    }
+
+    internal static byte[] RenderLoadingPlate(float panelAspect, string statusText, out int width, out int height)
+    {
+        (width, height) = PlateDimensions(panelAspect);
+        var w = width;
+        var h = height;
+
+        using var ink = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+        using var g = Graphics.FromImage(ink);
+        g.Clear(Color.Transparent);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+        g.TextRenderingHint = TextRenderingHint.AntiAlias;
+
+        FontFamily family;
+        try { family = new FontFamily("Segoe UI"); }
+        catch { family = new FontFamily(GenericFontFamilies.SansSerif); }
+
+        using (family)
+        {
+            var style = family.IsStyleAvailable(FontStyle.Bold) ? FontStyle.Bold : FontStyle.Regular;
+            using var fmt = new StringFormat(StringFormat.GenericTypographic)
+            {
+                FormatFlags = StringFormatFlags.MeasureTrailingSpaces | StringFormatFlags.NoWrap,
+                Trimming = StringTrimming.None,
+            };
+
+            var label = string.IsNullOrWhiteSpace(statusText) ? "LOADING" : statusText.Trim().ToUpperInvariant();
+            var fontSize = MathF.Max(14f, MathF.Min(w, h) * 0.072f);
+
+            using (var probeFont = new Font(family, fontSize, style, GraphicsUnit.Pixel))
+            {
+                var probe = g.MeasureString(label, probeFont, int.MaxValue, fmt);
+                var maxTextW = w * 0.78f;
+                if (probe.Width > maxTextW && probe.Width > 0.001f)
+                    fontSize = MathF.Max(10f, fontSize * (maxTextW / probe.Width));
+            }
+
+            using var font = new Font(family, fontSize, style, GraphicsUnit.Pixel);
+            var sz = g.MeasureString(label, font, int.MaxValue, fmt);
+            var tx = (w - sz.Width) * 0.5f;
+            var ty = h * 0.43f - sz.Height * 0.5f;
+            g.DrawString(label, font, Brushes.White, tx, ty, fmt);
+        }
+
+        var bgra = ImageDecode.ToBgra(ink, w, h);
+        var coverage = new float[w * h];
+        for (var i = 0; i < coverage.Length; i++)
+            coverage[i] = bgra[i * 4 + 3] / 255f;
+
+        return CompositeVignettePlate(coverage, w, h, new Vector3(212f, 222f, 234f));
+    }
+
+    private static (int Width, int Height) PlateDimensions(float panelAspect)
+    {
+        var aspect = panelAspect > 0.01f && panelAspect < 100f ? panelAspect : 1f;
+        return aspect >= 1f
+            ? (LongEdge, Math.Max(32, (int)MathF.Round(LongEdge / aspect)))
+            : (Math.Max(32, (int)MathF.Round(LongEdge * aspect)), LongEdge);
+    }
+
+    private static byte[] CompositeVignettePlate(float[] coverage, int w, int h, Vector3 inkColor)
+    {
         var px = new byte[w * h * 4];
         var halfW = w * 0.5f;
         var halfH = h * 0.5f;
@@ -78,7 +135,7 @@ internal static class IdleSplash
             var colour = Charcoal * vignette;
 
             var cov = Math.Clamp(coverage[y * w + x], 0f, 1f);
-            if (cov > 0f) colour += (Ink - colour) * cov;
+            if (cov > 0f) colour += (inkColor - colour) * cov;
 
             var i = (y * w + x) * 4;
             px[i] = (byte)Math.Clamp(colour.Z, 0f, 255f);

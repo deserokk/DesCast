@@ -59,6 +59,7 @@ public sealed class ScreenRenderer : IDisposable
         public Vector4 Edge;
         public Vector4 Change;
         public Vector4 Osd;
+        public Vector4 LoadBar;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -88,6 +89,7 @@ cbuffer Params : register(b0)
     float4 Edge;
     float4 Change;
     float4 Osd;
+    float4 LoadBar;
     float4 UiRects[64];
 };
 
@@ -327,6 +329,72 @@ float4 PSMain(VSOut i) : SV_Target
         c.rgb = lerp(luma.xxx, c.rgb, Grade.y);
 
         c.rgb = saturate(c.rgb);
+    }
+
+    // In-world loading bar below the centered status label.
+    if (LoadBar.y > 0.5)
+    {
+        float px = u * 0.5 + 0.5;
+        float py = 0.5 - v * 0.5;
+
+        float asp = max(LoadBar.w, 0.35);
+        float barH = clamp(0.038 * min(1.0, asp), 0.020, 0.044);
+        float barW = clamp(0.92 / asp, 0.28, 0.66);
+        float x0 = 0.5 - barW * 0.5;
+        float x1 = 0.5 + barW * 0.5;
+        float cy = 0.565;
+        float y0 = cy - barH * 0.5;
+        float y1 = cy + barH * 0.5;
+
+        if (px >= x0 && px <= x1 && py >= y0 && py <= y1)
+        {
+            float bx = (px - x0) / barW;
+            float by = (py - y0) / barH;
+            float barPhysAsp = max((barW * asp) / barH, 2.0);
+            float bwY = 0.095;
+            float bwX = bwY / barPhysAsp;
+
+            float3 trackCol = float3(0.055, 0.068, 0.088);
+            float3 borderCol = float3(0.30, 0.36, 0.44);
+            float3 barRgb = trackCol;
+
+            if (bx < bwX || bx > 1.0 - bwX || by < bwY || by > 1.0 - bwY)
+            {
+                barRgb = borderCol;
+            }
+            else
+            {
+                float ibx = (bx - bwX) / max(1.0 - 2.0 * bwX, 0.001);
+                float iby = (by - bwY) / max(1.0 - 2.0 * bwY, 0.001);
+                float vertShade = 0.88 + 0.16 * (1.0 - abs(iby - 0.35));
+                float3 fillBase = float3(0.32, 0.76, 0.98) * vertShade;
+
+                if (LoadBar.x >= 0.0)
+                {
+                    float fill = saturate(LoadBar.x);
+                    if (ibx <= fill)
+                    {
+                        float sweep = frac(LoadBar.z * 0.55) * 1.4 - 0.2;
+                        float ds = (ibx - sweep) / 0.11;
+                        float de = (fill - ibx) / 0.025;
+                        float shimmer = exp(-(ds * ds)) * 0.24;
+                        float edgeGlow = exp(-(de * de)) * 0.18;
+                        barRgb = saturate(fillBase + (shimmer + edgeGlow).xxx);
+                    }
+                }
+                else
+                {
+                    float cycle = frac(LoadBar.z * 0.65);
+                    float pos = cycle * 1.38 - 0.19;
+                    float halfPill = 0.17;
+                    float mask = 1.0 - smoothstep(halfPill * 0.55, halfPill, abs(ibx - pos));
+                    barRgb = lerp(trackCol, fillBase, mask);
+                }
+            }
+
+            c.rgb = barRgb;
+            c.a = 1.0;
+        }
     }
 
     // Classic television volume OSD on the bottom of the glass itself, inside the fiction.
@@ -589,7 +657,8 @@ float4 PSMain(VSOut i) : SV_Target
         Vector4 Osd = default,
         bool BlackBacking = false,
         Vector2 UvOffset = default,
-        bool Screensaver = false);
+        bool Screensaver = false,
+        Vector4 LoadBar = default);
 
     public bool Render(
         int width, int height,
@@ -674,6 +743,7 @@ float4 PSMain(VSOut i) : SV_Target
                         panel.NextUvScale.X,
                         panel.NextUvScale.Y),
                     Osd = panel.Osd,
+                    LoadBar = panel.LoadBar,
                 };
 
                 if (!TryGetScissor(panel, cam, width, height, out var sx, out var sy, out var sw, out var sh))

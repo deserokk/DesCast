@@ -48,6 +48,25 @@ public sealed class BuildWindow : Window
     private const string NoticeTooltip =
         "Add a text sign (type after text:, use \\n for new lines, or text:" + Plugin.BoardToken + ").";
 
+    private static readonly string[] KindLabels =
+    {
+        "Video Screen",
+        "Info Display",
+        "Music Player",
+        "Sound Dampener",
+        "House Light",
+    };
+
+    private static readonly string[] PriorityLabels = { "Low", "Normal", "High", "Top" };
+
+    private static readonly (string Label, string Value)[] ChannelPresets =
+    {
+        ("Main", ""),
+        ("Lounge", "lounge"),
+        ("Stage", "stage"),
+        ("BGM", "bgm"),
+    };
+
     private static readonly string[] FitLabels = { "Stretch", "Crop to Fill", "Letterbox" };
 
     private static readonly string[] ChangeLabels =
@@ -77,7 +96,7 @@ public sealed class BuildWindow : Window
     }
 
     public BuildWindow(Plugin plugin)
-        : base("Edit Screens##descast-build")
+        : base("Edit Devices##descast-build")
     {
         this.plugin = plugin;
         RespectCloseHotkey = true;
@@ -162,7 +181,7 @@ public sealed class BuildWindow : Window
         }
 
         var min = Minimized;
-        if (Chrome.WindowHeader("Edit Screens", null, ref min, out var actionsRightX, out var bodyTopY))
+        if (Chrome.WindowHeader("Edit Devices", null, ref min, out var actionsRightX, out var bodyTopY))
             IsOpen = false;
         Minimized = min;
 
@@ -191,7 +210,7 @@ public sealed class BuildWindow : Window
             if (location is not { } loc)
             {
                 Chrome.BeginCard();
-                ImGui.TextColored(Neon.Amber, "Step inside a house to arrange screens.");
+                ImGui.TextColored(Neon.Amber, "Step inside a house to arrange devices.");
                 Chrome.EndCard();
             }
             else
@@ -241,7 +260,7 @@ public sealed class BuildWindow : Window
         if (Chrome.NeonButton(addLabel, Neon.Green, primary: true, disabled: !canPlace))
             PlaceInFrontOfPlayer(location, addToShared: sharedRoom is not null && (editingShared || mineCount == 0));
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip(canPlace ? "Place a new screen in front of you" : "No build permission here");
+            ImGui.SetTooltip(canPlace ? "Place a new device in front of you" : "No build permission here");
     }
 
     private void DrawBody(
@@ -270,7 +289,7 @@ public sealed class BuildWindow : Window
 
             if (draftScreens.Count == 0)
             {
-                ImGui.TextColored(Neon.Dim, "No screens in this shared room.");
+                ImGui.TextColored(Neon.Dim, "No devices in this shared room.");
             }
             else
             {
@@ -327,7 +346,7 @@ public sealed class BuildWindow : Window
         if (mineCount > 0 || sharedRoom is null)
         {
             Chrome.BeginCard();
-            Chrome.SectionLabel("Screens");
+            Chrome.SectionLabel("Devices");
 
             var anyLocal = false;
             for (var i = 0; i < cfg.Screens.Count; i++)
@@ -349,7 +368,7 @@ public sealed class BuildWindow : Window
             }
 
             if (!anyLocal)
-                ImGui.TextColored(Neon.Dim, "No local screens in this room.");
+                ImGui.TextColored(Neon.Dim, "No local devices in this room.");
 
             var shared = 0;
             foreach (var sh in plugin.Rooms.Screens)
@@ -402,6 +421,98 @@ public sealed class BuildWindow : Window
             dirty = true;
         }
 
+        var kindIdx = (int)s.Kind;
+        ImGui.SetNextItemWidth(controlW);
+        if (ImGui.Combo("Mode", ref kindIdx, KindLabels, KindLabels.Length))
+        {
+            var nextKind = (ScreenPlacement.EmitterKind)kindIdx;
+            if (nextKind == ScreenPlacement.EmitterKind.Dampener && s.Kind != ScreenPlacement.EmitterKind.Dampener)
+            {
+                if (s.Depth < 0.5f) s.Depth = 4.0f;
+                if (MathF.Abs(s.Width - 3.0f) < 0.01f && MathF.Abs(s.Height - 1.6875f) < 0.01f)
+                {
+                    s.Width = 6.0f;
+                    s.Height = 4.0f;
+                    s.Depth = 6.0f;
+                }
+            }
+            else if (nextKind == ScreenPlacement.EmitterKind.HouseLight && s.Kind != ScreenPlacement.EmitterKind.HouseLight)
+            {
+                if (MathF.Abs(s.LightRange - 8.0f) < 0.01f) s.LightRange = 10.0f;
+                if (MathF.Abs(s.LightIntensity - 1.6f) < 0.01f) s.LightIntensity = 1.8f;
+            }
+            s.Kind = nextKind;
+            dirty = true;
+        }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Video Screen: synced video + audio · Info Display: static signage · Music Player: audio-only · Sound Dampener: 3D isolation zone · House Light: dimmable room light");
+
+        if (s.Kind is ScreenPlacement.EmitterKind.Video
+                or ScreenPlacement.EmitterKind.Music
+                or ScreenPlacement.EmitterKind.HouseLight)
+        {
+            var chanLabel = s.Kind == ScreenPlacement.EmitterKind.HouseLight ? "Link Channel" : "Channel";
+            var chan = s.Channel;
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.InputTextWithHint(chanLabel, "Main", ref chan, 32))
+            {
+                var norm = ScreenPlacement.NormaliseChannel(chan);
+                if (!string.Equals(norm, s.Channel, StringComparison.Ordinal))
+                {
+                    s.Channel = norm;
+                    dirty = true;
+                }
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip(s.Kind == ScreenPlacement.EmitterKind.HouseLight
+                    ? "Dim this light automatically whenever video plays on this channel"
+                    : "Devices sharing a channel play together (leave blank for Main)");
+
+            for (var chIdx = 0; chIdx < ChannelPresets.Length; chIdx++)
+            {
+                if (chIdx > 0) ImGui.SameLine(0f, 6f * scale);
+                var (pLabel, pVal) = ChannelPresets[chIdx];
+                var activePreset = string.Equals(s.Channel, pVal, StringComparison.Ordinal);
+                if (Chrome.NeonButton($"{pLabel}##ch_{pLabel}", Neon.Accent, primary: activePreset))
+                {
+                    if (!activePreset)
+                    {
+                        s.Channel = pVal;
+                        dirty = true;
+                    }
+                }
+            }
+
+            if (s.Kind != ScreenPlacement.EmitterKind.HouseLight)
+            {
+                var pGroup = s.PriorityGroup;
+                ImGui.SetNextItemWidth(controlW);
+                if (ImGui.InputTextWithHint("Priority Group", "None", ref pGroup, 32))
+                {
+                    var normPg = ScreenPlacement.NormaliseChannel(pGroup);
+                    if (!string.Equals(normPg, s.PriorityGroup, StringComparison.Ordinal))
+                    {
+                        s.PriorityGroup = normPg;
+                        dirty = true;
+                    }
+                }
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Higher priority active devices in the same group automatically fade out lower tiers");
+
+                if (s.PriorityGroup.Length > 0)
+                {
+                    var tierIdx = Math.Clamp(s.Priority + 1, 0, PriorityLabels.Length - 1);
+                    ImGui.SetNextItemWidth(controlW);
+                    if (ImGui.Combo("Priority Tier", ref tierIdx, PriorityLabels, PriorityLabels.Length))
+                    {
+                        s.Priority = tierIdx - 1;
+                        dirty = true;
+                    }
+                }
+            }
+            ImGui.Spacing();
+        }
+
         var toggleLine = MathF.Max(20f * Chrome.TextScale, ImGui.GetTextLineHeight());
         var textOffsetY = MathF.Max(0f, (toggleLine - ImGui.GetTextLineHeight()) * 0.5f);
         var rowY = ImGui.GetCursorPosY();
@@ -419,7 +530,7 @@ public sealed class BuildWindow : Window
         var present = s.Enabled;
         if (Chrome.Toggle("##vis", ref present)) { s.Enabled = present; dirty = true; }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Show or hide this screen in the room");
+            ImGui.SetTooltip("Show or hide this device in the room");
         ImGui.SameLine(0f, 6f * scale);
         ImGui.SetCursorPosY(rowY + textOffsetY);
         ImGui.TextUnformatted("Visible");
@@ -472,7 +583,7 @@ public sealed class BuildWindow : Window
             }
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Turn screen to face your character");
+            ImGui.SetTooltip("Turn device to face your character");
 
         ImGui.Spacing();
 
@@ -515,65 +626,257 @@ public sealed class BuildWindow : Window
             dirty = true;
         }
 
-        ImGui.Spacing();
-        ImGui.TextColored(Neon.Dim, "Size");
-
-        var w = s.Width;
-        ImGui.SetNextItemWidth(controlW);
-        if (ImGui.DragFloat("Width (m)", ref w, 0.02f, 0.2f, 30f, "%.2f"))
+        if (s.Kind == ScreenPlacement.EmitterKind.Dampener)
         {
-            w = Math.Clamp(w, 0.2f, 30f);
-            var ratio = s.Height / MathF.Max(s.Width, 0.0001f);
-            s.Height = Math.Clamp(w * ratio, 0.2f, 30f);
-            s.Width = w;
-            dirty = true;
-        }
+            ImGui.Spacing();
+            ImGui.TextColored(Neon.Dim, "Zone Size");
 
-        var fit = s.FitToImage;
-        var fitRowY = ImGui.GetCursorPosY();
-        if (Chrome.Toggle("##fit", ref fit)) { s.FitToImage = fit; dirty = true; }
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Fit panel proportions to the image within its width and height bounds");
-        ImGui.SameLine(0f, 6f * scale);
-        ImGui.SetCursorPosY(fitRowY + textOffsetY);
-        ImGui.TextUnformatted("Auto Aspect");
-
-        if (s.FitToImage)
-        {
-            ImGui.TextColored(Neon.Dim, $"{plugin.HeightOf(s):0.00} m  ({s.DescribeAspect(plugin.AspectOf(s))})");
-        }
-        else
-        {
-            var h = s.Height;
+            var dw = s.Width;
             ImGui.SetNextItemWidth(controlW);
-            if (ImGui.DragFloat("Height (m)", ref h, 0.02f, 0.2f, 30f, "%.2f"))
+            if (ImGui.DragFloat("Width (m)##dzw", ref dw, 0.05f, 0.5f, 40f, "%.2f"))
             {
-                s.Height = Math.Clamp(h, 0.2f, 30f);
+                s.Width = Math.Clamp(dw, 0.5f, 40f);
                 dirty = true;
             }
 
+            var dh = s.Height;
             ImGui.SetNextItemWidth(controlW);
-            if (ImGui.BeginCombo("Aspect Preset", s.DescribeAspect(plugin.AspectOf(s))))
+            if (ImGui.DragFloat("Height (m)##dzh", ref dh, 0.05f, 0.5f, 40f, "%.2f"))
             {
-                foreach (var (shapeName, pw, ph) in ScreenPlacement.AspectPresets)
+                s.Height = Math.Clamp(dh, 0.5f, 40f);
+                dirty = true;
+            }
+
+            var dd = s.Depth;
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.DragFloat("Depth (m)##dzd", ref dd, 0.05f, 0.5f, 40f, "%.2f"))
+            {
+                s.Depth = Math.Clamp(dd, 0.5f, 40f);
+                dirty = true;
+            }
+
+            ImGui.TextColored(s.DampenerContainsEar ? Neon.Green : Neon.Dim,
+                              s.DampenerContainsEar ? "Listener is INSIDE this zone" : "Listener is outside this zone");
+        }
+        else if (s.Kind is not (ScreenPlacement.EmitterKind.Music or ScreenPlacement.EmitterKind.HouseLight))
+        {
+            ImGui.Spacing();
+            ImGui.TextColored(Neon.Dim, "Size");
+
+            var w = s.Width;
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.DragFloat("Width (m)", ref w, 0.02f, 0.2f, 30f, "%.2f"))
+            {
+                w = Math.Clamp(w, 0.2f, 30f);
+                var ratio = s.Height / MathF.Max(s.Width, 0.0001f);
+                s.Height = Math.Clamp(w * ratio, 0.2f, 30f);
+                s.Width = w;
+                dirty = true;
+            }
+
+            var fit = s.FitToImage;
+            var fitRowY = ImGui.GetCursorPosY();
+            if (Chrome.Toggle("##fit", ref fit)) { s.FitToImage = fit; dirty = true; }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Fit panel proportions to the image within its width and height bounds");
+            ImGui.SameLine(0f, 6f * scale);
+            ImGui.SetCursorPosY(fitRowY + textOffsetY);
+            ImGui.TextUnformatted("Auto Aspect");
+
+            if (s.FitToImage)
+            {
+                ImGui.TextColored(Neon.Dim, $"{plugin.HeightOf(s):0.00} m  ({s.DescribeAspect(plugin.AspectOf(s))})");
+            }
+            else
+            {
+                var h = s.Height;
+                ImGui.SetNextItemWidth(controlW);
+                if (ImGui.DragFloat("Height (m)", ref h, 0.02f, 0.2f, 30f, "%.2f"))
                 {
-                    if (!ImGui.Selectable(shapeName)) continue;
-                    s.Height = s.Width * ph / pw;
+                    s.Height = Math.Clamp(h, 0.2f, 30f);
                     dirty = true;
                 }
-                ImGui.EndCombo();
-            }
 
-            var fitting = (int)s.Fit;
-            ImGui.SetNextItemWidth(controlW);
-            if (ImGui.Combo("Fit Mode", ref fitting, FitLabels, FitLabels.Length))
-            {
-                s.Fit = (ScreenPlacement.Fitting)fitting;
-                dirty = true;
+                ImGui.SetNextItemWidth(controlW);
+                if (ImGui.BeginCombo("Aspect Preset", s.DescribeAspect(plugin.AspectOf(s))))
+                {
+                    foreach (var (shapeName, pw, ph) in ScreenPlacement.AspectPresets)
+                    {
+                        if (!ImGui.Selectable(shapeName)) continue;
+                        s.Height = s.Width * ph / pw;
+                        dirty = true;
+                    }
+                    ImGui.EndCombo();
+                }
+
+                var fitting = (int)s.Fit;
+                ImGui.SetNextItemWidth(controlW);
+                if (ImGui.Combo("Fit Mode", ref fitting, FitLabels, FitLabels.Length))
+                {
+                    s.Fit = (ScreenPlacement.Fitting)fitting;
+                    dirty = true;
+                }
             }
         }
 
         Chrome.EndCard();
+
+        if (s.Kind == ScreenPlacement.EmitterKind.Dampener)
+        {
+            Chrome.BeginCard();
+            Chrome.SectionLabel("Dampening & Allowed Devices");
+            ImGui.TextWrapped("When your ears are inside this box, non-whitelisted audio is faded down smoothly.");
+            ImGui.Spacing();
+
+            var strength = s.DampenerStrength;
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.SliderFloat("Strength##damp_str", ref strength, 0f, 100f, "%.0f%%"))
+            {
+                s.DampenerStrength = Math.Clamp(strength, 0f, 100f);
+                dirty = true;
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("How much non-whitelisted audio is dampened (0% = none, 100% = full mute)");
+
+            var aggro = s.DampenerAggression;
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.SliderFloat("Aggression##damp_agg", ref aggro, 0f, 100f, "%.0f%%"))
+            {
+                s.DampenerAggression = Math.Clamp(aggro, 0f, 100f);
+                dirty = true;
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("How fast audio fades when crossing this zone (0% = 2.0s gentle, 100% = instant)");
+
+            ImGui.TextColored(Neon.Dim, $"Fade time: {ScreenPlacement.DampenerRampSeconds(s.DampenerAggression):0.00} s");
+            ImGui.Spacing();
+
+            var candidates = new List<ScreenPlacement>();
+            if (isSharedDraft)
+            {
+                for (var i = 0; i < draftScreens.Count; i++)
+                {
+                    var d = draftScreens[i];
+                    if (d.Kind is ScreenPlacement.EmitterKind.Video or ScreenPlacement.EmitterKind.Music)
+                        candidates.Add(d);
+                }
+            }
+            else if (plugin.Game.GetLocation() is { } hereLoc)
+            {
+                foreach (var d in plugin.DevicesHere(hereLoc))
+                {
+                    if (d.Kind is ScreenPlacement.EmitterKind.Video or ScreenPlacement.EmitterKind.Music)
+                        candidates.Add(d);
+                }
+            }
+
+            var previewText = s.AllowedDevices.Count == 0
+                ? "None (mutes all)"
+                : Ui.Count(s.AllowedDevices.Count, "device") + " allowed";
+
+            ImGui.SetNextItemWidth(Chrome.CardInnerWidth);
+            if (ImGui.BeginCombo("##damp_whitelist", previewText))
+            {
+                if (candidates.Count == 0)
+                {
+                    ImGui.TextDisabled("No audio/video devices in this room.");
+                }
+                else
+                {
+                    for (var i = 0; i < candidates.Count; i++)
+                    {
+                        var dev = candidates[i];
+                        var allowed = s.AllowedDevices.Exists(n =>
+                            string.Equals(n, dev.Name, StringComparison.OrdinalIgnoreCase));
+                        var kindWord = dev.Kind == ScreenPlacement.EmitterKind.Music ? "Music" : "Video";
+                        var chWord = dev.Channel.Length > 0 ? $" · {dev.Channel}" : string.Empty;
+                        if (ImGui.Checkbox($"{dev.Name} ({kindWord}{chWord})##wl_{i}", ref allowed))
+                        {
+                            s.AllowedDevices.RemoveAll(n =>
+                                string.Equals(n, dev.Name, StringComparison.OrdinalIgnoreCase));
+                            if (allowed) s.AllowedDevices.Add(dev.Name);
+                            dirty = true;
+                        }
+                    }
+                }
+                ImGui.EndCombo();
+            }
+
+            if (s.AllowedDevices.Count > 0)
+            {
+                ImGui.Spacing();
+                for (var i = s.AllowedDevices.Count - 1; i >= 0; i--)
+                {
+                    var allowedName = s.AllowedDevices[i];
+                    ImGui.PushID($"wl_chip_{i}");
+                    if (Chrome.IconPill("rm", FontAwesomeIcon.Times, ImGui.GetFrameHeight(), Neon.Red))
+                    {
+                        s.AllowedDevices.RemoveAt(i);
+                        dirty = true;
+                    }
+                    ImGui.SameLine(0f, 6f * scale);
+                    ImGui.AlignTextToFramePadding();
+                    ImGui.TextUnformatted(allowedName);
+                    ImGui.PopID();
+                }
+
+                ImGui.Spacing();
+                if (Chrome.NeonButton("Mute All (Clear)##wl_clear", Neon.Dim))
+                {
+                    s.AllowedDevices.Clear();
+                    dirty = true;
+                }
+            }
+
+            Chrome.EndCard();
+        }
+        else if (s.Kind == ScreenPlacement.EmitterKind.HouseLight)
+        {
+            Chrome.BeginCard();
+            Chrome.SectionLabel("House Light");
+
+            var lCol = s.LightColor;
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.ColorEdit3("Color##hlcol", ref lCol))
+            {
+                s.LightColor = lCol;
+                dirty = true;
+            }
+
+            var lInt = s.LightIntensity;
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.SliderFloat("Intensity##hl_int", ref lInt, 0.1f, 8.0f, "%.2f"))
+            {
+                s.LightIntensity = lInt;
+                dirty = true;
+            }
+
+            var lRng = s.LightRange;
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.SliderFloat("Radius (m)##hl_rng", ref lRng, 1.5f, 30.0f, "%.1f"))
+            {
+                s.LightRange = lRng;
+                dirty = true;
+            }
+
+            var lFade = s.LightFadeSeconds;
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.SliderFloat("Fade Up (s)##hl_fade", ref lFade, 0.5f, 5.0f, "%.1f"))
+            {
+                s.LightFadeSeconds = lFade;
+                dirty = true;
+            }
+
+            var statusText = !s.Powered ? "Off"
+                : s.LightDimmed ? "Dimmed (channel playing)"
+                : "Lit (standby)";
+            var statusCol = !s.Powered ? Neon.Dim : s.LightDimmed ? Neon.Amber : Neon.Green;
+            ImGui.TextColored(statusCol, statusText);
+
+            Chrome.EndCard();
+        }
+        else
+        {
 
         Chrome.BeginCard();
         Chrome.SectionLabel("Media");
@@ -693,6 +996,52 @@ public sealed class BuildWindow : Window
         }
 
         Chrome.EndCard();
+        }
+
+        if (s.Kind == ScreenPlacement.EmitterKind.Video)
+        {
+            Chrome.BeginCard();
+            var amb = s.AmbientLight;
+            var ambY = ImGui.GetCursorPosY();
+            if (Chrome.Toggle("##amb_tog", ref amb)) { s.AmbientLight = amb; dirty = true; }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Cast a real-time point light in front of this screen matched to the video's colors");
+            ImGui.SameLine(0f, 6f * scale);
+            ImGui.SetCursorPosY(ambY + textOffsetY);
+            ImGui.TextUnformatted("Ambient Bounce");
+
+            if (s.AmbientLight)
+            {
+                ImGui.Spacing();
+                var ambInt = s.LightIntensity;
+                ImGui.SetNextItemWidth(controlW);
+                if (ImGui.SliderFloat("Intensity##amb_int", ref ambInt, 0.1f, 6.0f, "%.2f"))
+                {
+                    s.LightIntensity = ambInt;
+                    dirty = true;
+                }
+
+                var ambRng = s.LightRange;
+                ImGui.SetNextItemWidth(controlW);
+                if (ImGui.SliderFloat("Radius (m)##amb_rng", ref ambRng, 2.0f, 25.0f, "%.1f"))
+                {
+                    s.LightRange = ambRng;
+                    dirty = true;
+                }
+
+                var ambOff = s.LightOffset;
+                ImGui.SetNextItemWidth(controlW);
+                if (ImGui.SliderFloat("Front Offset (m)##amb_off", ref ambOff, 0.5f, 4.0f, "%.2f"))
+                {
+                    s.LightOffset = ambOff;
+                    dirty = true;
+                }
+            }
+            Chrome.EndCard();
+        }
+
+        if (s.Kind is ScreenPlacement.EmitterKind.Video or ScreenPlacement.EmitterKind.Info)
+        {
 
         Chrome.BeginCard();
 
@@ -801,9 +1150,10 @@ public sealed class BuildWindow : Window
         }
 
         Chrome.EndCard();
+        }
 
         var ctrl = ImGui.GetIO().KeyCtrl;
-        if (Chrome.NeonButton("Delete Screen", Neon.Red, primary: ctrl, disabled: !ctrl))
+        if (Chrome.NeonButton("Delete Device", Neon.Red, primary: ctrl, disabled: !ctrl))
         {
             if (isSharedDraft)
             {
@@ -878,7 +1228,7 @@ public sealed class BuildWindow : Window
         var count = addToShared ? draftScreens.Count : plugin.Config.Screens.Count;
         var screen = new ScreenPlacement
         {
-            Name = $"Screen {count + 1}",
+            Name = $"Device {count + 1}",
             Position = player.Position + forward * 2.0f + new Vector3(0f, 1.3f, 0f),
             HouseId = location.Value.Id,
         };

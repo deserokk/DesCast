@@ -18,6 +18,8 @@ internal sealed class SpatialAim
 
     internal bool Sampled;
 
+    internal bool Dampened;
+
     internal int Cursor;
 
     internal int BlockedMask;
@@ -25,6 +27,10 @@ internal sealed class SpatialAim
     internal int Primed;
 
     internal long NextProbeAt;
+
+    internal float DampenerMult = 1f;
+    internal float DampenerMuffle;
+    internal float LastDampenerAggression = 50f;
 }
 
 internal sealed class SpatialAudio
@@ -38,7 +44,7 @@ internal sealed class SpatialAudio
 
     internal const float SilenceYalms = 55f;
 
-    internal const float OccludedAmplitude = 0.30f;
+    internal const float OccludedAmplitude = 0.22f;
 
     private const float OutdoorFadeYalms = 40f;
 
@@ -84,9 +90,12 @@ internal sealed class SpatialAudio
 
     private const float EarHeightYalms = 1.4f;
 
-    private const double ProbeIntervalMs = 20.0;
+    private const double ProbeIntervalMs = 8.0;
 
-    private const int MaxProbesPerTick = 4;
+    private const int MaxProbesPerTick = 8;
+
+    private readonly System.Collections.Generic.List<ScreenPlacement> activeDampenersScratch = new(8);
+    private long lastTickAt;
 
     private readonly Stopwatch clock = Stopwatch.StartNew();
 
@@ -123,12 +132,32 @@ internal sealed class SpatialAudio
         bool outdoors)
     {
         var started = clock.ElapsedTicks;
+        var dt = lastTickAt == 0
+            ? 1f / 60f
+            : Math.Clamp((float)((started - lastTickAt) / (double)Stopwatch.Frequency), 0.001f, 0.25f);
+        lastTickAt = started;
+
         var budget = MaxProbesPerTick;
         var any = false;
+
+        activeDampenersScratch.Clear();
+        for (var i = 0; i < screens.Count; i++)
+        {
+            var s = screens[i];
+            if (s.Kind != ScreenPlacement.EmitterKind.Dampener) continue;
+            var inside = s.Enabled && s.Powered && s.ContainsPoint(ear);
+            s.DampenerContainsEar = inside;
+            if (inside) activeDampenersScratch.Add(s);
+        }
 
         for (var i = 0; i < screens.Count; i++)
         {
             var s = screens[i];
+            if (s.Kind is ScreenPlacement.EmitterKind.Dampener
+                    or ScreenPlacement.EmitterKind.Info
+                    or ScreenPlacement.EmitterKind.HouseLight)
+                continue;
+
             any = true;
             var aim = s.Audio ??= new SpatialAim();
 
@@ -136,18 +165,78 @@ internal sealed class SpatialAudio
             var distance = toCentre.Length();
             aim.Distance = distance;
 
+            var targetMult = 1f;
+            var targetExtraMuffle = 0f;
+            if (activeDampenersScratch.Count > 0)
+            {
+                var devName = s.Name.Trim();
+                var whitelisted = false;
+                ScreenPlacement? strongest = null;
+                for (var d = 0; d < activeDampenersScratch.Count; d++)
+                {
+                    var zone = activeDampenersScratch[d];
+                    for (var a = 0; a < zone.AllowedDevices.Count; a++)
+                    {
+                        if (string.Equals(zone.AllowedDevices[a].Trim(), devName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            whitelisted = true;
+                            aim.LastDampenerAggression = zone.DampenerAggression;
+                            break;
+                        }
+                    }
+                    if (whitelisted) break;
+
+                    if (strongest is null || zone.DampenerStrength > strongest.DampenerStrength)
+                        strongest = zone;
+                }
+
+                if (!whitelisted && strongest is not null)
+                {
+                    var strength = Math.Clamp(strongest.DampenerStrength / 100f, 0f, 1f);
+                    targetMult = strength >= 0.999f ? 0f : MathF.Pow(1f - strength, 2.0f);
+                    targetExtraMuffle = strength * 0.85f;
+                    aim.LastDampenerAggression = strongest.DampenerAggression;
+                }
+            }
+
+            var rampSec = ScreenPlacement.DampenerRampSeconds(aim.LastDampenerAggression);
+            var dampStep = dt / rampSec;
+            aim.DampenerMult = Approach(aim.DampenerMult, targetMult, dampStep);
+            aim.DampenerMuffle = Approach(aim.DampenerMuffle, targetExtraMuffle, dampStep);
+            aim.Dampened = targetMult < 0.999f;
+
+            if (targetMult <= 0.001f && aim.DampenerMult <= 0.001f)
+            {
+                aim.Gain = 0f;
+                aim.Muffle = 1f;
+                aim.Sampled = true;
+                continue;
+            }
+
+            var isMusicPoint = s.Kind == ScreenPlacement.EmitterKind.Music || Plugin.IsSilentSpeaker(s);
+
             if (budget > 0 && OcclusionError is null && clock.ElapsedTicks >= aim.NextProbeAt)
             {
                 budget--;
                 aim.NextProbeAt = clock.ElapsedTicks +
                                   (long)(ProbeIntervalMs * Stopwatch.Frequency / 1000.0);
 
-                var blocked = ProbeOnePoint(s, aim.Cursor, ear);
-                var bit = 1 << aim.Cursor;
-                if (blocked) aim.BlockedMask |= bit; else aim.BlockedMask &= ~bit;
+                if (isMusicPoint)
+                {
+                    var blocked = ProbeOnePoint(s, 0, ear);
+                    aim.BlockedMask = blocked ? 1 : 0;
+                    aim.Primed = 1;
+                    aim.Cursor = 0;
+                }
+                else
+                {
+                    var blocked = ProbeOnePoint(s, aim.Cursor, ear);
+                    var bit = 1 << aim.Cursor;
+                    if (blocked) aim.BlockedMask |= bit; else aim.BlockedMask &= ~bit;
 
-                if (aim.Primed < ProbePoints) aim.Primed++;
-                aim.Cursor = (aim.Cursor + 1) % ProbePoints;
+                    if (aim.Primed < ProbePoints) aim.Primed++;
+                    aim.Cursor = (aim.Cursor + 1) % ProbePoints;
+                }
                 Probes++;
             }
 
@@ -158,8 +247,11 @@ internal sealed class SpatialAudio
                 : Math.Min(hits, known) / (float)known;
             aim.Occlusion = occlusion;
 
-            aim.Gain = DistanceGain(distance, outdoors) * (1f - occlusion * (1f - OccludedAmplitude));
-            aim.Muffle = occlusion;
+            var occCurve = occlusion <= 0f ? 0f : MathF.Pow(occlusion, 0.75f);
+
+            var baseGain = DistanceGain(distance, outdoors) * (1f - occCurve * (1f - OccludedAmplitude));
+            aim.Gain = baseGain * aim.DampenerMult;
+            aim.Muffle = MathF.Max(occlusion, aim.DampenerMuffle);
             aim.Sampled = true;
         }
 
@@ -169,6 +261,13 @@ internal sealed class SpatialAudio
         var spent = clock.ElapsedTicks - started;
         Elapsed += spent;
         if (spent > WorstTick) WorstTick = spent;
+    }
+
+    private static float Approach(float current, float target, float step)
+    {
+        if (current < target) return MathF.Min(target, current + step);
+        if (current > target) return MathF.Max(target, current - step);
+        return target;
     }
 
     private bool ProbeOnePoint(ScreenPlacement s, int index, Vector3 ear)

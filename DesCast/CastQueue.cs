@@ -15,6 +15,8 @@ public sealed class QueueItem
 
     public string Title = string.Empty;
 
+    public int DurationSeconds;
+
     public string Label = string.Empty;
 }
 
@@ -51,6 +53,8 @@ public sealed class CastQueue
     public bool Bucket { get; private set; }
 
     public bool Repeat { get; private set; }
+
+    public bool Autoplay { get; private set; }
 
     public string? Problem { get; private set; }
 
@@ -106,6 +110,25 @@ public sealed class CastQueue
         return added;
     }
 
+    public void InsertFirst(QueueItem item)
+    {
+        if (item.Source.Length == 0) return;
+
+        while (items.Count >= MaxItems)
+        {
+            pending.Remove(items[^1]);
+            items.RemoveAt(items.Count - 1);
+        }
+
+        item.By = relay.Tag;
+        item.Title = Trim(item.Title);
+        items.Insert(0, item);
+        pending.Add(item);
+        mergeRounds = 0;
+        Relabel();
+        Touch();
+    }
+
     public void Replace(IReadOnlyList<QueueItem> incoming)
     {
         items.Clear();
@@ -157,6 +180,34 @@ public sealed class CastQueue
         Touch();
     }
 
+    public void SetAutoplay(bool on)
+    {
+        if (Autoplay == on) return;
+        Autoplay = on;
+        Touch();
+    }
+
+    public (QueueItem Item, long OffsetMs, long TotalMs)? ResolveUtcPointer(long utcNowMs)
+    {
+        if (items.Count == 0) return null;
+        long totalMs = 0;
+        for (var i = 0; i < items.Count; i++)
+            if (items[i].DurationSeconds > 0) totalMs += items[i].DurationSeconds * 1000L;
+        if (totalMs <= 0) return (items[0], 0, 0);
+
+        var slot = ((utcNowMs % totalMs) + totalMs) % totalMs;
+        long acc = 0;
+        for (var i = 0; i < items.Count; i++)
+        {
+            var durMs = items[i].DurationSeconds * 1000L;
+            if (durMs <= 0) continue;
+            if (slot < acc + durMs)
+                return (items[i], slot - acc, durMs);
+            acc += durMs;
+        }
+        return (items[0], 0, items[0].DurationSeconds * 1000L);
+    }
+
     private void Touch() => settleLeft = SettleSeconds;
 
     private double settleLeft;
@@ -190,17 +241,20 @@ public sealed class CastQueue
             ["rev"] = Revision,
             ["bucket"] = Bucket,
             ["repeat"] = Repeat,
+            ["autoplay"] = Autoplay,
             ["i"] = array,
         };
 
         foreach (var item in items)
         {
-            array.Add(new JObject
+            var obj = new JObject
             {
                 ["s"] = item.Source,
                 ["b"] = item.By,
                 ["t"] = item.Title,
-            });
+            };
+            if (item.DurationSeconds > 0) obj["d"] = item.DurationSeconds;
+            array.Add(obj);
         }
 
         var untitled = 0;
@@ -234,7 +288,8 @@ public sealed class CastQueue
             + (untitled > 0 ? $", {untitled} sent without their titles to fit" : string.Empty)
             + (dropped > 0 ? $", {dropped} dropped to fit" : string.Empty)
             + (Bucket ? ", anyone may add" : string.Empty)
-            + (Repeat ? ", repeat on" : string.Empty));
+            + (Repeat ? ", repeat on" : string.Empty)
+            + (Autoplay ? ", autoplay on" : string.Empty));
     }
 
     private static bool Oversize(JObject body)
@@ -253,6 +308,7 @@ public sealed class CastQueue
         Revision = rev;
         Bucket = ev.Data.Value<bool?>("bucket") ?? false;
         Repeat = ev.Data.Value<bool?>("repeat") ?? false;
+        Autoplay = ev.Data.Value<bool?>("autoplay") ?? false;
 
         items.Clear();
         if (ev.Data["i"] is JArray array)
@@ -269,6 +325,7 @@ public sealed class CastQueue
                     Source = source,
                     By = o.Value<string>("b") ?? string.Empty,
                     Title = Trim(o.Value<string>("t") ?? string.Empty),
+                    DurationSeconds = Math.Max(0, o.Value<int?>("d") ?? 0),
                 });
             }
         }
@@ -318,6 +375,7 @@ public sealed class CastQueue
         Revision = 0;
         Bucket = false;
         Repeat = false;
+        Autoplay = false;
         settleLeft = 0.0;
         mergeRounds = 0;
         Problem = null;

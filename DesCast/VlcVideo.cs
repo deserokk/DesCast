@@ -118,7 +118,7 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
 
     public bool AudioOnly => audioOnly;
 
-    private const float SpatialRampSeconds = 0.200f;
+    private const float SpatialRampSeconds = 0.080f;
 
     private const double UnaimedGraceMs = 250.0;
 
@@ -698,11 +698,77 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
                 {
                     ctx.Unmap(texture!, 0u);
                 }
+
+                var sampleNowMs = since.ElapsedMilliseconds;
+                if (sampleNowMs - lastAmbientSampleMs >= 66)
+                {
+                    lastAmbientSampleMs = sampleNowMs;
+                    SampleAmbientCropped((byte*)readyBuffer, cropWidth, cropHeight, (int)readyPitch);
+                }
             }
 
             uploadedCounter = Interlocked.Read(ref frameCounter);
             return Handle;
         }
+    }
+
+    private long lastAmbientSampleMs = -1000;
+    private volatile float ambientR;
+    private volatile float ambientG;
+    private volatile float ambientB;
+    private volatile bool ambientReady;
+
+    public bool TryGetAmbientRgb(out System.Numerics.Vector3 rgb)
+    {
+        if (!ambientReady || stopping || disposed)
+        {
+            rgb = System.Numerics.Vector3.Zero;
+            return false;
+        }
+        rgb = new System.Numerics.Vector3(ambientR, ambientG, ambientB);
+        return true;
+    }
+
+    private unsafe void SampleAmbientCropped(byte* buffer, int width, int height, int pitchBytes)
+    {
+        if (buffer == null || width < 4 || height < 4) return;
+
+        var x0 = (int)(width * 0.15f);
+        var x1 = Math.Max(x0 + 1, (int)(width * 0.85f));
+        var y0 = (int)(height * 0.15f);
+        var y1 = Math.Max(y0 + 1, (int)(height * 0.85f));
+
+        const int gridX = 16;
+        const int gridY = 12;
+        var spanX = x1 - x0;
+        var spanY = y1 - y0;
+
+        long sumR = 0;
+        long sumG = 0;
+        long sumB = 0;
+        var count = 0;
+
+        for (var gy = 0; gy < gridY; gy++)
+        {
+            var py = Math.Clamp(y0 + (gy * spanY) / gridY, 0, height - 1);
+            var row = buffer + (long)py * pitchBytes;
+            for (var gx = 0; gx < gridX; gx++)
+            {
+                var px = Math.Clamp(x0 + (gx * spanX) / gridX, 0, width - 1);
+                var p = row + px * 4;
+                sumB += p[0];
+                sumG += p[1];
+                sumR += p[2];
+                count++;
+            }
+        }
+
+        if (count <= 0) return;
+        var inv = 1f / (255f * count);
+        ambientR = sumR * inv;
+        ambientG = sumG * inv;
+        ambientB = sumB * inv;
+        ambientReady = true;
     }
 
     private void RefreshDisplaySize()
@@ -1048,45 +1114,37 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
 
             var userGain = aimUserGain;
             var userDb = userGain <= MuteGain ? -120f : 20f * MathF.Log10(userGain);
+            var totalDb = roomDb + userDb + appliedTrimDb;
 
-            int baseline;
-            float userEqDb;
-            if (userGain <= MuteGain)
+            int volume;
+            float preampDb;
+            float extraBoostDb;
+
+            if (userGain <= MuteGain || spatialGain <= 1e-5f || totalDb <= -60f)
             {
-                baseline = 0;
-                userEqDb = 0f;
+                volume = 0;
+                preampDb = EqualizerUnityPreampDb;
+                extraBoostDb = 0f;
             }
-            else if (userDb >= 0f)
+            else if (totalDb <= 0f)
             {
-
-                baseline = BaselineVolume;
-                userEqDb = userDb;
+                volume = Math.Clamp(
+                    (int)MathF.Round(BaselineVolume * MathF.Pow(10f, totalDb / 60f)),
+                    0, BaselineVolume);
+                preampDb = EqualizerUnityPreampDb;
+                extraBoostDb = 0f;
             }
             else
             {
-                baseline = Math.Clamp(
-                    (int)MathF.Ceiling(BaselineVolume * MathF.Pow(10f, userDb / 60f)),
-                    1, BaselineVolume);
-                userEqDb = userDb - 60f * MathF.Log10(baseline / (float)BaselineVolume);
+                volume = BaselineVolume;
+                preampDb = eqInstalled
+                    ? Math.Clamp(EqualizerUnityPreampDb + totalDb, EqualizerUnityPreampDb, 20f)
+                    : EqualizerUnityPreampDb;
+                var carriedBoost = eqInstalled ? preampDb - EqualizerUnityPreampDb : 0f;
+                extraBoostDb = eqInstalled ? Math.Clamp(totalDb - carriedBoost, 0f, 18f) : 0f;
             }
 
-            var db = roomDb + userEqDb + appliedTrimDb;
-
-            var preampDb = eqInstalled
-                ? Math.Clamp(db + EqualizerUnityPreampDb, PreampFloorDb + EqualizerUnityPreampDb, 20f)
-                : 0f;
-
-            var carriedDb = eqInstalled ? preampDb - EqualizerUnityPreampDb : 0f;
-            var extraBoostDb = eqInstalled && db > carriedDb
-                ? Math.Clamp(db - carriedDb, 0f, 18f)
-                : 0f;
-            var residualDb = db - carriedDb - extraBoostDb;
-
-            var volume = baseline <= 0
-                ? 0
-                : residualDb >= -0.01f
-                    ? baseline
-                    : Math.Clamp((int)MathF.Round(baseline * MathF.Pow(10f, residualDb / 60f)), 0, BaselineVolume);
+            var baseline = volume;
 
             var needSync = !volumeSyncedPlaying && p.State == VLCState.Playing;
             if (volume != appliedVolume || needSync)

@@ -153,8 +153,13 @@ public sealed class CastSync
 
     private long seekBiasMs;
     private bool awaitKeyframeSettle;
+    private bool pendingLateCatchUp;
+    private long parkedPauseStamp;
 
     public CastState? Current => state;
+
+    public string? PrefetchSource { get; private set; }
+    public long RemainingMs { get; private set; } = -1;
 
     public bool RemotePassed { get; private set; }
 
@@ -182,6 +187,9 @@ public sealed class CastSync
 
     public string PausedBy { get; private set; } = string.Empty;
 
+    public bool MatchesSource(string source)
+        => state is { } s && SameMedia(source, s.Source);
+
     public List<string>? SourcesFor(string screenName)
     {
         if (state is not { } s) return null;
@@ -191,12 +199,24 @@ public sealed class CastSync
         return overlay;
     }
 
+    public List<string>? SourcesForChannel(ulong house, string screenName, string screenChannel, bool musicOnly = false)
+    {
+        if (state is not { } s || overlay is null) return null;
+        if (s.House != 0 && s.House != house) return null;
+        var chosen = musicOnly ? (overlayMusic ?? overlay) : overlay;
+        if (screenChannel.Length > 0) return chosen;
+        if (s.Target.Length == 0 || string.Equals(screenName, s.Target, StringComparison.OrdinalIgnoreCase))
+            return chosen;
+        return null;
+    }
+
     private List<string>? overlay;
+    private List<string>? overlayMusic;
 
     public bool Holds(string source)
     {
         if (state is not { } s) return false;
-        if (!SameSource(source, s.Source)) return false;
+        if (!SameMedia(source, s.Source)) return false;
 
         if (State is Phase.Failed or Phase.Away) return false;
 
@@ -210,7 +230,7 @@ public sealed class CastSync
     public double StartOffsetSeconds(string source, double mediaLengthSeconds)
     {
         var s = state;
-        if (s is null || !SameSource(source, s.Source)) return -1;
+        if (s is null || !SameMedia(source, s.Source)) return -1;
 
         var total = s.TotalMs > 0 ? s.TotalMs : (long)(mediaLengthSeconds * 1000.0);
 
@@ -691,6 +711,13 @@ public sealed class CastSync
         var moved = state is null || !SameSource(state.Source, src);
         var previous = state?.Source;
         if (moved) { seekBiasMs = 0; awaitKeyframeSettle = false; }
+        pendingLateCatchUp = false;
+        parkedPauseStamp = 0;
+        PrefetchSource = null;
+        RemainingMs = -1;
+        autoplayDueAtMs = 0;
+        lastAutoplayTriggerMs = 0;
+        wasPriorityDucked = false;
         Adopt(next);
         State = Phase.Loading;
 
@@ -764,6 +791,13 @@ public sealed class CastSync
         var moved = state is null || !SameSource(state.Source, src);
         var previous = state?.Source;
         if (moved) { seekBiasMs = 0; awaitKeyframeSettle = false; }
+        pendingLateCatchUp = false;
+        parkedPauseStamp = 0;
+        PrefetchSource = null;
+        RemainingMs = -1;
+        autoplayDueAtMs = 0;
+        lastAutoplayTriggerMs = 0;
+        wasPriorityDucked = false;
         Adopt(next);
         if (moved && previous is { Length: > 0 }) dropContent?.Invoke(previous);
         else if (!moved && heldPlayer is { Finished: true })
@@ -787,6 +821,8 @@ public sealed class CastSync
 
             LastLatenessMs = now - t;
             LateReleases++;
+            pendingLateCatchUp = true;
+            awaitKeyframeSettle = false;
             State = Phase.Running;
             log($"cast: release {seq} arrived {now - t}ms after its instant; "
                 + $"free-running in at {Wrap(now - epoch, next.TotalMs)}ms");
@@ -795,20 +831,20 @@ public sealed class CastSync
         }
         else
         {
+            pendingLateCatchUp = false;
             State = moved || heldPlayer is null ? Phase.Loading : Phase.Waiting;
             LastLatenessMs = 0;
             log($"cast: release {seq} in {t - now}ms; holding at {Wrap(t - epoch, next.TotalMs)}ms");
-        }
-
-        if (next.PendingPosMs > 0)
-        {
-            seekBiasMs = 0;
-            awaitKeyframeSettle = true;
-        }
-        else
-        {
-            seekBiasMs = 0;
-            awaitKeyframeSettle = false;
+            if (next.PendingPosMs > 0)
+            {
+                seekBiasMs = 0;
+                awaitKeyframeSettle = true;
+            }
+            else
+            {
+                seekBiasMs = 0;
+                awaitKeyframeSettle = false;
+            }
         }
 
         ScheduleDriftCheck(now);
@@ -838,9 +874,26 @@ public sealed class CastSync
         };
 
         var pauser = ev.Data.Value<string>("by") ?? string.Empty;
+        pendingLateCatchUp = false;
+        PrefetchSource = null;
+        RemainingMs = -1;
+        autoplayDueAtMs = 0;
+        lastAutoplayTriggerMs = 0;
+        wasPriorityDucked = false;
+        var prevSource = state?.Source;
         Adopt(next);
         PausedBy = pauser;
         State = next.House != 0 && next.House != hereHouse ? Phase.Away : Phase.Paused;
+        if (heldPlayer is { Running: true, Finished: false } p
+            && prevSource is not null && SameSource(prevSource, src))
+        {
+            parkedPauseStamp = appliedStampMs;
+            if (Math.Abs(p.PresentedSeconds * 1000.0 - pos) > 350)
+            {
+                p.SeekSeconds(pos / 1000.0);
+                Seeks++;
+            }
+        }
         log($"cast: paused at {pos}ms"
             + (pauser.Length > 0 && pauser != relay.Tag ? " by somebody else in the room" : ""));
     }
@@ -876,7 +929,18 @@ public sealed class CastSync
     private void Adopt(CastState next)
     {
         state = next;
-        overlay = next.Source.Length > 0 ? new List<string> { next.Source } : null;
+        if (next.Source.Length > 0)
+        {
+            overlay = new List<string> { next.Source };
+            overlayMusic = next.Source.StartsWith("video:", StringComparison.OrdinalIgnoreCase)
+                ? new List<string> { "music:" + next.Source[6..] }
+                : overlay;
+        }
+        else
+        {
+            overlay = null;
+            overlayMusic = null;
+        }
     }
 
     private void Clear(string why)
@@ -884,11 +948,19 @@ public sealed class CastSync
         var previous = state?.Source;
         state = null;
         overlay = null;
+        overlayMusic = null;
         State = Phase.Idle;
         heldPlayer = null;
         barrierSeq = null;
         seekBiasMs = 0;
         awaitKeyframeSettle = false;
+        pendingLateCatchUp = false;
+        parkedPauseStamp = 0;
+        PrefetchSource = null;
+        RemainingMs = -1;
+        autoplayDueAtMs = 0;
+        lastAutoplayTriggerMs = 0;
+        wasPriorityDucked = false;
         roster.Clear();
 
         queued = null;
@@ -913,7 +985,7 @@ public sealed class CastSync
         });
     }
 
-    public void Tick(ulong houseHere)
+    public void Tick(ulong houseHere, string? autoplayTarget = null, bool priorityDucked = false)
     {
         hereHouse = houseHere;
 
@@ -971,8 +1043,58 @@ public sealed class CastSync
 
         RunAdvance(now);
 
+        if (wasPriorityDucked && !priorityDucked && Queue.Autoplay
+            && houseHere != 0 && relay.Live && Queue.Items.Count > 0 && autoplayTarget is { Length: > 0 })
+        {
+            if (Queue.ResolveUtcPointer(now) is { } pick)
+            {
+                if (state is { } cur && SameMedia(cur.Source, pick.Item.Source))
+                {
+                    if (heldPlayer is { Running: true } hp
+                        && Math.Abs(hp.PresentedSeconds * 1000.0 - pick.OffsetMs) > 1000)
+                        hp.SeekSeconds(pick.OffsetMs / 1000.0);
+
+                    if (IsHolder(cur) && Math.Abs(PositionNow(cur) - pick.OffsetMs) > 1500)
+                        SeekCast(pick.OffsetMs);
+                }
+                else
+                {
+                    lastAutoplayTriggerMs = now;
+                    Defer(pick.Item.Source, autoplayTarget, houseHere, pick.OffsetMs, 0);
+                }
+            }
+        }
+        wasPriorityDucked = priorityDucked;
+
+        if (Queue.Autoplay && state is null && !priorityDucked
+            && houseHere != 0 && relay.Live && Queue.Items.Count > 0 && autoplayTarget is { Length: > 0 })
+        {
+            if (autoplayDueAtMs == 0)
+            {
+                autoplayDueAtMs = now + 1500 + (long)(CastQueue.SlotSeconds(relay.Tag) * 1000.0);
+            }
+            else if (now >= autoplayDueAtMs && now - lastAutoplayTriggerMs >= 3000)
+            {
+                autoplayDueAtMs = 0;
+                lastAutoplayTriggerMs = now;
+                if (Queue.ResolveUtcPointer(now) is { } pick)
+                {
+                    log($"cast: autoplay UTC pointer -> {Fingerprint(pick.Item.Source)} at {pick.OffsetMs}ms");
+                    Defer(pick.Item.Source, autoplayTarget, houseHere, pick.OffsetMs, 0);
+                }
+            }
+        }
+        else
+        {
+            autoplayDueAtMs = 0;
+        }
+
         if (heldPlayer is { Running: false }) heldPlayer = null;
     }
+
+    private long autoplayDueAtMs;
+    private long lastAutoplayTriggerMs;
+    private bool wasPriorityDucked;
 
     private string endedSeq = string.Empty;
 
@@ -1012,16 +1134,18 @@ public sealed class CastSync
 
         endedAtMs = 0;
 
-        if (Queue.NextAfter(s.Source) is not { } next)
+        var next = Queue.NextAfter(s.Source)
+                   ?? (Queue.IndexOf(s.Source) < 0 ? Queue.First : null);
+        if (next is null)
         {
             advanceCheckedRev = Queue.Revision;
 
-            if (Queue.Repeat)
+            if (Queue.Repeat || Queue.Autoplay)
             {
                 var repeatSource = Queue.IndexOf(s.Source) >= 0 ? (Queue.First?.Source ?? s.Source) : s.Source;
                 lastAdvanceMs = now;
                 Advances++;
-                log($"cast: repeat is on; restarting {Fingerprint(repeatSource)}");
+                log($"cast: repeat/autoplay is on; restarting {Fingerprint(repeatSource)}");
                 Defer(repeatSource, s.Target, s.House, 0, 0);
                 return;
             }
@@ -1050,6 +1174,13 @@ public sealed class CastSync
 
         endedSeq = string.Empty;
         endedAtMs = 0;
+        pendingLateCatchUp = false;
+        parkedPauseStamp = 0;
+        PrefetchSource = null;
+        RemainingMs = -1;
+        autoplayDueAtMs = 0;
+        lastAutoplayTriggerMs = 0;
+        wasPriorityDucked = false;
         Defer(first.Source, target, house, 0, 0);
         return string.Empty;
     }
@@ -1066,6 +1197,13 @@ public sealed class CastSync
 
         endedSeq = string.Empty;
         endedAtMs = 0;
+        pendingLateCatchUp = false;
+        parkedPauseStamp = 0;
+        PrefetchSource = null;
+        RemainingMs = -1;
+        autoplayDueAtMs = 0;
+        lastAutoplayTriggerMs = 0;
+        wasPriorityDucked = false;
         lastAdvanceMs = relay.NowMs();
         Defer(next.Source, s.Target, s.House, 0, 0);
         return string.Empty;
@@ -1075,7 +1213,7 @@ public sealed class CastSync
     {
         while (reports.TryDequeue(out var r))
         {
-            if (state is not { } s || !SameSource(r.Source, s.Source)) continue;
+            if (state is not { } s || !SameMedia(r.Source, s.Source)) continue;
 
             if (r.Ok)
             {
@@ -1099,7 +1237,7 @@ public sealed class CastSync
 
     public void Observe(string source, ICastPlayer player, bool watched)
     {
-        if (state is not { } s || !SameSource(source, s.Source)) return;
+        if (state is not { } s || !SameMedia(source, s.Source)) return;
         heldPlayer = player;
         if (player.Finished) return;
 
@@ -1119,10 +1257,67 @@ public sealed class CastSync
             if (cameBack) OnResumed(s, player);
         }
 
-        if (!watched || State != Phase.Running || s.HeldAtMs is not null) return;
+        if (s.HeldAtMs is { } heldMs)
+        {
+            RemainingMs = -1;
+            PrefetchSource = null;
+            if (actual > 0 && parkedPauseStamp != appliedStampMs)
+            {
+                parkedPauseStamp = appliedStampMs;
+                if (Math.Abs(ScheduleError(actual, heldMs, s.TotalMs)) > 350 && player.SeekSeconds(heldMs / 1000.0))
+                {
+                    Seeks++;
+                    log($"cast: parked paused player at {heldMs}ms");
+                }
+            }
+            return;
+        }
+
+        if (!watched || State != Phase.Running)
+        {
+            RemainingMs = -1;
+            PrefetchSource = null;
+            return;
+        }
         if (actual <= 0) return;
 
         var now = relay.NowMs();
+
+        if (pendingLateCatchUp)
+        {
+            pendingLateCatchUp = false;
+            var catchExpected = Wrap(now - s.EpochMs, s.TotalMs);
+            var catchErr = ScheduleError(actual, catchExpected, s.TotalMs);
+            if (Math.Abs(catchErr) > 450 && player.SeekSeconds(catchExpected / 1000.0))
+            {
+                Seeks++;
+                seekBiasMs = 0;
+                awaitKeyframeSettle = true;
+                log($"cast: late-join catch-up seek ({catchErr:+#;-#;0}ms -> {catchExpected}ms)");
+                return;
+            }
+        }
+
+        var totalMs = s.TotalMs > 0
+            ? s.TotalMs
+            : (player is VlcVideo vv && vv.LengthSeconds > 0 ? (long)(vv.LengthSeconds * 1000.0) : 0);
+        if (totalMs > 0)
+        {
+            RemainingMs = Math.Max(0, totalMs - actual);
+            var upcoming = Queue.NextAfter(s.Source)
+                           ?? (Queue.IndexOf(s.Source) < 0 ? Queue.First : null)
+                           ?? (Queue.Repeat ? (Queue.First ?? (s.Source.Length > 0 ? new QueueItem { Source = s.Source } : null)) : null);
+            PrefetchSource = upcoming is not null && !SameSource(upcoming.Source, s.Source)
+                             && (RemainingMs <= 25_000 || (totalMs <= 25_000 && actual >= 1000))
+                ? upcoming.Source
+                : null;
+        }
+        else
+        {
+            RemainingMs = -1;
+            PrefetchSource = null;
+        }
+
         if (now < nextDriftCheckMs) return;
         ScheduleDriftCheck(now);
 
@@ -1132,7 +1327,7 @@ public sealed class CastSync
         {
             awaitKeyframeSettle = false;
             var rawErr = ScheduleError(actual, expected, s.TotalMs);
-            if (rawErr < -500 && rawErr >= -12_000)
+            if (rawErr < -500 && rawErr >= -4_000)
             {
                 seekBiasMs = rawErr;
                 LastDriftMs = 0;
@@ -1268,6 +1463,13 @@ public sealed class CastSync
         roster.Clear();
         endedSeq = string.Empty;
         endedAtMs = 0;
+        pendingLateCatchUp = false;
+        parkedPauseStamp = 0;
+        PrefetchSource = null;
+        RemainingMs = -1;
+        autoplayDueAtMs = 0;
+        lastAutoplayTriggerMs = 0;
+        wasPriorityDucked = false;
 
         Queue.OnRoomChanged();
 
@@ -1353,6 +1555,23 @@ public sealed class CastSync
 
     private static bool SameSource(string a, string b)
         => string.Equals(a.Trim(), b.Trim(), StringComparison.Ordinal);
+
+    internal static bool SameMedia(string a, string b)
+    {
+        var ta = a.Trim();
+        var tb = b.Trim();
+        if (string.Equals(ta, tb, StringComparison.Ordinal)) return true;
+        var pa = StripMediaPrefix(ta);
+        var pb = StripMediaPrefix(tb);
+        return pa.Length > 0 && string.Equals(pa, pb, StringComparison.Ordinal);
+    }
+
+    private static string StripMediaPrefix(string s)
+    {
+        if (s.StartsWith("video:", StringComparison.OrdinalIgnoreCase)) return s[6..];
+        if (s.StartsWith("music:", StringComparison.OrdinalIgnoreCase)) return s[6..];
+        return string.Empty;
+    }
 
     private static ulong ParseHouse(string? raw)
         => ulong.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) ? v : 0;

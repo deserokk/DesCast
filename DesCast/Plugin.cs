@@ -2,7 +2,9 @@
 using System.Collections.Generic;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Game.Command;
+using Dalamud.Interface;
 using Dalamud.Interface.Textures;
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Windowing;
@@ -24,6 +26,7 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService] internal static IDataManager Data { get; private set; } = null!;
     [PluginService] internal static IGameGui GameGui { get; private set; } = null!;
     [PluginService] internal static IChatGui Chat { get; private set; } = null!;
+    [PluginService] internal static ICondition Condition { get; private set; } = null!;
 
     [PluginService] internal static IKeyState Keys { get; private set; } = null!;
 
@@ -76,7 +79,11 @@ public sealed class Plugin : IDalamudPlugin
 
     internal RelayIdentity Identity { get; }
 
-    internal CastSync Cast { get; }
+    internal CastManager Casts { get; }
+
+    internal CastSync Cast => Casts.Default;
+
+    internal CastSync CastFor(string? channel) => Casts.ForChannel(channel);
 
     internal static DownloadCache Cache { get; private set; } = null!;
 
@@ -146,6 +153,8 @@ public sealed class Plugin : IDalamudPlugin
         public volatile bool Dropped;
 
         public string? VideoState;
+
+        public long DownloadMb;
 
         public DateTimeOffset VideoRevivedAt = DateTimeOffset.MinValue;
 
@@ -300,7 +309,7 @@ public sealed class Plugin : IDalamudPlugin
             System.IO.Path.Combine(PluginInterface.ConfigDirectory.FullName, "relay-clock.json")));
         Identity = new RelayIdentity(Config);
 
-        Cast = new CastSync(Relay, LogVideo, DropCastContent);
+        Casts = new CastManager(Relay, LogVideo, DropCastContent);
         Probe = new VideoProbe(Game, PluginInterface.ConfigDirectory.FullName);
 
         try { MediaFetch.TidyAtStartup(VideoCacheDirectory, LogVideo); } catch { }
@@ -339,6 +348,8 @@ public sealed class Plugin : IDalamudPlugin
         PluginInterface.UiBuilder.DisableGposeUiHide = true;
         PluginInterface.UiBuilder.OpenConfigUi += OpenSettings;
         PluginInterface.UiBuilder.OpenMainUi += OpenMain;
+        ClientState.TerritoryChanged += OnTerritoryChanged;
+        ClientState.Logout += OnLogout;
 
     }
 
@@ -688,6 +699,8 @@ public sealed class Plugin : IDalamudPlugin
 
     internal static bool IsSilentSpeaker(ScreenPlacement s)
     {
+        if (s.Kind == ScreenPlacement.EmitterKind.Music) return true;
+        if (s.Kind == ScreenPlacement.EmitterKind.Info) return false;
         if (s.Sources.Count == 0) return false;
 
         foreach (var src in s.Sources)
@@ -721,10 +734,12 @@ public sealed class Plugin : IDalamudPlugin
         if (Relay.Room != castRoom)
         {
             castRoom = Relay.Room;
-            Cast.OnRoomChanged();
+            Casts.OnRoomChanged();
+            lock (prefetchLock) prefetchedSources.Clear();
+            screenFade.Clear();
         }
 
-        if (Relay.ConsumeRelayRestarted()) Cast.OnRelayRestarted();
+        if (Relay.ConsumeRelayRestarted()) Casts.OnRelayRestarted();
 
         while (Relay.TryDequeue(out var ev) && ev is not null)
         {
@@ -735,15 +750,193 @@ public sealed class Plugin : IDalamudPlugin
                 Rooms.RefreshNow();
                 continue;
             }
-            Cast.Handle(ev);
+            Casts.Handle(ev);
         }
 
-        Cast.Tick(Config.Enabled && ClientState.IsLoggedIn
-                      ? Game.GetLocation()?.Id ?? 0
-                      : 0);
+        var locNow = Config.Enabled && ClientState.IsLoggedIn ? Game.GetLocation() : null;
+        if (locNow is { } hereLoc)
+        {
+            FillScreensHere(hereLoc, relayScreensScratch);
+            EvaluatePriorityGroups(relayScreensScratch);
+        }
+        else
+        {
+            relayScreensScratch.Clear();
+            priorityGroupMax.Clear();
+        }
+
+        Casts.Tick(locNow?.Id ?? 0,
+                   locNow is null ? null : ch => ChannelContextFor(ch, relayScreensScratch));
+        PollPrefetch();
     }
 
     private string? castRoom;
+
+    private readonly HashSet<string> prefetchedSources = new(StringComparer.Ordinal);
+    private readonly object prefetchLock = new();
+    private readonly Dictionary<string, float> screenFade = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> priorityGroupMax = new(StringComparer.Ordinal);
+    private readonly List<ScreenPlacement> relayScreensScratch = new(16);
+    private readonly HashSet<string> priorityActiveSources = new(StringComparer.Ordinal);
+    private readonly HashSet<string> priorityPausedSources = new(StringComparer.Ordinal);
+
+    private void EvaluatePriorityGroups(List<ScreenPlacement> screens)
+    {
+        priorityGroupMax.Clear();
+        for (var i = 0; i < screens.Count; i++)
+        {
+            var s = screens[i];
+            if (!s.Enabled || !s.Powered || s.PriorityGroup.Length == 0) continue;
+            if (s.Kind is ScreenPlacement.EmitterKind.Info
+                    or ScreenPlacement.EmitterKind.Dampener
+                    or ScreenPlacement.EmitterKind.HouseLight) continue;
+
+            var ch = ScreenPlacement.NormaliseChannel(s.Channel);
+            var cs = Casts.ForChannel(ch);
+            bool active;
+            if (cs.SourcesForChannel(s.HouseId, s.Name, ch, musicOnly: IsSilentSpeaker(s)) is not null)
+            {
+                active = cs.Current is { HeldAtMs: null }
+                         && cs.State is CastSync.Phase.Running or CastSync.Phase.Waiting or CastSync.Phase.Loading;
+            }
+            else
+            {
+                active = false;
+                var slides = ExpandSources(s);
+                for (var j = 0; j < slides.Count; j++)
+                {
+                    if (content.TryGetValue(NormalisePath(slides[j]), out var ce)
+                        && ce.Video is { Running: true, Finished: false })
+                    {
+                        active = true;
+                        break;
+                    }
+                }
+            }
+
+            if (active)
+            {
+                priorityGroupMax[s.PriorityGroup] = priorityGroupMax.TryGetValue(s.PriorityGroup, out var cur)
+                    ? Math.Max(cur, s.Priority)
+                    : s.Priority;
+            }
+        }
+
+        var dt = Math.Clamp(ImGui.GetIO().DeltaTime, 0f, 0.25f);
+        var step = dt / 0.35f;
+        for (var i = 0; i < screens.Count; i++)
+        {
+            var s = screens[i];
+            if (s.PriorityGroup.Length == 0 || !s.Enabled || !s.Powered
+                || s.Kind is ScreenPlacement.EmitterKind.Info
+                    or ScreenPlacement.EmitterKind.Dampener
+                    or ScreenPlacement.EmitterKind.HouseLight)
+            {
+                s.PriorityDucked = false;
+                s.PriorityGain = 1f;
+                continue;
+            }
+
+            s.PriorityDucked = priorityGroupMax.TryGetValue(s.PriorityGroup, out var maxP) && s.Priority < maxP;
+            var target = s.PriorityDucked ? 0f : 1f;
+            s.PriorityGain = s.PriorityGain < target
+                ? MathF.Min(target, s.PriorityGain + step)
+                : MathF.Max(target, s.PriorityGain - step);
+        }
+    }
+
+    private static (string? Target, bool Ducked) ChannelContextFor(string ch, List<ScreenPlacement> screens)
+    {
+        string? firstTarget = null;
+        var allDucked = true;
+        for (var i = 0; i < screens.Count; i++)
+        {
+            var s = screens[i];
+            if (!s.Enabled || !s.Powered) continue;
+            if (s.Kind is ScreenPlacement.EmitterKind.Info
+                    or ScreenPlacement.EmitterKind.Dampener
+                    or ScreenPlacement.EmitterKind.HouseLight) continue;
+            if (!string.Equals(ScreenPlacement.NormaliseChannel(s.Channel), ch, StringComparison.Ordinal))
+                continue;
+
+            firstTarget ??= s.Name;
+            if (!s.PriorityDucked) allDucked = false;
+        }
+        return (firstTarget, firstTarget is not null && allDucked);
+    }
+
+    private void PollPrefetch()
+    {
+        if (!Config.Enabled || !ClientState.IsLoggedIn || Game.GetLocation() is null) return;
+        if (Deps.YtDlpPath is not { Length: > 0 }) return;
+
+        var channels = Casts.All;
+        for (var i = 0; i < channels.Count; i++)
+        {
+            var nextSrc = channels[i].PrefetchSource;
+            if (string.IsNullOrEmpty(nextSrc)) continue;
+            if (content.ContainsKey(nextSrc)) continue;
+
+            lock (prefetchLock)
+            {
+                if (prefetchedSources.Contains(nextSrc)) continue;
+                if (prefetchedSources.Count >= 32) prefetchedSources.Clear();
+                prefetchedSources.Add(nextSrc);
+            }
+
+            var captured = nextSrc;
+            _ = System.Threading.Tasks.Task.Run(async () =>
+            {
+                var ct = videoShutdown.Token;
+                try
+                {
+                    if (ct.IsCancellationRequested) return;
+                    var music = IsMusicSource(captured);
+                    var page = MediaPageUrl(captured);
+                    if (page.Length == 0) return;
+
+                    var ffmpeg = Deps.FfmpegPath;
+                    if (!music && string.IsNullOrEmpty(ffmpeg)) return;
+
+                    var resolver = new MediaResolver(Deps, LogVideo);
+                    var (listing, probeFail) = await resolver.ProbeAsync(page, ct).ConfigureAwait(false);
+                    if (probeFail is not null || listing is null || listing.Items.Count == 0) return;
+
+                    var item = listing.Items[0];
+                    if (!music && item.IsDirectLink) return;
+
+                    var (stream, resolveFail) = await resolver
+                        .ResolveAsync(item, wantVideo: !music, ct).ConfigureAwait(false);
+                    if (resolveFail is not null || stream is null) return;
+
+                    var key = MediaFetch.CacheKey(item.Id);
+                    if (music)
+                    {
+                        if (stream.AudioUrl is { Length: > 0 } audioUrl)
+                        {
+                            await MediaFetch.EnsureAudioAsync(
+                                VideoCacheDirectory, key, audioUrl, stream.AudioExt,
+                                stream.Headers, LogVideo, null,
+                                () => !ct.IsCancellationRequested, ct).ConfigureAwait(false);
+                        }
+                    }
+                    else if (stream.VideoUrl is { Length: > 0 } videoUrl)
+                    {
+                        await MediaFetch.EnsureAsync(
+                            ffmpeg!, VideoCacheDirectory, key, videoUrl, stream.AudioUrl,
+                            stream.Headers, LogVideo, null,
+                            () => !ct.IsCancellationRequested, ct,
+                            waitForComplete: false).ConfigureAwait(false);
+                    }
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception ex)
+                {
+                    LogVideo($"prefetch: {LogScrub.Clean(ex.Message)}");
+                }
+            });
+        }
+    }
 
     internal string RelayRoomForHere { get; private set; } = string.Empty;
 
@@ -836,6 +1029,8 @@ public sealed class Plugin : IDalamudPlugin
 
         FrameCost.Mark(FrameCost.Slot.Keys);
 
+        TickDynamicLights();
+
         if (System.Threading.Volatile.Read(ref videosWithAudio) == 0) return;
 
         if (!Config.Enabled) return;
@@ -863,6 +1058,162 @@ public sealed class Plugin : IDalamudPlugin
     }
 
     internal readonly SpatialAudio Spatial = new();
+    internal readonly WorldLightManager Lights = new();
+
+    private readonly object lightRequestsLock = new();
+    private readonly List<WorldLightManager.LightRequest> lightRequestsStaging = new(16);
+    private readonly List<WorldLightManager.LightRequest> lightRequestsSnapshot = new(16);
+    private ulong lightRequestsHouseId;
+    private long lastLightTickStamp;
+
+    private void OnTerritoryChanged(uint _) => Lights.ClearAll();
+
+    private void OnLogout(int _, int __) => Lights.ClearAll();
+
+    private void TickDynamicLights()
+    {
+        if (!Dormancy.Awake || !Config.Enabled || !Config.EnableDynamicLights || !ClientState.IsLoggedIn
+            || Condition[ConditionFlag.BetweenAreas] || Condition[ConditionFlag.BetweenAreas51])
+        {
+            Lights.ClearAll();
+            lastLightTickStamp = 0;
+            return;
+        }
+
+        var loc = Game.GetLocation();
+        if (loc is not { } here)
+        {
+            Lights.ClearAll();
+            lastLightTickStamp = 0;
+            return;
+        }
+
+        var nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        var dt = lastLightTickStamp == 0
+            ? 1f / 60f
+            : (float)((nowTicks - lastLightTickStamp) / (double)System.Diagnostics.Stopwatch.Frequency);
+        lastLightTickStamp = nowTicks;
+
+        lightRequestsSnapshot.Clear();
+        lock (lightRequestsLock)
+        {
+            if (lightRequestsHouseId == here.Id)
+            {
+                for (var i = 0; i < lightRequestsStaging.Count; i++)
+                    lightRequestsSnapshot.Add(lightRequestsStaging[i]);
+            }
+        }
+
+        Lights.Tick(here.Id, lightRequestsSnapshot, dt);
+    }
+
+    private void PublishLightRequests(ulong houseId, List<ScreenPlacement> screens)
+    {
+        if (!Config.EnableDynamicLights)
+        {
+            lock (lightRequestsLock)
+            {
+                lightRequestsHouseId = 0;
+                lightRequestsStaging.Clear();
+            }
+            return;
+        }
+
+        lock (lightRequestsLock)
+        {
+            lightRequestsHouseId = houseId;
+            lightRequestsStaging.Clear();
+
+            for (var i = 0; i < screens.Count; i++)
+            {
+                var s = screens[i];
+                if (!s.Enabled) continue;
+
+                if (s.Kind == ScreenPlacement.EmitterKind.Video && s.AmbientLight)
+                {
+                    Vector3 rgb = Vector3.Zero;
+                    var hasRgb = false;
+                    if (s.Powered)
+                    {
+                        var slides = ExpandSources(s);
+                        if (slides.Count > 0)
+                        {
+                            var active = SlideAt(slides, s, RelayNow(), 0);
+                            if (active.Length > 0
+                                && content.TryGetValue(NormalisePath(active), out var ce)
+                                && ce.Video is { Running: true, AudioOnly: false } vid
+                                && vid.TryGetAmbientRgb(out var sampledRgb))
+                            {
+                                rgb = sampledRgb;
+                                hasRgb = true;
+                            }
+                        }
+                    }
+
+                    var level = s.Powered && hasRgb ? Math.Clamp(s.LastFade, 0f, 1f) : 0f;
+                    lightRequestsStaging.Add(new WorldLightManager.LightRequest(
+                        "amb:" + VolumeControl.KeyFor(s),
+                        s.Position + s.Normal * s.LightOffset,
+                        rgb,
+                        IsAmbientBounce: true,
+                        BaseIntensity: s.LightIntensity,
+                        TargetLevel: level,
+                        Range: s.LightRange,
+                        FadeUpSeconds: 0.25f,
+                        FadeDownSeconds: 0.25f));
+                }
+                else if (s.Kind == ScreenPlacement.EmitterKind.HouseLight)
+                {
+                    var linkedCh = ScreenPlacement.NormaliseChannel(s.Channel);
+                    var linkedPlaying = false;
+                    for (var j = 0; j < screens.Count; j++)
+                    {
+                        var v = screens[j];
+                        if (!v.Enabled || !v.Powered || v.Kind != ScreenPlacement.EmitterKind.Video) continue;
+                        if (!string.Equals(ScreenPlacement.NormaliseChannel(v.Channel), linkedCh, StringComparison.Ordinal))
+                            continue;
+
+                        var cs = Casts.ForChannel(linkedCh);
+                        if (cs.SourcesForChannel(v.HouseId, v.Name, linkedCh) is not null)
+                        {
+                            if (cs.Current is { HeldAtMs: null } && cs.State == CastSync.Phase.Running)
+                            {
+                                linkedPlaying = true;
+                                break;
+                            }
+                        }
+                        else
+                        {
+                            var vSlides = ExpandSources(v);
+                            for (var k = 0; k < vSlides.Count; k++)
+                            {
+                                if (content.TryGetValue(NormalisePath(vSlides[k]), out var vce)
+                                    && vce.Video is { Running: true, Finished: false, AudioOnly: false })
+                                {
+                                    linkedPlaying = true;
+                                    break;
+                                }
+                            }
+                            if (linkedPlaying) break;
+                        }
+                    }
+
+                    s.LightDimmed = linkedPlaying;
+                    var targetLevel = (!s.Powered || linkedPlaying) ? 0f : 1f;
+                    lightRequestsStaging.Add(new WorldLightManager.LightRequest(
+                        "hl:" + VolumeControl.KeyFor(s),
+                        s.Position,
+                        s.LightColor,
+                        IsAmbientBounce: false,
+                        BaseIntensity: s.LightIntensity,
+                        TargetLevel: targetLevel,
+                        Range: s.LightRange,
+                        FadeUpSeconds: s.LightFadeSeconds,
+                        FadeDownSeconds: MathF.Min(1.5f, s.LightFadeSeconds)));
+                }
+            }
+        }
+    }
 
     private void OnDraw()
     {
@@ -943,13 +1294,30 @@ public sealed class Plugin : IDalamudPlugin
         buildWindow.SyncDraftHouse(location?.Id ?? 0);
         if (location is null)
         {
+            priorityActiveSources.Clear();
+            priorityPausedSources.Clear();
+            lock (lightRequestsLock)
+            {
+                lightRequestsHouseId = 0;
+                lightRequestsStaging.Clear();
+            }
             FrameCost.Mark(FrameCost.Slot.Location);
             return;
         }
 
         var screensHere = AnyScreensHere(location.Value);
         FrameCost.Mark(FrameCost.Slot.Location);
-        if (!screensHere) return;
+        if (!screensHere)
+        {
+            priorityActiveSources.Clear();
+            priorityPausedSources.Clear();
+            lock (lightRequestsLock)
+            {
+                lightRequestsHouseId = 0;
+                lightRequestsStaging.Clear();
+            }
+            return;
+        }
 
         var built = FrameCost.Open();
         var anyPanels = BuildPanels(location.Value);
@@ -961,7 +1329,189 @@ public sealed class Plugin : IDalamudPlugin
             FrameCost.Span(FrameCost.Slot.Render, composed.Ticks, composed.Bytes);
         }
 
-        if (!GameGui.GameUiHidden) buildWindow.DrawGizmo();
+        if (!GameGui.GameUiHidden)
+        {
+            buildWindow.DrawGizmo();
+            if (buildWindow.IsOpen || wasInLayout)
+            {
+                DrawMusicMarkers(location.Value);
+                DrawDampenerMarkers(location.Value);
+                DrawHouseLightMarkers(location.Value);
+            }
+        }
+    }
+
+    private void DrawHouseLightMarkers(GameView.HouseLocation location)
+    {
+        var dl = ImGui.GetBackgroundDrawList();
+        var scale = UI.Chrome.Scale;
+        var padX = 8f * scale;
+        var padY = 4f * scale;
+        var gap = 6f * scale;
+        var iconText = FontAwesomeIcon.Lightbulb.ToIconString();
+
+        foreach (var s in ScreensHere(location))
+        {
+            if (s.Kind != ScreenPlacement.EmitterKind.HouseLight) continue;
+            if (!GameGui.WorldToScreen(s.Position, out var pt)) continue;
+
+            var ch = ScreenPlacement.NormaliseChannel(s.Channel);
+            var chTag = ch.Length > 0 ? ch : "Main";
+            var label = $"{s.Name} [{chTag}]";
+            var lightVec = new Vector4(s.LightColor.X, s.LightColor.Y, s.LightColor.Z, s.LightDimmed ? 0.45f : 0.95f);
+            var borderCol = UI.Neon.U(s.Powered ? lightVec : UI.Neon.Dim);
+
+            Vector2 iconSize;
+            using (Fonts.Icons.Push())
+                iconSize = ImGui.CalcTextSize(iconText);
+
+            Vector2 textSize;
+            using (Fonts.Label.Push())
+                textSize = ImGui.CalcTextSize(label);
+
+            var pillW = padX * 2f + iconSize.X + gap + textSize.X;
+            var contentH = MathF.Max(iconSize.Y, textSize.Y);
+            var pillH = padY * 2f + contentH;
+            var min = new Vector2(pt.X - pillW * 0.5f, pt.Y - pillH * 0.5f);
+            var max = new Vector2(min.X + pillW, min.Y + pillH);
+
+            dl.AddRectFilled(min, max, UI.Neon.U(UI.Neon.Chassis with { W = 0.90f }), 999f);
+            dl.AddRect(min, max, borderCol, 999f, ImDrawFlags.None, MathF.Max(1f, scale));
+
+            using (Fonts.Icons.Push())
+                dl.AddText(new Vector2(min.X + padX, min.Y + (pillH - iconSize.Y) * 0.5f),
+                           borderCol, iconText);
+
+            using (Fonts.Label.Push())
+                dl.AddText(new Vector2(min.X + padX + iconSize.X + gap, min.Y + (pillH - textSize.Y) * 0.5f),
+                           UI.Neon.U(s.Powered && !s.LightDimmed ? UI.Neon.Body : UI.Neon.Dim), label);
+        }
+    }
+
+    private void DrawDampenerMarkers(GameView.HouseLocation location)
+    {
+        var dl = ImGui.GetBackgroundDrawList();
+        var scale = UI.Chrome.Scale;
+        var padX = 8f * scale;
+        var padY = 4f * scale;
+        var gap = 6f * scale;
+        var iconText = FontAwesomeIcon.VolumeMute.ToIconString();
+        var ear = SpatialAudio.Ear();
+
+        Span<Vector2> pts = stackalloc Vector2[8];
+        Span<bool> vis = stackalloc bool[8];
+
+        foreach (var s in ScreensHere(location))
+        {
+            if (s.Kind != ScreenPlacement.EmitterKind.Dampener) continue;
+            if (ear is { } earPos)
+                s.DampenerContainsEar = s.Enabled && s.Powered && s.ContainsPoint(earPos);
+
+            var ax = s.AxisX;
+            var ay = s.AxisY;
+            var az = s.AxisZ;
+            var c = s.Position;
+
+            for (var idx = 0; idx < 8; idx++)
+            {
+                var sx = (idx & 1) == 0 ? -ax : ax;
+                var sy = (idx & 2) == 0 ? -ay : ay;
+                var sz = (idx & 4) == 0 ? -az : az;
+                vis[idx] = GameGui.WorldToScreen(c + sx + sy + sz, out pts[idx]);
+            }
+
+            var col = UI.Neon.U(s.DampenerContainsEar
+                ? UI.Neon.Green with { W = 0.75f }
+                : UI.Neon.Amber with { W = 0.60f });
+            var thick = MathF.Max(1.2f, 1.5f * scale);
+
+            for (var edgeBit = 0; edgeBit < 3; edgeBit++)
+            {
+                var step = 1 << edgeBit;
+                for (var a = 0; a < 8; a++)
+                {
+                    if ((a & step) != 0) continue;
+                    var b = a | step;
+                    if (vis[a] && vis[b])
+                        dl.AddLine(pts[a], pts[b], col, thick);
+                }
+            }
+
+            if (!GameGui.WorldToScreen(c, out var pt)) continue;
+
+            var label = s.AllowedDevices.Count > 0
+                ? $"{s.Name} ({s.AllowedDevices.Count} allowed)"
+                : $"{s.Name} (mute all)";
+
+            Vector2 iconSize;
+            using (Fonts.Icons.Push())
+                iconSize = ImGui.CalcTextSize(iconText);
+
+            Vector2 textSize;
+            using (Fonts.Label.Push())
+                textSize = ImGui.CalcTextSize(label);
+
+            var pillW = padX * 2f + iconSize.X + gap + textSize.X;
+            var contentH = MathF.Max(iconSize.Y, textSize.Y);
+            var pillH = padY * 2f + contentH;
+            var min = new Vector2(pt.X - pillW * 0.5f, pt.Y - pillH * 0.5f);
+            var max = new Vector2(min.X + pillW, min.Y + pillH);
+
+            dl.AddRectFilled(min, max, UI.Neon.U(UI.Neon.Chassis with { W = 0.90f }), 999f);
+            dl.AddRect(min, max, col, 999f, ImDrawFlags.None, MathF.Max(1f, scale));
+
+            using (Fonts.Icons.Push())
+                dl.AddText(new Vector2(min.X + padX, min.Y + (pillH - iconSize.Y) * 0.5f),
+                           col, iconText);
+
+            using (Fonts.Label.Push())
+                dl.AddText(new Vector2(min.X + padX + iconSize.X + gap, min.Y + (pillH - textSize.Y) * 0.5f),
+                           UI.Neon.U(s.Powered ? UI.Neon.Body : UI.Neon.Dim), label);
+        }
+    }
+
+    private void DrawMusicMarkers(GameView.HouseLocation location)
+    {
+        var dl = ImGui.GetBackgroundDrawList();
+        var scale = UI.Chrome.Scale;
+        var padX = 8f * scale;
+        var padY = 4f * scale;
+        var gap = 6f * scale;
+        var iconText = FontAwesomeIcon.Music.ToIconString();
+
+        foreach (var s in ScreensHere(location))
+        {
+            if (s.Kind != ScreenPlacement.EmitterKind.Music && !IsSilentSpeaker(s)) continue;
+            if (!GameGui.WorldToScreen(s.Position, out var pt)) continue;
+
+            var ch = ScreenPlacement.NormaliseChannel(s.Channel);
+            var label = ch.Length > 0 ? $"{s.Name} [{ch}]" : s.Name;
+
+            Vector2 iconSize;
+            using (Fonts.Icons.Push())
+                iconSize = ImGui.CalcTextSize(iconText);
+
+            Vector2 textSize;
+            using (Fonts.Label.Push())
+                textSize = ImGui.CalcTextSize(label);
+
+            var pillW = padX * 2f + iconSize.X + gap + textSize.X;
+            var contentH = MathF.Max(iconSize.Y, textSize.Y);
+            var pillH = padY * 2f + contentH;
+            var min = new Vector2(pt.X - pillW * 0.5f, pt.Y - pillH * 0.5f);
+            var max = new Vector2(min.X + pillW, min.Y + pillH);
+
+            dl.AddRectFilled(min, max, UI.Neon.U(UI.Neon.Chassis with { W = 0.90f }), 999f);
+            dl.AddRect(min, max, UI.Neon.U(UI.Neon.Accent with { W = 0.85f }), 999f, ImDrawFlags.None, MathF.Max(1f, scale));
+
+            using (Fonts.Icons.Push())
+                dl.AddText(new Vector2(min.X + padX, min.Y + (pillH - iconSize.Y) * 0.5f),
+                           UI.Neon.U(UI.Neon.Accent), iconText);
+
+            using (Fonts.Label.Push())
+                dl.AddText(new Vector2(min.X + padX + iconSize.X + gap, min.Y + (pillH - textSize.Y) * 0.5f),
+                           UI.Neon.U(s.Powered ? UI.Neon.Body : UI.Neon.Dim), label);
+        }
     }
 
     private bool BuildPanels(GameView.HouseLocation location)
@@ -970,6 +1520,8 @@ public sealed class Plugin : IDalamudPlugin
         if (!Renderer.Initialised && !Renderer.Initialise()) return false;
 
         drawList.Clear();
+        priorityActiveSources.Clear();
+        priorityPausedSources.Clear();
         var migrated = false;
         foreach (var s in Config.Screens)
             if (s.Enabled && location.Matches(s))
@@ -984,10 +1536,13 @@ public sealed class Plugin : IDalamudPlugin
             var s = drawScreensScratch[i];
             var now = relayNow;
 
+            if (s.Kind is ScreenPlacement.EmitterKind.Dampener or ScreenPlacement.EmitterKind.HouseLight) continue;
+
             ApplySyncedPower(s);
 
             if (!s.Powered)
             {
+                s.LastFade = 0f;
 
                 if (IsSilentSpeaker(s)) continue;
 
@@ -1024,8 +1579,14 @@ public sealed class Plugin : IDalamudPlugin
             var blankAspect = s.Width / MathF.Max(s.HeightFor(0f), 0.0001f);
 
             var activeSlide = SlideAt(slides, s, now, 0);
+            if (s.Kind == ScreenPlacement.EmitterKind.Music || IsSilentSpeaker(s))
+            {
+                if (activeSlide.Length > 0) _ = GetContentHandle(activeSlide, out _, blankAspect);
+                continue;
+            }
+
             var handle = GetContentHandle(
-                activeSlide, out var imageAspect, blankAspect);
+                activeSlide, out var imageAspect, out var isWaiting, blankAspect);
             if (handle == 0) continue;
 
             if (dvdLogo is not null && handle == (nint)dvdLogo.Handle.Handle)
@@ -1058,6 +1619,57 @@ public sealed class Plugin : IDalamudPlugin
 
             var isVideo = IsVideoSource(activeSlide);
 
+            CastSync? activeCast = null;
+            var csDriven = false;
+            var hasReadyVideo = false;
+            if (isVideo && s.Kind != ScreenPlacement.EmitterKind.Info)
+            {
+                var ch = ScreenPlacement.NormaliseChannel(s.Channel);
+                var cs = Casts.ForChannel(ch);
+                if (cs.SourcesForChannel(s.HouseId, s.Name, ch) is not null)
+                {
+                    activeCast = cs;
+                    csDriven = true;
+                    hasReadyVideo = content.TryGetValue(NormalisePath(activeSlide), out var ce)
+                                    && ce.Video is { Running: true };
+                }
+            }
+
+            var showLoading = PlacementCardHandle() == 0
+                && (isWaiting || (csDriven && activeCast!.State is CastSync.Phase.Loading or CastSync.Phase.Waiting));
+            if (showLoading)
+            {
+                var (loadLabel, loadProgress) = ResolveLoadingStatus(activeSlide, activeCast, csDriven, hasReadyVideo);
+                var loadHandle = LoadingPlateHandle(loadLabel, blankAspect);
+                if (loadHandle != 0)
+                {
+                    screenFade[VolumeControl.KeyFor(s)] = 0f;
+                    s.LastFade = 0f;
+                    var loadTime = (float)(now.ToUnixTimeMilliseconds() % 600_000L) / 1000f;
+                    drawList.Add(new ScreenRenderer.Panel(
+                        s.Position,
+                        s.AxisX,
+                        s.AxisYFor(0f),
+                        s.Opacity,
+                        1f, 1f, 1f,
+                        Vector3.One,
+                        s.EdgeSoftness,
+                        Vector2.One,
+                        false,
+                        s.Thickness,
+                        s.EdgeColour,
+                        loadHandle,
+                        0,
+                        Vector2.One,
+                        0f,
+                        (int)ScreenPlacement.Transition.Cut,
+                        VolumeControl.OsdFor(s, blankAspect),
+                        BlackBacking: false,
+                        LoadBar: new Vector4(loadProgress, 1f, loadTime, blankAspect)));
+                    continue;
+                }
+            }
+
             var panelAspect = isVideo
                 ? s.Width / MathF.Max(s.Height, 0.0001f)
                 : s.WidthFor(imageAspect) / MathF.Max(s.HeightFor(imageAspect), 0.0001f);
@@ -1076,12 +1688,31 @@ public sealed class Plugin : IDalamudPlugin
             var axisX = isVideo ? s.AxisX : s.AxisXFor(imageAspect);
             var axisY = isVideo ? s.AxisY : s.AxisYFor(imageAspect);
 
+            var fade = 1f;
+            if (csDriven && activeCast is not null)
+            {
+                var ending = activeCast.RemainingMs >= 0
+                          && activeCast.RemainingMs <= 450
+                          && activeCast.PrefetchSource is not null;
+                var targetFade = ending ? 0f : 1f;
+                var key = VolumeControl.KeyFor(s);
+                var currentFade = screenFade.TryGetValue(key, out var existing) ? existing : targetFade;
+                var dt = Math.Clamp(ImGui.GetIO().DeltaTime, 0f, 0.25f);
+                var step = dt / 0.35f;
+                currentFade = currentFade < targetFade
+                    ? MathF.Min(targetFade, currentFade + step)
+                    : MathF.Max(targetFade, currentFade - step);
+                screenFade[key] = currentFade;
+                fade = currentFade;
+            }
+            s.LastFade = fade;
+
             drawList.Add(new ScreenRenderer.Panel(
                 s.Position,
                 axisX,
                 axisY,
                 s.Opacity,
-                s.Brightness,
+                s.Brightness * fade,
                 s.Contrast,
                 s.Saturation,
                 s.Tint,
@@ -1098,6 +1729,8 @@ public sealed class Plugin : IDalamudPlugin
                 VolumeControl.OsdFor(s, panelAspect),
                 BlackBacking: isVideo));
         }
+
+        PublishLightRequests(location.Id, drawScreensScratch);
 
         return drawList.Count > 0;
     }
@@ -1134,7 +1767,14 @@ public sealed class Plugin : IDalamudPlugin
     private List<string> ExpandSources(ScreenPlacement s)
     {
 
-        if (Cast.SourcesFor(s.Name) is { Count: > 0 } cast) return cast;
+        if (s.Kind != ScreenPlacement.EmitterKind.Info)
+        {
+            var channel = ScreenPlacement.NormaliseChannel(s.Channel);
+            if (Casts.ForChannel(channel).SourcesForChannel(
+                    s.HouseId, s.Name, channel,
+                    musicOnly: s.Kind == ScreenPlacement.EmitterKind.Music) is { Count: > 0 } cast)
+                return cast;
+        }
 
         var anyAlbum = false;
         foreach (var src in s.Sources)
@@ -1193,8 +1833,12 @@ public sealed class Plugin : IDalamudPlugin
     }
 
     private nint GetContentHandle(string rawPath, out float aspect, float panelAspect = 0f)
+        => GetContentHandle(rawPath, out aspect, out _, panelAspect);
+
+    private nint GetContentHandle(string rawPath, out float aspect, out bool isWaiting, float panelAspect = 0f)
     {
         aspect = 0f;
+        isWaiting = false;
 
         var path = NormalisePath(rawPath);
         if (string.IsNullOrWhiteSpace(path))
@@ -1203,7 +1847,7 @@ public sealed class Plugin : IDalamudPlugin
             return NoSourceHandle(panelAspect);
         }
 
-        if (IsTextSource(path)) return TextHandle(path, panelAspect);
+        if (IsTextSource(path)) return TextHandle(path, panelAspect, out isWaiting);
 
         if (content.TryGetValue(path, out var dead) && VideoEntryNeedsRevival(path, dead))
         {
@@ -1237,7 +1881,8 @@ public sealed class Plugin : IDalamudPlugin
                     return handle;
                 }
 
-                return IdleHandle(waiting: !entry.VideoFinal);
+                isWaiting = !entry.VideoFinal;
+                return IdleHandle(waiting: isWaiting);
             }
 
             if (IsMusicSource(path)) return PlacementCardHandle();
@@ -1251,12 +1896,20 @@ public sealed class Plugin : IDalamudPlugin
             if (entry.VideoGaveUp) return NoSourceHandle(panelAspect);
 
             var stillComing = IsPlayableMedia(path) ? !entry.VideoFinal : entry.Error is null;
-            if (entry.Wrap is not { } w) return IdleHandle(waiting: stillComing);
+            if (entry.Wrap is not { } w)
+            {
+                isWaiting = stillComing;
+                return IdleHandle(waiting: stillComing);
+            }
             aspect = entry.Aspect;
             return (nint)w.Handle.Handle;
         }
 
-        if (loadsInFlight >= MaxConcurrentLoads) return IdleHandle(waiting: true);
+        if (loadsInFlight >= MaxConcurrentLoads)
+        {
+            isWaiting = true;
+            return IdleHandle(waiting: true);
+        }
 
         entry = new ContentEntry { Loading = true };
         content[path] = entry;
@@ -1265,7 +1918,9 @@ public sealed class Plugin : IDalamudPlugin
         if (IsPlayableMedia(path))
         {
             BeginVideo(path, entry);
-            return IsMusicSource(path) ? PlacementCardHandle() : IdleHandle(waiting: true);
+            if (IsMusicSource(path)) return PlacementCardHandle();
+            isWaiting = true;
+            return IdleHandle(waiting: true);
         }
 
         _ = System.Threading.Tasks.Task.Run(async () =>
@@ -1344,6 +1999,7 @@ public sealed class Plugin : IDalamudPlugin
             }
         });
 
+        isWaiting = true;
         return IdleHandle(waiting: true);
     }
 
@@ -1637,10 +2293,13 @@ public sealed class Plugin : IDalamudPlugin
 
             var watched = now - entry.LastWanted <= AudioWatchedGrace;
 
-            var held = Cast.Holds(source);
-            video.SetWatched(watched && !held);
+            var held = Casts.Holds(source);
+            var priorityPaused = priorityPausedSources.Contains(source)
+                                 && !priorityActiveSources.Contains(source);
+            var audibleNow = watched && !held && !priorityPaused;
+            video.SetWatched(audibleNow);
 
-            Cast.Observe(source, video, watched && !held);
+            Casts.Observe(source, video, audibleNow);
 
             video.TickSpatial();
         }
@@ -1739,10 +2398,20 @@ public sealed class Plugin : IDalamudPlugin
         var dull = SpatialAudio.DistanceDull(aim.Distance);
 
         var userGain = VolumeControl.GainFor(s);
+        var effectiveGain = aim.Gain * s.PriorityGain;
+        var pausePriority = s.PriorityDucked && s.PriorityGain <= 0.005f;
 
         foreach (var slide in slides)
-            if (content.TryGetValue(NormalisePath(slide), out var entry))
-                entry.Video?.AimSpatial(aim.Gain, aim.Muffle, dull, userGain);
+        {
+            var key = NormalisePath(slide);
+            if (key.Length > 0)
+            {
+                if (pausePriority) priorityPausedSources.Add(key);
+                else priorityActiveSources.Add(key);
+            }
+            if (content.TryGetValue(key, out var entry))
+                entry.Video?.AimSpatial(effectiveGain, aim.Muffle, dull, userGain);
+        }
     }
 
     private DateTimeOffset lastSweep = DateTimeOffset.MinValue;
@@ -2141,7 +2810,12 @@ public sealed class Plugin : IDalamudPlugin
                     var link = entry.PageUrl.Length > 0 ? entry.PageUrl : entry.Id;
                     if (link.Length == 0) continue;
 
-                    items.Add(new QueueItem { Source = prefix + link, Title = entry.Title });
+                    items.Add(new QueueItem
+                    {
+                        Source = prefix + link,
+                        Title = entry.Title,
+                        DurationSeconds = entry.DurationSeconds ?? 0,
+                    });
                 }
 
                 await Framework.RunOnFrameworkThread(
@@ -2221,7 +2895,12 @@ public sealed class Plugin : IDalamudPlugin
                     var link = entry.PageUrl.Length > 0 ? entry.PageUrl : entry.Id;
                     if (link.Length == 0) continue;
 
-                    items.Add(new QueueItem { Source = prefix + link, Title = entry.Title });
+                    items.Add(new QueueItem
+                    {
+                        Source = prefix + link,
+                        Title = entry.Title,
+                        DurationSeconds = entry.DurationSeconds ?? 0,
+                    });
 
                     var title = entry.Title.Length > 0 ? entry.Title : "(untitled)";
                     rows.Add(entry.DurationSeconds is { } secs && secs > 0
@@ -2260,11 +2939,12 @@ public sealed class Plugin : IDalamudPlugin
         });
     }
 
-    internal void CommitLinkPreview(LinkPreview preview, bool start, string target, ulong house)
+    internal void CommitLinkPreview(
+        LinkPreview preview, bool start, string target, ulong house, string? channel = null)
     {
         if (preview.Reading || preview.Items.Count == 0) return;
 
-        ApplyQueueListing(preview.Items, preview.Source, target, house, start);
+        ApplyQueueListing(preview.Items, preview.Source, target, house, start, channel);
         Preview = null;
     }
 
@@ -2281,23 +2961,32 @@ public sealed class Plugin : IDalamudPlugin
     internal bool QueueReading => System.Threading.Volatile.Read(ref queueReading) > 0;
 
     internal void ApplyQueueListing(
-        List<QueueItem> items, string source, string target, ulong house, bool start)
+        List<QueueItem> items, string source, string target, ulong house, bool start, string? channel = null)
     {
-        var queue = Cast.Queue;
+        var targetCast = CastFor(channel);
+        var queue = targetCast.Queue;
 
         if (start && items.Count > 1)
         {
             queue.Replace(items);
-            Report(Cast.PlayQueue(target, house),
+            Report(targetCast.PlayQueue(target, house),
                    $"{items.Count} from that playlist, starting at the top.");
             return;
         }
 
         if (start)
         {
-
-            Report(Cast.Cast(source, target, house),
-                   "asking the room to get ready. Nobody starts until everybody has fetched it.");
+            var first = items.Count > 0
+                ? new QueueItem
+                {
+                    Source = source,
+                    Title = items[0].Title,
+                    DurationSeconds = items[0].DurationSeconds,
+                }
+                : new QueueItem { Source = source };
+            queue.InsertFirst(first);
+            Report(targetCast.Cast(first.Source, target, house),
+                   "added to the top of the queue and asking the room to get ready.");
             return;
         }
 
@@ -2641,6 +3330,7 @@ public sealed class Plugin : IDalamudPlugin
 
                             _ = Framework.RunOnFrameworkThread(() =>
                             {
+                                entry.DownloadMb = mb;
                                 entry.VideoState = $"downloading — {mb} MB so far";
 
                                 if (!first) return;
@@ -2649,13 +3339,13 @@ public sealed class Plugin : IDalamudPlugin
                                     ? "DesCast: fetching that track — it will start playing "
                                       + "once it is here. Type /descast play to see how far it "
                                       + "has got."
-                                    : "DesCast: downloading that video — the screen stays dark, "
-                                      + "with a faint pulse, until it is ready. Type "
+                                    : "DesCast: downloading that video — the screen will show a "
+                                      + "loading bar until it is ready. Type "
                                       + "/descast play to see how far it has got.");
                             });
                         }
 
-                        var earlyCastAt = Cast.StartOffsetSeconds(source, item.DurationSeconds ?? 0);
+                        var earlyCastAt = Casts.StartOffsetSeconds(source, item.DurationSeconds ?? 0);
                         var waitForComplete = !music && earlyCastAt >= 5.0
                                            && (item.DurationSeconds ?? 0) <= 1800;
 
@@ -2690,7 +3380,7 @@ public sealed class Plugin : IDalamudPlugin
                         mediaPath = fetched;
                     }
 
-                    var castAt = Cast.StartOffsetSeconds(source, item.DurationSeconds ?? 0);
+                    var castAt = Casts.StartOffsetSeconds(source, item.DurationSeconds ?? 0);
                     if (castAt >= 0)
                     {
                         startAt = castAt;
@@ -2743,7 +3433,7 @@ public sealed class Plugin : IDalamudPlugin
                         : $"DesCast: video started, {video.Width}x{video.Height}, "
                           + $"source {MediaResolver.Redact(page)}");
 
-                    Cast.ReportReady(source);
+                    Casts.ReportReady(source);
 
                     var ended = false;
                     var ran = System.Diagnostics.Stopwatch.StartNew();
@@ -2799,7 +3489,7 @@ public sealed class Plugin : IDalamudPlugin
 
                 if (!trouble.IsRunning) trouble.Restart();
 
-                Cast.ReportLoadFailed(source, LogScrub.Clean(failure));
+                Casts.ReportLoadFailed(source, LogScrub.Clean(failure));
 
                 if (!preferStreaming && item is { IsDirectLink: false })
                 {
@@ -3049,6 +3739,8 @@ public sealed class Plugin : IDalamudPlugin
             await Framework.RunOnFrameworkThread(() =>
             {
                 entry.VideoState = state;
+                if (!state.StartsWith("downloading", StringComparison.OrdinalIgnoreCase))
+                    entry.DownloadMb = 0;
                 if (error is not null) entry.Error = error;
 
                 if (loading is { } l) entry.Loading = l;
@@ -3136,6 +3828,97 @@ public sealed class Plugin : IDalamudPlugin
         return (nint)(plate?.Handle.Handle ?? 0);
     }
 
+    private readonly Dictionary<(int Aspect, string Label), IDalamudTextureWrap?> loadingPlates = new();
+    private const int MaxLoadingPlates = 24;
+
+    private (string Label, float Progress) ResolveLoadingStatus(
+        string activeSlide, CastSync? cs, bool csDriven, bool hasReadyVideo)
+    {
+        if (Deps.Busy) return ("PREPARING", -1f);
+
+        if (csDriven && cs is not null)
+        {
+            if (cs.State == CastSync.Phase.Waiting) return ("STARTING", 0.95f);
+            if (cs.BarrierActive && hasReadyVideo && cs.BarrierTotalCount > 1)
+            {
+                var p = 0.75f + 0.20f * Math.Clamp(cs.BarrierReadyCount / (float)cs.BarrierTotalCount, 0f, 1f);
+                return ("WAITING ON ROOM", p);
+            }
+        }
+
+        if (content.TryGetValue(NormalisePath(activeSlide), out var entry))
+        {
+            var vs = entry.VideoState ?? string.Empty;
+            if (vs.StartsWith("downloading", StringComparison.OrdinalIgnoreCase))
+            {
+                var mb = entry.DownloadMb;
+                var p = mb > 0 ? 0.15f + 0.65f * (1f - MathF.Exp(-mb / 18f)) : -1f;
+                return ("BUFFERING", p);
+            }
+            if (vs.Contains("retry", StringComparison.OrdinalIgnoreCase)
+                || vs.Contains("again", StringComparison.OrdinalIgnoreCase)
+                || vs.Contains("back-off", StringComparison.OrdinalIgnoreCase))
+                return ("RETRYING", -1f);
+            if (vs.StartsWith("resolving", StringComparison.OrdinalIgnoreCase)
+                || vs.StartsWith("starting", StringComparison.OrdinalIgnoreCase)
+                || vs.StartsWith("installing", StringComparison.OrdinalIgnoreCase))
+                return ("PREPARING", -1f);
+        }
+
+        return ("LOADING", -1f);
+    }
+
+    private nint LoadingPlateHandle(string label, float panelAspect)
+    {
+        var card = PlacementCardHandle();
+        if (card != 0) return card;
+
+        var aspect = panelAspect > 0.01f && panelAspect < 100f ? panelAspect : 1f;
+        var aspectKey = (int)MathF.Round(aspect * 100f);
+        var normLabel = string.IsNullOrWhiteSpace(label) ? "LOADING" : label;
+        var key = (aspectKey, normLabel);
+
+        if (loadingPlates.TryGetValue(key, out var cached))
+            return (nint)(cached?.Handle.Handle ?? 0);
+
+        if (loadingPlates.Count >= MaxLoadingPlates)
+        {
+            var bestKey = default((int Aspect, string Label));
+            var bestGap = int.MaxValue;
+            (int Aspect, string Label)? firstKey = null;
+            foreach (var k in loadingPlates.Keys)
+            {
+                firstKey ??= k;
+                if (k.Label == normLabel)
+                {
+                    var gap = Math.Abs(k.Aspect - aspectKey);
+                    if (gap < bestGap) { bestGap = gap; bestKey = k; }
+                }
+            }
+
+            if (bestGap < int.MaxValue)
+                return (nint)(loadingPlates[bestKey]?.Handle.Handle ?? 0);
+
+            if (firstKey is { } evict && loadingPlates.Remove(evict, out var old))
+                old?.Dispose();
+        }
+
+        IDalamudTextureWrap? plate = null;
+        try
+        {
+            var px = IdleSplash.RenderLoadingPlate(aspect, normLabel, out var w, out var h);
+            plate = Textures.CreateFromRaw(
+                RawImageSpecification.Bgra32(w, h), px, $"DesCast loading plate {normLabel} {w}x{h}");
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"Could not build the loading plate '{normLabel}': {ex.Message}");
+        }
+
+        loadingPlates[key] = plate;
+        return (nint)(plate?.Handle.Handle ?? 0);
+    }
+
     private sealed class TextPlateEntry
     {
         public IDalamudTextureWrap? Wrap;
@@ -3156,8 +3939,9 @@ public sealed class Plugin : IDalamudPlugin
     private int textPlatesBuiltThisFrame;
     private int textPlateFrame = -1;
 
-    private nint TextHandle(string source, float panelAspect)
+    private nint TextHandle(string source, float panelAspect, out bool isWaiting)
     {
+        isWaiting = false;
 
         var card = PlacementCardHandle();
         if (card != 0) return card;
@@ -3180,7 +3964,11 @@ public sealed class Plugin : IDalamudPlugin
         var frame = ImGui.GetFrameCount();
         if (frame != textPlateFrame) { textPlateFrame = frame; textPlatesBuiltThisFrame = 0; }
 
-        if (textPlatesBuiltThisFrame >= MaxTextPlatesPerFrame) return IdleHandle(waiting: true);
+        if (textPlatesBuiltThisFrame >= MaxTextPlatesPerFrame)
+        {
+            isWaiting = true;
+            return IdleHandle(waiting: true);
+        }
         textPlatesBuiltThisFrame++;
 
         var entry = new TextPlateEntry { BoardVersion = Board.Version };
@@ -3350,6 +4138,10 @@ public sealed class Plugin : IDalamudPlugin
 
         try { videoShutdown.Cancel(); } catch { }
 
+        ClientState.TerritoryChanged -= OnTerritoryChanged;
+        ClientState.Logout -= OnLogout;
+        try { Lights.ClearAll(); } catch { }
+
         PluginInterface.UiBuilder.Draw -= OnDraw;
         Framework.Update -= OnUpdate;
         Commands.RemoveHandler(CommandName);
@@ -3374,6 +4166,8 @@ public sealed class Plugin : IDalamudPlugin
 
         foreach (var plate in noSourcePlates.Values) plate?.Dispose();
         noSourcePlates.Clear();
+        foreach (var plate in loadingPlates.Values) plate?.Dispose();
+        loadingPlates.Clear();
         dvdLogo?.Dispose();
         dvdLogo = null;
 

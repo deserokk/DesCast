@@ -28,6 +28,11 @@ internal static class ScreenAim
         for (var i = 0; i < screens.Count; i++)
         {
             var s = screens[i];
+            if (s.Kind is ScreenPlacement.EmitterKind.Music
+                    or ScreenPlacement.EmitterKind.Dampener
+                    or ScreenPlacement.EmitterKind.HouseLight
+                || Plugin.IsSilentSpeaker(s))
+                continue;
             var axisX = s.AxisX;
             var axisY = s.AxisY;
 

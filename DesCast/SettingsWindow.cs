@@ -205,7 +205,7 @@ public sealed class SettingsWindow : Window
         var cfg = plugin.Config;
 
         Chrome.BeginCard();
-        Chrome.SectionLabel("Screens");
+        Chrome.SectionLabel("Devices");
         ImGui.Spacing();
 
         var enabled = cfg.Enabled;
@@ -229,6 +229,18 @@ public sealed class SettingsWindow : Window
             cfg.DvdIdleScreen = dvdIdle;
             cfg.Save();
         }
+
+        var dynLights = cfg.EnableDynamicLights;
+        if (ToggleRow("##dyn-lights", "Dynamic World Lights", ref dynLights,
+                      "Cast screen ambient bounce and dimming house point lights into the room."))
+        {
+            cfg.EnableDynamicLights = dynLights;
+            cfg.Save();
+            if (!dynLights) plugin.Lights.ClearAll();
+        }
+
+        if (plugin.Lights.Error is { } lightErr)
+            Ui.ErrorText($"Dynamic lights paused: {lightErr}");
 
         ImGui.Spacing();
         ImGui.TextUnformatted("Image Quality");

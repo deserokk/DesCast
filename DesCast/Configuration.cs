@@ -32,6 +32,8 @@ public class Configuration : IPluginConfiguration
 
     public bool DvdIdleScreen { get; set; } = false;
 
+    public bool EnableDynamicLights { get; set; } = true;
+
     public int MaxImageEdge { get; set; } = ImageDecode.DefaultMaxEdge;
 
     public int VolumePercent { get; set; } = 25;
@@ -100,6 +102,7 @@ public sealed class SavedMedia
 {
     public string Source { get; set; } = string.Empty;
     public string Title { get; set; } = string.Empty;
+    public int DurationSeconds { get; set; }
 }
 
 [Serializable]

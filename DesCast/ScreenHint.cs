@@ -118,7 +118,11 @@ internal static class ScreenHint
         var dt = Math.Clamp(ImGui.GetIO().DeltaTime, 0f, 0.25f);
 
         var gazed = cfg.ScreenHint ? VolumeControl.AimedScreen : null;
-        if (gazed is not null && Plugin.IsSilentSpeaker(gazed)) gazed = null;
+        if (gazed is not null && (Plugin.IsSilentSpeaker(gazed)
+                                  || gazed.Kind is ScreenPlacement.EmitterKind.Info
+                                      or ScreenPlacement.EmitterKind.Dampener
+                                      or ScreenPlacement.EmitterKind.HouseLight))
+            gazed = null;
 
         var remoteUp = RemotePip.Advance(gazed, dt);
         var noteUp = cfg.ScreenHint && NotePip.Advance(NearRadio, dt);
