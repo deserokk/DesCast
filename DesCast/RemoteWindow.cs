@@ -566,6 +566,18 @@ public sealed class RemoteWindow : Window
             : (passed ? "Remote passed to the room — click to hand it back"
                       : "Only the house owner can pass the remote"));
 
+        var qCount = ActiveCast.Queue.Items.Count;
+        var playingIdx = ActiveCast.Current is { } curCast ? ActiveCast.Queue.IndexOf(curCast.Source) : -1;
+        var hasMixable = playingIdx >= 0 ? (qCount >= 3 || playingIdx > 0) : qCount >= 2;
+        var canShuffle = canDrive && plugin.Relay.Live && hasMixable;
+        ImGui.SetCursorPos(new Vector2(l.Col1, l.YHand));
+        if (Chrome.IconPill("shuf", FontAwesomeIcon.Random, l.Unit, accent, disabled: !canShuffle))
+            ActiveCast.Queue.Shuffle(ActiveCast.Current?.Source);
+        Tip(!canDrive ? "Ask the house owner to pass the remote"
+            : !plugin.Relay.Live ? "Not connected"
+            : !hasMixable ? "Add more items to shuffle"
+            : "Shuffle queue");
+
         var ctrl = ImGui.GetIO().KeyCtrl;
         var armed = ctrl && canDrive;
 
@@ -1083,6 +1095,18 @@ public sealed class RemoteWindow : Window
         }
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip($"Save this {(QueuePrefix() ? "playlist" : "queue")} locally in {ActivePlaylistsName} (also adds items to {ActiveCollectionName})");
+
+        var hasMixable = playing >= 0 ? (count >= 3 || playing > 0) : count >= 2;
+        var canShuffle = canDrive && plugin.Relay.Live && hasMixable;
+        ImGui.SameLine(0f, 6f * Chrome.Scale);
+        ImGui.SetCursorPosY(headY);
+        if (Chrome.NeonButton("Shuffle##q-shuf", Neon.Accent, primary: false, disabled: !canShuffle))
+            queue.Shuffle(cast?.Source);
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip(!canDrive ? "Ask the house owner to pass the remote to shuffle"
+                : !plugin.Relay.Live ? "Not connected"
+                : !hasMixable ? "Add more items to shuffle"
+                : "Shuffle upcoming items in the queue (keeps the playing item first)");
 
         if (savingQueuePrompt)
         {

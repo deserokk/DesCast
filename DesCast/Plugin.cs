@@ -831,7 +831,7 @@ public sealed class Plugin : IDalamudPlugin
         }
         else if (Relay.State != RelayClient.Status.Off) Relay.Disconnect();
 
-        Rooms.Tick();
+        Rooms.Tick(Game.GetLocation()?.Id.ToString());
 
         if (Relay.Room != castRoom)
         {

@@ -144,6 +144,16 @@ public sealed class RoomService
 
     public DateTimeOffset? LoadedAt { get; private set; }
 
+    public bool CanCreateRooms { get; private set; } = true;
+    public bool IsServerAdmin { get; private set; }
+    public bool InviteOnlyCreate { get; private set; }
+    public IReadOnlyList<string> ServerCreators { get; private set; } = Array.Empty<string>();
+    public bool ServerCreatorsLoaded { get; private set; }
+
+    private string currentHouseId = "0";
+    private string? lastFetchedHouseId;
+    private bool houseRefreshPending;
+
     public bool FromCache { get; private set; }
 
     public bool Busy => Volatile.Read(ref gate) != 0;
@@ -173,10 +183,18 @@ public sealed class RoomService
         return lastTickNormUrl;
     }
 
-    public void Tick()
+    public void Tick(string? currentHouse = null)
     {
 
         while (idChanges.TryDequeue(out var change)) Apply(change);
+
+        var nextHouse = HouseLooksRight(currentHouse) ? currentHouse! : "0";
+        if (!string.Equals(nextHouse, currentHouseId, StringComparison.Ordinal))
+        {
+            currentHouseId = nextHouse;
+            if (nextHouse != "0" && !string.Equals(nextHouse, lastFetchedHouseId, StringComparison.Ordinal))
+                houseRefreshPending = true;
+        }
 
         var url = NormaliseTickUrl(cfg.RelayUrl);
         if (url.Length == 0) return;
@@ -189,14 +207,24 @@ public sealed class RoomService
         if (Busy) return;
 
         var since = DateTimeOffset.UtcNow - lastAttempt;
-        var due = LoadedAt is null ? since > RetryInterval : since > RefreshInterval;
+        var enteredUnseenHouse = houseRefreshPending
+            || (currentHouseId != "0"
+                && !string.Equals(currentHouseId, lastFetchedHouseId, StringComparison.Ordinal)
+                && since > RetryInterval);
+        var due = enteredUnseenHouse || (LoadedAt is null ? since > RetryInterval : since > RefreshInterval);
         if (!due) return;
 
+        var houseForRequest = currentHouseId;
+        houseRefreshPending = false;
         lastAttempt = DateTimeOffset.UtcNow;
-        Start(() => RefreshAsync(url, token));
+        Start(() => RefreshAsync(url, token, houseForRequest));
     }
 
-    public void RefreshNow() => lastAttempt = DateTimeOffset.MinValue;
+    public void RefreshNow()
+    {
+        lastAttempt = DateTimeOffset.MinValue;
+        lastFetchedHouseId = null;
+    }
 
     public void RefreshFlattened() => Reflatten();
 
@@ -405,12 +433,34 @@ public sealed class RoomService
                   + "on its whitelist.";
     }
 
-    private async Task RefreshAsync(string url, string token)
+    public void RefreshCreators() => Start(RefreshCreatorsAsync);
+
+    public void GrantCreator(string uid)
+    {
+        var who = CleanUid(uid);
+        if (who.Length == 0)
+        {
+            Fail("Enter the 8-character Sharing ID to allow room creation.");
+            return;
+        }
+        Start(() => SetCreatorAsync(who, allow: true));
+    }
+
+    public void RevokeCreator(string uid)
+    {
+        var who = CleanUid(uid);
+        if (who.Length == 0) return;
+        Start(() => SetCreatorAsync(who, allow: false));
+    }
+
+    private async Task RefreshAsync(string url, string token, string houseId)
     {
         Progress = "Asking the server which rooms you can see…";
         try
         {
-            var (status, body) = await SendAsync(HttpMethod.Get, $"{url}/v1/rooms", token, null)
+            var query = HouseLooksRight(houseId) ? houseId : "0";
+            var (status, body) = await SendAsync(
+                    HttpMethod.Get, $"{url}/v1/rooms?house_id={query}", token, null)
                 .ConfigureAwait(false);
 
             if (status != HttpStatusCode.OK)
@@ -419,12 +469,23 @@ public sealed class RoomService
                 return;
             }
 
-            var parsed = JObject.Parse(body)["rooms"] as JArray
+            var root = JObject.Parse(body);
+            CanCreateRooms = root.Value<bool?>("can_create") ?? true;
+            IsServerAdmin = root.Value<bool?>("is_admin") ?? false;
+            InviteOnlyCreate = root.Value<bool?>("invite_only_create") ?? false;
+            if (!IsServerAdmin)
+            {
+                ServerCreators = Array.Empty<string>();
+                ServerCreatorsLoaded = false;
+            }
+
+            var parsed = root["rooms"] as JArray
                          ?? throw new InvalidOperationException("the answer carried no room list");
 
             var materialised = Materialise(parsed);
             Adopt(materialised);
             rooms = materialised;
+            lastFetchedHouseId = query;
             LoadedAt = DateTimeOffset.UtcNow;
             FromCache = false;
             LastError = null;
@@ -432,7 +493,7 @@ public sealed class RoomService
 
             WriteCache(parsed);
 
-            Plugin.Log.Debug($"[rooms] {materialised.Count} visible");
+            Plugin.Log.Debug($"[rooms] {materialised.Count} visible (house={query})");
         }
         catch (Exception ex)
         {
@@ -447,6 +508,92 @@ public sealed class RoomService
         {
             Reflatten();
         }
+    }
+
+    private async Task RefreshCreatorsAsync()
+    {
+        var url = Normalise(cfg.RelayUrl);
+        var token = cfg.RelayToken;
+        if (url.Length == 0 || token.Length == 0)
+        {
+            Fail("There is no server address or identity yet.");
+            return;
+        }
+
+        Progress = "Loading server creators…";
+        try
+        {
+            var (status, body) = await SendAsync(
+                HttpMethod.Get, $"{url}/v1/admin/creators", token, null).ConfigureAwait(false);
+            if (status != HttpStatusCode.OK)
+            {
+                Refuse(url, token, status, body, "Could not load server creators");
+                return;
+            }
+
+            var root = JObject.Parse(body);
+            ServerCreators = ParseCreatorList(root["creators"] as JArray);
+            ServerCreatorsLoaded = true;
+            LastError = null;
+            Progress = null;
+        }
+        catch (Exception ex)
+        {
+            Fail($"Could not load server creators: {Plainly(ex)}");
+        }
+    }
+
+    private async Task SetCreatorAsync(string uid, bool allow)
+    {
+        var url = Normalise(cfg.RelayUrl);
+        var token = cfg.RelayToken;
+        if (url.Length == 0 || token.Length == 0)
+        {
+            Fail("There is no server address or identity yet.");
+            return;
+        }
+
+        Progress = allow ? $"Allowing {uid} to create rooms…" : $"Removing {uid} from creators…";
+        try
+        {
+            var (status, body) = allow
+                ? await SendAsync(HttpMethod.Post, $"{url}/v1/admin/creators", token,
+                                  new JObject { ["uid"] = uid }).ConfigureAwait(false)
+                : await SendAsync(HttpMethod.Delete, $"{url}/v1/admin/creators/{uid}",
+                                  token, null).ConfigureAwait(false);
+            if (status != HttpStatusCode.OK)
+            {
+                Refuse(url, token, status, body,
+                       allow ? "Could not allow creator" : "Could not revoke creator");
+                return;
+            }
+
+            var root = JObject.Parse(body);
+            ServerCreators = ParseCreatorList(root["creators"] as JArray);
+            ServerCreatorsLoaded = true;
+            Message = allow
+                ? $"{uid} can now create rooms."
+                : $"{uid} removed from room creators.";
+            LastError = null;
+            Progress = null;
+            RefreshNow();
+        }
+        catch (Exception ex)
+        {
+            Fail($"Could not update creators: {Plainly(ex)}");
+        }
+    }
+
+    private static string[] ParseCreatorList(JArray? arr)
+    {
+        if (arr is null || arr.Count == 0) return Array.Empty<string>();
+        var list = new List<string>(arr.Count);
+        foreach (var item in arr)
+        {
+            var s = item.Value<string>();
+            if (!string.IsNullOrEmpty(s)) list.Add(s);
+        }
+        return list.ToArray();
     }
 
     private async Task PublishAsync(string houseId, string name, RoomVisibility visibility,
@@ -1016,6 +1163,10 @@ public sealed class RoomService
                 Plugin.Log.Warning(
                     "[rooms] refused with 401; stopping. ⚠ No identity will be minted to work "
                     + "around this — see RelayIdentity.");
+                return;
+
+            case HttpStatusCode.Forbidden:
+                LastError = $"{what}: {ServerSaid(body) ?? "you do not have permission for that on this server."}";
                 return;
 
             case HttpStatusCode.NotFound:

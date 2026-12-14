@@ -86,7 +86,7 @@ public sealed class RadioWindow : Window
         var gap = MathF.Round(6f * s);
         var pad = Chrome.Pad;
 
-        var deckW = unit * 10f + gap * 10f + MathF.Round(42f * s) + 12f * s;
+        var deckW = unit * 11f + gap * 11f + MathF.Round(42f * s) + 12f * s;
         var bezelH = MathF.Round(74f * s);
         var totalW = pad * 2f + deckW;
         var totalH = pad + MathF.Round(24f * s) + MathF.Round(6f * s) + bezelH + MathF.Round(8f * s) + unit + MathF.Round(6f * s) + MathF.Round(15f * s) + pad;
@@ -295,6 +295,20 @@ public sealed class RadioWindow : Window
         if (Chrome.IconPill("rrep", FontAwesomeIcon.Sync, unit, accent, disabled: !canRepeat, lit: repeat))
             ActiveCast.Queue.SetRepeat(!repeat);
         Tip(repeat ? "Repeat: ON" : "Repeat: OFF");
+        x += unit + gap;
+
+        var qCount = ActiveCast.Queue.Items.Count;
+        var playingIdx = ActiveCast.Current is { } curCast ? ActiveCast.Queue.IndexOf(curCast.Source) : -1;
+        var hasMixable = playingIdx >= 0 ? (qCount >= 3 || playingIdx > 0) : qCount >= 2;
+        var canShuffle = !isBoosting && canDrive && plugin.Relay.Live && hasMixable;
+        ImGui.SetCursorPos(new Vector2(x, deckY));
+        if (Chrome.IconPill("rshuf", FontAwesomeIcon.Random, unit, accent, disabled: !canShuffle))
+            ActiveCast.Queue.Shuffle(ActiveCast.Current?.Source);
+        Tip(isBoosting ? "Boosting TV audio"
+            : !canDrive ? "Ask the house owner to pass the remote"
+            : !plugin.Relay.Live ? "Not connected"
+            : !hasMixable ? "Add more tracks to shuffle"
+            : "Shuffle queue");
         x += unit + gap;
 
         var cannotAdd = CannotAdd(location);

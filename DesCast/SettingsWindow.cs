@@ -13,6 +13,8 @@ public sealed class SettingsWindow : Window
     private readonly Chrome.WindowScaler scaler = new(new Vector2(640, 420), new Vector2(720, 540), new Vector2(1100, 1200));
     private Section section = Section.General;
     private string restoreBuffer = string.Empty;
+    private string creatorBuffer = string.Empty;
+    private bool creatorsAutoFetched;
     private bool startOverOpen;
     private float? pendingScale;
     private DateTimeOffset copiedAt = DateTimeOffset.MinValue;
@@ -536,6 +538,85 @@ public sealed class SettingsWindow : Window
         Chrome.SectionLabel("Identity & Privacy");
         ImGui.Spacing();
         DrawIdentity();
+        Chrome.EndCard();
+
+        if (plugin.Rooms.IsServerAdmin)
+        {
+            if (!plugin.Rooms.ServerCreatorsLoaded && !creatorsAutoFetched && !plugin.Rooms.Busy)
+            {
+                creatorsAutoFetched = true;
+                plugin.Rooms.RefreshCreators();
+            }
+            DrawServerCreators();
+        }
+        else
+        {
+            creatorsAutoFetched = false;
+        }
+    }
+
+    private void DrawServerCreators()
+    {
+        var rooms = plugin.Rooms;
+        Chrome.BeginCard();
+        Chrome.SectionLabel("Server Creators");
+        ImGui.Spacing();
+
+        ImGui.TextColored(
+            rooms.InviteOnlyCreate ? Neon.Amber : Neon.Dim,
+            rooms.InviteOnlyCreate
+                ? "Mode: Invite-only (whitelisted creators + admins)"
+                : "Mode: Open to everyone (pass --invite-only-create on server to enforce)");
+        ImGui.Spacing();
+
+        var allowW = ImGui.CalcTextSize("Allow").X + 24f * Chrome.Scale;
+        var refreshW = ImGui.CalcTextSize("Refresh").X + 24f * Chrome.Scale;
+        var gap = 6f * Chrome.Scale;
+        ImGui.SetNextItemWidth(MathF.Max(100f, Chrome.CardInnerWidth - allowW - refreshW - gap * 2f));
+        var entered = ImGui.InputTextWithHint("##add-creator", "8-char Sharing ID...", ref creatorBuffer, 16,
+            ImGuiInputTextFlags.EnterReturnsTrue | ImGuiInputTextFlags.CharsUppercase);
+        ImGui.SameLine(0f, gap);
+        var trimmed = creatorBuffer.Trim();
+        if ((Chrome.NeonButton("Allow", Neon.Green, primary: true, disabled: trimmed.Length == 0 || rooms.Busy)
+             || entered) && trimmed.Length > 0 && !rooms.Busy)
+        {
+            rooms.GrantCreator(trimmed);
+            creatorBuffer = string.Empty;
+        }
+        ImGui.SameLine(0f, gap);
+        if (Chrome.NeonButton("Refresh##creators", Neon.Accent, disabled: rooms.Busy))
+            rooms.RefreshCreators();
+
+        ImGui.Spacing();
+        var creators = rooms.ServerCreators;
+        if (creators.Count == 0)
+        {
+            ImGui.TextDisabled(rooms.ServerCreatorsLoaded ? "No whitelisted creators yet." : "Loading creator list…");
+        }
+        else
+        {
+            for (var i = 0; i < creators.Count; i++)
+            {
+                var uid = creators[i];
+                ImGui.AlignTextToFramePadding();
+                ImGui.TextColored(Neon.Accent, uid);
+                ImGui.SameLine(0f, 12f * Chrome.Scale);
+                if (Chrome.NeonButton($"Remove##cr-{i}", Neon.Red, disabled: rooms.Busy))
+                    rooms.RevokeCreator(uid);
+            }
+        }
+
+        if (rooms.LastError is { } rErr)
+        {
+            ImGui.Spacing();
+            Ui.ErrorText(rErr);
+        }
+        else if (rooms.Message is { } rMsg)
+        {
+            ImGui.Spacing();
+            ImGui.TextColored(Neon.Green, rMsg);
+        }
+
         Chrome.EndCard();
     }
 

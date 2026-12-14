@@ -166,6 +166,55 @@ public sealed class CastQueue
         Touch();
     }
 
+    public bool Shuffle(string? currentSource = null)
+    {
+        var count = items.Count;
+        if (count < 2) return false;
+
+        var before = items.ToArray();
+        var playing = IndexOf(currentSource);
+        if (playing > 0)
+        {
+            var cur = items[playing];
+            items.RemoveAt(playing);
+            items.Insert(0, cur);
+        }
+
+        var startIdx = playing >= 0 ? 1 : 0;
+        var tailCount = count - startIdx;
+        if (tailCount >= 2)
+        {
+            for (var i = count - 1; i > startIdx; i--)
+            {
+                var j = Random.Shared.Next(startIdx, i + 1);
+                (items[i], items[j]) = (items[j], items[i]);
+            }
+
+            var identical = true;
+            for (var i = 0; i < count; i++)
+            {
+                if (!ReferenceEquals(items[i], before[i]))
+                {
+                    identical = false;
+                    break;
+                }
+            }
+            if (identical)
+            {
+                var j = Random.Shared.Next(startIdx + 1, count);
+                (items[startIdx], items[j]) = (items[j], items[startIdx]);
+            }
+        }
+        else if (playing <= 0)
+        {
+            return false;
+        }
+
+        Relabel();
+        Touch();
+        return true;
+    }
+
     public void SetBucket(bool on)
     {
         if (Bucket == on) return;

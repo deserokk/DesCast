@@ -230,6 +230,7 @@ public sealed class BuildWindow : Window
 
         DrawHeaderActions(actionsRightX, location, canPlace, mineCount, editableRoom);
 
+        var viewerOnly = plugin.Rooms.InviteOnlyCreate && !plugin.Rooms.CanCreateRooms && editableRoom is null;
         var pad = Chrome.Pad;
         ImGui.SetCursorPos(new Vector2(pad, bodyTopY));
         var bodySize = new Vector2(
@@ -244,12 +245,31 @@ public sealed class BuildWindow : Window
                 ImGui.TextColored(Neon.Amber, "Step inside a house to arrange devices.");
                 Chrome.EndCard();
             }
+            else if (viewerOnly)
+            {
+                DrawViewerModeNotice(loc);
+            }
             else
             {
                 DrawBody(cfg, loc, canPlace, mineCount, editableRoom);
             }
         }
         ImGui.EndChild();
+    }
+
+    private void DrawViewerModeNotice(GameView.HouseLocation loc)
+    {
+        ImGui.TextColored(Neon.Dim, plugin.DescribeLocation(loc));
+        ImGui.Spacing();
+        Chrome.BeginCard();
+        Chrome.SectionLabel("Viewer Mode");
+        ImGui.Spacing();
+        ImGui.TextWrapped(
+            "Room creation on this server is invite-only. You can watch and control shared rooms, "
+            + "and edit rooms where an owner appointed you as an Editor.");
+        ImGui.Spacing();
+        ImGui.TextDisabled($"Your Sharing ID: {plugin.Identity.Uid}");
+        Chrome.EndCard();
     }
 
     private void DrawHeaderActions(
@@ -287,11 +307,14 @@ public sealed class BuildWindow : Window
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip("Export room JSON");
 
+        var viewerOnly = plugin.Rooms.InviteOnlyCreate && !plugin.Rooms.CanCreateRooms && editableRoom is null;
         ImGui.SetCursorPos(new Vector2(addX, addY));
-        if (Chrome.NeonButton(addLabel, Neon.Green, primary: true, disabled: !canPlace))
+        if (Chrome.NeonButton(addLabel, Neon.Green, primary: true, disabled: !canPlace || viewerOnly))
             PlaceInFrontOfPlayer(location, addToShared: editableRoom is not null);
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip(canPlace ? "Place a new device in front of you" : "No build permission here");
+            ImGui.SetTooltip(viewerOnly
+                ? "Viewer mode — room creation is invite-only on this server"
+                : (canPlace ? "Place a new device in front of you" : "No build permission here"));
     }
 
     private void DrawBody(

@@ -649,13 +649,18 @@ public sealed class PlacementWindow : Window
 
         ImGui.SameLine(0f, 8f * Chrome.Scale);
         var canPlace = plugin.Game.CanPlaceHere();
-        if (Chrome.NeonButton("Edit Devices", Neon.Accent, disabled: !canPlace))
+        var editableHere = here is { } hLoc ? plugin.Rooms.EditableRoomFor(hLoc.Id.ToString()) : null;
+        var viewerOnly = plugin.Rooms.InviteOnlyCreate && !plugin.Rooms.CanCreateRooms && editableHere is null;
+        var canEditDevices = canPlace && !viewerOnly;
+        if (Chrome.NeonButton("Edit Devices", Neon.Accent, disabled: !canEditDevices))
             plugin.BuildWindowOpen = true;
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
         {
-            ImGui.SetTooltip(canPlace
-                ? "Place or adjust devices in this room"
-                : (here is null ? "Step inside a house to edit devices" : "No build permission here"));
+            ImGui.SetTooltip(viewerOnly
+                ? "Viewer mode — room creation is invite-only on this server"
+                : canPlace
+                    ? "Place or adjust devices in this room"
+                    : (here is null ? "Step inside a house to edit devices" : "No build permission here"));
         }
 
         if (DateTimeOffset.UtcNow - copiedAt < TimeSpan.FromSeconds(2))
