@@ -1092,16 +1092,19 @@ public sealed class Plugin : IDalamudPlugin
                     var ffmpeg = Deps.FfmpegPath;
                     if (!music && string.IsNullOrEmpty(ffmpeg)) return;
 
+                    if (MediaResolver.TryExtractYouTubeId(page) is { } ytId)
+                    {
+                        var earlyKey = MediaFetch.CacheKey(ytId);
+                        if (MediaFetch.TryGetCached(VideoCacheDirectory, earlyKey, music) is not null
+                            || MediaFetch.IsInFlight(earlyKey, music))
+                            return;
+                    }
+
                     var resolver = new MediaResolver(Deps, LogVideo);
-                    var (listing, probeFail) = await resolver.ProbeAsync(page, ct).ConfigureAwait(false);
-                    if (probeFail is not null || listing is null || listing.Items.Count == 0) return;
-
-                    var item = listing.Items[0];
+                    var (item, stream, fail) = await resolver
+                        .ProbeAndResolveAsync(page, wantVideo: !music, ct).ConfigureAwait(false);
+                    if (fail is not null || item is null || stream is null) return;
                     if (!music && item.IsDirectLink) return;
-
-                    var (stream, resolveFail) = await resolver
-                        .ResolveAsync(item, wantVideo: !music, ct).ConfigureAwait(false);
-                    if (resolveFail is not null || stream is null) return;
 
                     var key = MediaFetch.CacheKey(item.Id);
                     if (music)
@@ -3687,11 +3690,14 @@ public sealed class Plugin : IDalamudPlugin
             {
                 var attempt = failures + 1;
                 string? failure = null;
+                var attemptedFetch = false;
 
                 var permanent = false;
 
                 try
                 {
+                    if (failures > 0)
+                        await UpdateVideoEntryAsync(entry, "resolving").ConfigureAwait(false);
 
                     if (Deps.FfmpegPath is null || Deps.YtDlpPath is null
                         || Deps.LibVlcPath is null)
@@ -3733,84 +3739,147 @@ public sealed class Plugin : IDalamudPlugin
 
                     resolver ??= new MediaResolver(Deps, LogVideo);
 
-                    if (item is null)
+                    string? cachedDirect = null;
+                    if (failures == 0 && !preferStreaming && stream is null)
                     {
-                        var (listing, probeFail) = await resolver
-                            .ProbeAsync(page, videoShutdown.Token)
-                            .ConfigureAwait(false);
+                        var candidateId = item?.Id is { Length: > 0 } existingId
+                            ? existingId
+                            : MediaResolver.TryExtractYouTubeId(page);
 
-                        if (probeFail is not null)
+                        if (candidateId is { Length: > 0 })
                         {
-                            LogVideo($"probe FAILED (local={probeFail.IsLocal}, "
-                                     + $"permanent={probeFail.Permanent}): {probeFail.Message}");
-                            throw Explain(probeFail);
-                        }
-
-                        if (listing is null || listing.Items.Count == 0)
-                        {
-
-                            LogVideo("probe returned nothing playable; that will not change, "
-                                     + "so the ladder is not entered");
-                            throw new PermanentMediaFailure("That link held nothing playable.");
-                        }
-
-                        LogVideo($"probe ok: {listing.Items.Count} item(s), "
-                                 + $"total {listing.TotalSeconds}s, "
-                                 + $"schedulable {listing.CanBeScheduled}");
-
-                        item = listing.Items[0];
-                    }
-
-                    var loudnessTask = Loudness.FetchTrimAsync(item.PageUrl, item.Id, LogVideo);
-
-                    if (stream is null || needFreshUrl
-                        || VideoUrlLooksStale(stream, DateTimeOffset.UtcNow))
-                    {
-                        if (stream is not null)
-                            LogVideo($"attempt {attempt}: re-resolving — the URL looks expired "
-                                     + "or refused");
-
-                        var (fresh, resolveFail) = await resolver
-                            .ResolveAsync(item, wantVideo: !music, videoShutdown.Token)
-                            .ConfigureAwait(false);
-
-                        if (resolveFail is not null)
-                        {
-                            LogVideo($"resolve FAILED (local={resolveFail.IsLocal}, "
-                                     + $"permanent={resolveFail.Permanent}): "
-                                     + resolveFail.Message);
-                            throw Explain(resolveFail);
-                        }
-
-                        if (music)
-                        {
-                            if (fresh?.AudioUrl is not { Length: > 0 })
+                            var ck = MediaFetch.CacheKey(candidateId);
+                            if (MediaFetch.TryGetCached(VideoCacheDirectory, ck, music) is { } hit)
                             {
-                                LogVideo("resolve ok but no audio track");
-                                throw new InvalidOperationException("That link has no sound in it.");
+                                if (item is null)
+                                {
+                                    item = MediaResolver.TryGetKnownItem(candidateId);
+                                    if (item is null)
+                                    {
+                                        var dur = await MediaFetch
+                                            .ProbeLocalDurationSecondsAsync(ffmpeg, hit, videoShutdown.Token)
+                                            .ConfigureAwait(false);
+                                        item = new MediaItem
+                                        {
+                                            Id = candidateId,
+                                            PageUrl = page,
+                                            Title = candidateId,
+                                            DurationSeconds = dur,
+                                            Shape = MediaShape.Timelined,
+                                            IsDirectLink = false,
+                                        };
+                                    }
+                                }
+
+                                cachedDirect = hit;
+                                LogVideo($"fetch: already have {System.IO.Path.GetFileName(hit)}; skipping yt-dlp and playing straight away");
                             }
                         }
-                        else if (fresh?.VideoUrl is not { Length: > 0 })
-                        {
-                            LogVideo("resolve ok but no video track; "
-                                     + $"audio={fresh?.AudioUrl is not null}");
-                            throw new InvalidOperationException("That link has no video track.");
-                        }
-
-                        stream = fresh;
-                        issuedAt = DateTimeOffset.UtcNow;
-                        needFreshUrl = false;
-
-                        LogVideo($"resolve ok: {stream.Width}x{stream.Height}, "
-                                 + $"live={stream.IsLive}, "
-                                 + $"headers=[{string.Join(",", stream.Headers.Keys)}], "
-                                 + $"expires {stream.ExpiresAt?.ToString("HH:mm:ss") ?? "unknown"}");
                     }
-                    else
+
+                    if (cachedDirect is null)
                     {
-                        LogVideo($"attempt {attempt}: reusing the resolved URL — the failure "
-                                 + "did not look like the URL's fault");
+                        if (item is null)
+                        {
+                            var (probedItem, fresh, resolveFail) = await resolver
+                                .ProbeAndResolveAsync(page, wantVideo: !music, videoShutdown.Token)
+                                .ConfigureAwait(false);
+
+                            if (resolveFail is not null)
+                            {
+                                LogVideo($"probe+resolve FAILED (local={resolveFail.IsLocal}, "
+                                         + $"permanent={resolveFail.Permanent}): "
+                                         + resolveFail.Message);
+                                throw Explain(resolveFail);
+                            }
+
+                            if (probedItem is null)
+                            {
+                                LogVideo("probe returned nothing playable; that will not change, "
+                                         + "so the ladder is not entered");
+                                throw new PermanentMediaFailure("That link held nothing playable.");
+                            }
+
+                            if (music)
+                            {
+                                if (fresh?.AudioUrl is not { Length: > 0 })
+                                {
+                                    LogVideo("resolve ok but no audio track");
+                                    throw new InvalidOperationException("That link has no sound in it.");
+                                }
+                            }
+                            else if (fresh?.VideoUrl is not { Length: > 0 })
+                            {
+                                LogVideo("resolve ok but no video track; "
+                                         + $"audio={fresh?.AudioUrl is not null}");
+                                throw new InvalidOperationException("That link has no video track.");
+                            }
+
+                            item = probedItem;
+                            stream = fresh;
+                            issuedAt = DateTimeOffset.UtcNow;
+                            needFreshUrl = false;
+
+                            LogVideo($"probe+resolve ok: {item.DurationSeconds?.ToString() ?? "?"}s, "
+                                     + $"{stream.Width}x{stream.Height}, "
+                                     + $"live={stream.IsLive}, "
+                                     + $"headers=[{string.Join(",", stream.Headers.Keys)}], "
+                                     + $"expires {stream.ExpiresAt?.ToString("HH:mm:ss") ?? "unknown"}");
+                        }
+                        else if (stream is null || needFreshUrl
+                            || VideoUrlLooksStale(stream, DateTimeOffset.UtcNow))
+                        {
+                            if (stream is not null)
+                                LogVideo($"attempt {attempt}: re-resolving — the URL looks expired "
+                                         + "or refused");
+
+                            var (fresh, resolveFail) = await resolver
+                                .ResolveAsync(item, wantVideo: !music, videoShutdown.Token)
+                                .ConfigureAwait(false);
+
+                            if (resolveFail is not null)
+                            {
+                                LogVideo($"resolve FAILED (local={resolveFail.IsLocal}, "
+                                         + $"permanent={resolveFail.Permanent}): "
+                                         + resolveFail.Message);
+                                throw Explain(resolveFail);
+                            }
+
+                            if (music)
+                            {
+                                if (fresh?.AudioUrl is not { Length: > 0 })
+                                {
+                                    LogVideo("resolve ok but no audio track");
+                                    throw new InvalidOperationException("That link has no sound in it.");
+                                }
+                            }
+                            else if (fresh?.VideoUrl is not { Length: > 0 })
+                            {
+                                LogVideo("resolve ok but no video track; "
+                                         + $"audio={fresh?.AudioUrl is not null}");
+                                throw new InvalidOperationException("That link has no video track.");
+                            }
+
+                            stream = fresh;
+                            issuedAt = DateTimeOffset.UtcNow;
+                            needFreshUrl = false;
+
+                            LogVideo($"resolve ok: {stream.Width}x{stream.Height}, "
+                                     + $"live={stream.IsLive}, "
+                                     + $"headers=[{string.Join(",", stream.Headers.Keys)}], "
+                                     + $"expires {stream.ExpiresAt?.ToString("HH:mm:ss") ?? "unknown"}");
+                        }
+                        else
+                        {
+                            LogVideo($"attempt {attempt}: reusing the resolved URL — the failure "
+                                     + "did not look like the URL's fault");
+                        }
                     }
+
+                    if (item is null)
+                        throw new InvalidOperationException("Media item could not be resolved.");
+
+                    var loudnessTask = Loudness.FetchTrimAsync(item.PageUrl, item.Id, LogVideo);
 
                     if (Deps.LibVlcPath is not { } vlcDirectory)
                         throw new InvalidOperationException(
@@ -3826,17 +3895,22 @@ public sealed class Plugin : IDalamudPlugin
 
                     var startAt = 0.0;
 
-                    if (streaming)
+                    if (cachedDirect is not null)
+                    {
+                        mediaPath = cachedDirect;
+                    }
+                    else if (streaming)
                     {
                         LogVideo(item.IsDirectLink
                             ? "streaming a direct link"
                             : "streaming the resolved URLs, audio attached as a slave input");
 
-                        mediaPath = stream.VideoUrl!;
+                        mediaPath = stream!.VideoUrl!;
                         slave = stream.AudioUrl;
                     }
                     else
                     {
+                        if (!music) attemptedFetch = true;
 
                         var key = MediaFetch.CacheKey(item.Id);
 
@@ -3875,14 +3949,14 @@ public sealed class Plugin : IDalamudPlugin
 
                         var fetched = music
                             ? await MediaFetch.EnsureAudioAsync(
-                                VideoCacheDirectory, key, stream.AudioUrl!, stream.AudioExt,
+                                VideoCacheDirectory, key, stream!.AudioUrl!, stream.AudioExt,
                                 stream.Headers, LogVideo, Progress,
                                 () => !entry.Dropped,
                                 videoShutdown.Token).ConfigureAwait(false)
 
                             : await MediaFetch.EnsureAsync(
                                 ffmpeg, VideoCacheDirectory, key,
-                                stream.VideoUrl!, stream.AudioUrl, stream.Headers, LogVideo,
+                                stream!.VideoUrl!, stream.AudioUrl, stream.Headers, LogVideo,
                                 Progress,
 
                                 () => !entry.Dropped,
@@ -3935,7 +4009,7 @@ public sealed class Plugin : IDalamudPlugin
                     var video = new VlcVideo(Game, LogVideo);
                     video.KnownDurationSeconds = item.DurationSeconds ?? 0;
 
-                    if (!video.Start(mediaPath, isUrl: streaming, slave, stream.Headers,
+                    if (!video.Start(mediaPath, isUrl: streaming, slave, stream?.Headers,
                                      volumePercent: 0,
                                      audioOnly: music, startAtSeconds: startAt,
                                      initialAudio: initAudio))
@@ -4031,7 +4105,7 @@ public sealed class Plugin : IDalamudPlugin
                 if (permanent || failures >= 3 || trouble.Elapsed >= TimeSpan.FromSeconds(25))
                     Casts.ReportLoadFailed(source, LogScrub.Clean(failure));
 
-                if (!preferStreaming && item is { IsDirectLink: false })
+                if (!preferStreaming && attemptedFetch && item is { IsDirectLink: false })
                 {
                     preferStreaming = true;
                     LogVideo("that attempt fetched a file and failed; the next one will stream "
@@ -4097,10 +4171,13 @@ public sealed class Plugin : IDalamudPlugin
                          + $"{delay.TotalSeconds:F0}s"
                          + (needFreshUrl ? ", with a fresh resolve" : ", reusing the URL"));
 
+                var retryStatus = failures == 1 && failure.Contains("sign in", StringComparison.OrdinalIgnoreCase)
+                    ? "resolving — waiting on YouTube"
+                    : $"{failure} — retrying in {delay.TotalSeconds:F0}s (attempt {failures + 1})";
+
                 await UpdateVideoEntryAsync(
                     entry,
-                    $"{failure} — retrying in {delay.TotalSeconds:F0}s "
-                    + $"(attempt {failures + 1})",
+                    retryStatus,
                     failure,
                     loading: false).ConfigureAwait(false);
 

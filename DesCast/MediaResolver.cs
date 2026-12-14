@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -85,6 +86,78 @@ public sealed class ResolveFailure
 internal sealed class MediaResolver
 {
     private readonly Dependencies deps;
+
+    private static readonly SemaphoreSlim YtDlpGate = new(1, 1);
+
+    private static readonly ConcurrentDictionary<string, MediaItem> KnownItems = new(StringComparer.Ordinal);
+
+    private static readonly ConcurrentDictionary<string, Lazy<Task<(MediaItem? Item, ResolvedStream? Stream, ResolveFailure? Failure)>>>
+        InFlightResolves = new(StringComparer.Ordinal);
+
+    internal static MediaItem? TryGetKnownItem(string id)
+        => !string.IsNullOrEmpty(id) && KnownItems.TryGetValue(id, out var item) ? item : null;
+
+    private static void RememberItem(MediaItem item)
+    {
+        if (item.Id.Length == 0) return;
+        if (KnownItems.Count >= 512) KnownItems.Clear();
+        KnownItems[item.Id] = item;
+    }
+
+    internal static string? TryExtractYouTubeId(string url)
+    {
+        if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri))
+            return null;
+
+        var host = uri.Host.ToLowerInvariant();
+        string? candidate = null;
+        if (host is "youtu.be")
+        {
+            var path = uri.AbsolutePath.Trim('/');
+            var slash = path.IndexOf('/');
+            candidate = slash >= 0 ? path[..slash] : path;
+        }
+        else if (host is "youtube.com" or "www.youtube.com" or "m.youtube.com" or "music.youtube.com")
+        {
+            var v = System.Web.HttpUtility.ParseQueryString(uri.Query)["v"];
+            if (!string.IsNullOrEmpty(v))
+            {
+                candidate = v;
+            }
+            else
+            {
+                var trimmed = uri.AbsolutePath.Trim('/');
+                foreach (var prefix in new[] { "shorts/", "embed/", "live/" })
+                {
+                    if (trimmed.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        var rest = trimmed[prefix.Length..];
+                        var slash = rest.IndexOf('/');
+                        candidate = slash >= 0 ? rest[..slash] : rest;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (string.IsNullOrEmpty(candidate) || candidate.Length != 11) return null;
+        for (var i = 0; i < candidate.Length; i++)
+        {
+            var c = candidate[i];
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c is '-' or '_'))
+                return null;
+        }
+        return candidate;
+    }
+
+    internal static bool LooksLikePlaylistOnlyUrl(string url)
+    {
+        if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri))
+            return false;
+
+        return uri.AbsolutePath.StartsWith("/playlist", StringComparison.OrdinalIgnoreCase)
+            || (uri.Query.Contains("list=", StringComparison.OrdinalIgnoreCase) && TryExtractYouTubeId(url) is null);
+    }
 
     private static readonly TimeSpan ResolveBudget = TimeSpan.FromSeconds(90);
 
@@ -199,6 +272,115 @@ internal sealed class MediaResolver
         }
     }
 
+    public Task<(MediaItem? Item, ResolvedStream? Stream, ResolveFailure? Failure)> ProbeAndResolveAsync(
+        string url, bool wantVideo, CancellationToken token)
+    {
+        if (string.IsNullOrWhiteSpace(url))
+            return Task.FromResult<(MediaItem?, ResolvedStream?, ResolveFailure?)>(
+                (null, null, Local("Nothing to play — paste a link first.")));
+
+        if (LooksLikeDirectMedia(url))
+        {
+            var direct = new MediaItem
+            {
+                Id = url,
+                PageUrl = url,
+                Title = GuessTitleFromUrl(url),
+                DurationSeconds = null,
+                Shape = MediaShape.Live,
+                IsDirectLink = true,
+            };
+            var stream = new ResolvedStream
+            {
+                VideoUrl = wantVideo ? url : null,
+                AudioUrl = url,
+                AudioExt = ExtensionOf(url),
+                IsLive = false,
+                ExpiresAt = null,
+            };
+            return Task.FromResult<(MediaItem?, ResolvedStream?, ResolveFailure?)>((direct, stream, null));
+        }
+
+        var key = $"{(wantVideo ? "v" : "a")}|{url}";
+        var mine = new Lazy<Task<(MediaItem? Item, ResolvedStream? Stream, ResolveFailure? Failure)>>(
+            () => ProbeAndResolveCoreAsync(key, url, wantVideo, token),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+
+        var holder = InFlightResolves.GetOrAdd(key, mine);
+        return holder.Value;
+    }
+
+    private async Task<(MediaItem? Item, ResolvedStream? Stream, ResolveFailure? Failure)> ProbeAndResolveCoreAsync(
+        string key, string url, bool wantVideo, CancellationToken token)
+    {
+        try
+        {
+            if (LooksLikePlaylistOnlyUrl(url))
+            {
+                var (listing, probeFail) = await ProbeAsync(url, token).ConfigureAwait(false);
+                if (probeFail is not null) return (null, null, probeFail);
+                if (listing is null || listing.Items.Count == 0)
+                    return (null, null, Gone("That link held nothing playable."));
+
+                var first = listing.Items[0];
+                RememberItem(first);
+                var (stream, resolveFail) = await ResolveAsync(first, wantVideo, token).ConfigureAwait(false);
+                if (resolveFail is not null || stream is null) return (null, null, resolveFail);
+                return (first, stream, null);
+            }
+
+            var exe = deps.YtDlpPath;
+            if (exe is null)
+                return (null, null, Local("The YouTube tools are not installed yet. Type /descast deps."));
+
+            var args = new List<string>
+            {
+                "--dump-single-json",
+                "--no-playlist",
+                "-f", wantVideo ? VideoSelector : AudioSelector,
+            };
+            AppendCommonArgs(args);
+            args.Add(url);
+
+            var (code, stdout, stderr) = await RunAsync(exe, args, ResolveBudget, token).ConfigureAwait(false);
+            if (code == -2) return (null, null, Local("That video took too long to open. Try again."));
+            if (code != 0) return (null, null, Interpret(stdout + "\n" + stderr));
+
+            try
+            {
+                var root = JObject.Parse(FirstJsonObject(stdout));
+                var node = root;
+                if (root["entries"] is JArray entries)
+                {
+                    var firstNode = entries.OfType<JObject>().FirstOrDefault();
+                    if (firstNode is null)
+                        return (null, null, Gone("That link held nothing playable."));
+                    node = firstNode;
+                }
+
+                var item = ItemFrom(node, fallbackPageUrl: url);
+                var stream = ParseStream(node, wantVideo);
+                if (item.Id.Length == 0 && stream.VideoUrl is null && stream.AudioUrl is null)
+                    return (null, null, Gone("That link held nothing playable."));
+
+                RememberItem(item);
+                return (item, stream, null);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                return (null, null, new ResolveFailure
+                {
+                    Message = "That video resolved to something unplayable.",
+                    IsLocal = false,
+                });
+            }
+        }
+        finally
+        {
+            InFlightResolves.TryRemove(key, out _);
+        }
+    }
+
     private const string VideoSelector =
         "bestvideo[height<=?1080][vcodec^=avc1]+bestaudio[ext=m4a]/"
         + "bestvideo[height<=?1080]+bestaudio/best[height<=?1080]/best";
@@ -210,6 +392,13 @@ internal sealed class MediaResolver
 
         var runtime = deps.JsRuntimeArgument;
         if (!string.IsNullOrEmpty(runtime)) { args.Add("--js-runtimes"); args.Add(runtime); }
+
+        if (deps.FfmpegPath is { Length: > 0 } ffmpegPath
+            && Path.GetDirectoryName(ffmpegPath) is { Length: > 0 } ffmpegDir)
+        {
+            args.Add("--ffmpeg-location");
+            args.Add(ffmpegDir);
+        }
 
         args.Add("--no-cookies");
 
@@ -236,6 +425,7 @@ internal sealed class MediaResolver
         using var budgeted = CancellationTokenSource.CreateLinkedTokenSource(token);
         budgeted.CancelAfter(budget);
 
+        await YtDlpGate.WaitAsync(token).ConfigureAwait(false);
         try
         {
             using var proc = Process.Start(psi);
@@ -270,6 +460,10 @@ internal sealed class MediaResolver
         catch (Exception ex)
         {
             return (-1, string.Empty, ex.Message);
+        }
+        finally
+        {
+            YtDlpGate.Release();
         }
     }
 
@@ -322,6 +516,7 @@ internal sealed class MediaResolver
         if (entries is null)
         {
             var single = ItemFrom(root);
+            RememberItem(single);
             return new MediaListing
             {
                 Items = new[] { single },
@@ -335,6 +530,7 @@ internal sealed class MediaResolver
 
             var item = ItemFrom(e);
             if (item.Id.Length == 0) continue;
+            RememberItem(item);
             items.Add(item);
         }
 
@@ -359,7 +555,7 @@ internal sealed class MediaResolver
         };
     }
 
-    private static MediaItem ItemFrom(JObject o)
+    private static MediaItem ItemFrom(JObject o, string? fallbackPageUrl = null)
     {
         var id = o.Value<string>("id") ?? string.Empty;
 
@@ -377,7 +573,7 @@ internal sealed class MediaResolver
         {
             Id = id,
             PageUrl = o.Value<string>("webpage_url")
-                      ?? o.Value<string>("url")
+                      ?? (!string.IsNullOrEmpty(fallbackPageUrl) ? fallbackPageUrl : o.Value<string>("url"))
                       ?? (id.Length > 0 ? "https://www.youtube.com/watch?v=" + id : string.Empty),
             Title = o.Value<string>("title") ?? "(untitled)",
             DurationSeconds = shape == MediaShape.Live ? null : seconds,

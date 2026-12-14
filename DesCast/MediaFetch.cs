@@ -115,6 +115,125 @@ internal static class MediaFetch
         public PermanentMediaException(string message) : base(message) { }
     }
 
+    public static string? TryGetCached(string directory, string cacheKey, bool music)
+    {
+        if (string.IsNullOrEmpty(directory) || string.IsNullOrEmpty(cacheKey)) return null;
+
+        if (!music)
+        {
+            var final = Path.Combine(directory, $"{cacheKey}.{Container}");
+            return IsCached(final) ? final : null;
+        }
+
+        var preferred = Path.Combine(directory, $"{cacheKey}.m4a");
+        if (IsCached(preferred)) return preferred;
+
+        try
+        {
+            if (!Directory.Exists(directory)) return null;
+
+            foreach (var file in Directory.EnumerateFiles(directory, $"{cacheKey}.*"))
+            {
+                var name = Path.GetFileName(file);
+                if (name.Contains(".part.", StringComparison.OrdinalIgnoreCase)) continue;
+                if (name.EndsWith(IncompleteSuffix, StringComparison.OrdinalIgnoreCase)) continue;
+                if (name.EndsWith($".{Container}", StringComparison.OrdinalIgnoreCase)) continue;
+                if (IsCached(file)) return file;
+            }
+        }
+        catch { }
+
+        return null;
+    }
+
+    public static bool IsInFlight(string cacheKey, bool music)
+        => !string.IsNullOrEmpty(cacheKey) && InFlight.ContainsKey(music ? cacheKey + ".audio" : cacheKey);
+
+    public static async Task<int?> ProbeLocalDurationSecondsAsync(
+        string? ffmpegPath, string localFile, CancellationToken cancel)
+    {
+        if (string.IsNullOrEmpty(ffmpegPath) || !File.Exists(ffmpegPath) || !File.Exists(localFile))
+            return null;
+
+        var psi = new ProcessStartInfo(ffmpegPath)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            WorkingDirectory = Path.GetDirectoryName(ffmpegPath) ?? string.Empty,
+        };
+        psi.ArgumentList.Add("-hide_banner");
+        psi.ArgumentList.Add("-i");
+        psi.ArgumentList.Add(localFile);
+
+        using var budgeted = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        budgeted.CancelAfter(TimeSpan.FromSeconds(5));
+
+        try
+        {
+            using var proc = Process.Start(psi);
+            if (proc is null) return null;
+
+            var stdout = proc.StandardOutput.ReadToEndAsync();
+            var stderr = proc.StandardError.ReadToEndAsync();
+
+            try
+            {
+                await proc.WaitForExitAsync(budgeted.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+                return null;
+            }
+
+            _ = await stdout.ConfigureAwait(false);
+            var err = await stderr.ConfigureAwait(false);
+            var idx = err.IndexOf("Duration: ", StringComparison.OrdinalIgnoreCase);
+            if (idx < 0) return null;
+
+            var rest = err.AsSpan(idx + 10);
+            var comma = rest.IndexOf(',');
+            if (comma <= 0) return null;
+
+            var raw = rest[..comma].Trim();
+            if (raw.Equals("N/A", StringComparison.OrdinalIgnoreCase)) return null;
+
+            var firstColon = raw.IndexOf(':');
+            var secondColon = firstColon >= 0 ? raw[(firstColon + 1)..].IndexOf(':') : -1;
+            if (firstColon > 0 && secondColon > 0)
+            {
+                var hSpan = raw[..firstColon];
+                var mSpan = raw.Slice(firstColon + 1, secondColon);
+                var sSpan = raw[(firstColon + 1 + secondColon + 1)..];
+                if (int.TryParse(hSpan, System.Globalization.NumberStyles.Integer,
+                                 System.Globalization.CultureInfo.InvariantCulture, out var h)
+                    && int.TryParse(mSpan, System.Globalization.NumberStyles.Integer,
+                                    System.Globalization.CultureInfo.InvariantCulture, out var m)
+                    && double.TryParse(sSpan, System.Globalization.NumberStyles.Float,
+                                       System.Globalization.CultureInfo.InvariantCulture, out var s))
+                {
+                    var total = h * 3600.0 + m * 60.0 + s;
+                    var rounded = (int)Math.Round(total);
+                    return rounded > 0 ? rounded : null;
+                }
+            }
+
+            if (TimeSpan.TryParse(raw, System.Globalization.CultureInfo.InvariantCulture, out var ts))
+            {
+                var rounded = (int)Math.Round(ts.TotalSeconds);
+                return rounded > 0 ? rounded : null;
+            }
+
+            return null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public static Task<string?> EnsureAsync(
         string ffmpegPath, string directory, string cacheKey,
         string videoUrl, string? audioUrl, IReadOnlyDictionary<string, string>? headers,
