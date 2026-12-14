@@ -212,17 +212,39 @@ public sealed class RoomService
         return null;
     }
 
-    public ServerRoom? EditableSharedRoomFor(string houseId)
+    public bool HasOwnedRoomFor(string houseId)
     {
-        if (string.IsNullOrEmpty(houseId)) return null;
+        if (string.IsNullOrEmpty(houseId)) return false;
         var held = rooms;
         for (var i = 0; i < held.Count; i++)
         {
             var r = held[i];
-            if (r.HouseId == houseId && !r.Mine && r.CanEdit && !cfg.IsPaused(r.Id))
-                return r;
+            if (r.HouseId == houseId && r.Mine) return true;
         }
-        return null;
+        return false;
+    }
+
+    public ServerRoom? EditableRoomFor(string houseId)
+    {
+        if (string.IsNullOrEmpty(houseId)) return null;
+        var held = rooms;
+        ServerRoom? ownedPaused = null;
+        ServerRoom? editable = null;
+        for (var i = 0; i < held.Count; i++)
+        {
+            var r = held[i];
+            if (r.HouseId != houseId) continue;
+            if (r.Mine)
+            {
+                if (!cfg.IsPaused(r.Id)) return r;
+                ownedPaused ??= r;
+            }
+            else if (r.CanEdit && !cfg.IsPaused(r.Id))
+            {
+                editable ??= r;
+            }
+        }
+        return ownedPaused ?? editable;
     }
 
     public IReadOnlyList<ChamberSummary>? ChambersFor(string estateRoomId)
@@ -251,12 +273,13 @@ public sealed class RoomService
         => Encoding.UTF8.GetByteCount(JsonConvert.SerializeObject(screen, Formatting.None));
 
     public void Publish(string houseId, string name, RoomVisibility visibility,
-                        IReadOnlyList<ManifestScreen> screens)
+                        IReadOnlyList<ManifestScreen> screens, Action<bool>? onDone = null)
     {
         var label = CleanName(name);
         if (label.Length == 0)
         {
             Fail("Give the room a name first — the server will not take an unnamed one.");
+            onDone?.Invoke(false);
             return;
         }
 
@@ -264,17 +287,19 @@ public sealed class RoomService
         {
 
             Fail("That house could not be identified, so there is nowhere to publish to.");
+            onDone?.Invoke(false);
             return;
         }
 
         if (WhyUnpublishable(screens) is { } problem)
         {
             Fail(problem);
+            onDone?.Invoke(false);
             return;
         }
 
         var existing = MyRoomIdFor(houseId);
-        Start(() => PublishAsync(houseId, label, visibility, screens, existing));
+        Start(() => PublishAsync(houseId, label, visibility, screens, existing, onDone));
     }
 
     public void Replace(ServerRoom room, string? name = null, RoomVisibility? visibility = null,
@@ -317,19 +342,19 @@ public sealed class RoomService
     }
 
     public void SaveScreens(ServerRoom room, IReadOnlyList<ManifestScreen> screens,
-                            Action<bool, bool>? onDone = null)
+                            Action<bool, bool, int>? onDone = null)
     {
         if (!room.Mine && !room.CanEdit)
         {
             Fail("You do not have edit access on this room.");
-            onDone?.Invoke(false, false);
+            onDone?.Invoke(false, false, 0);
             return;
         }
 
         if (WhyUnpublishable(screens) is { } problem)
         {
             Fail(problem);
-            onDone?.Invoke(false, false);
+            onDone?.Invoke(false, false, 0);
             return;
         }
 
@@ -425,13 +450,15 @@ public sealed class RoomService
     }
 
     private async Task PublishAsync(string houseId, string name, RoomVisibility visibility,
-                                    IReadOnlyList<ManifestScreen> screens, string? existingId)
+                                    IReadOnlyList<ManifestScreen> screens, string? existingId,
+                                    Action<bool>? onDone = null)
     {
         var url = Normalise(cfg.RelayUrl);
         var token = cfg.RelayToken;
         if (url.Length == 0 || token.Length == 0)
         {
             Fail("There is no server address or identity yet, so there is nowhere to publish.");
+            onDone?.Invoke(false);
             return;
         }
 
@@ -462,6 +489,7 @@ public sealed class RoomService
                 Refuse(url, token, status, answer,
                        replacing ? "Could not update your room" : "Could not make your room");
                 if (status == HttpStatusCode.Conflict) RefreshNow();
+                onDone?.Invoke(false);
                 return;
             }
 
@@ -474,17 +502,19 @@ public sealed class RoomService
             idChanges.Enqueue(new IdChange(IdAction.Store, houseId, id));
 
             Message = replacing
-                ? $"\"{name}\" updated — {screens.Count} screen{(screens.Count == 1 ? "" : "s")}."
-                : $"\"{name}\" published — {screens.Count} screen{(screens.Count == 1 ? "" : "s")}.";
+                ? $"\"{name}\" updated — {screens.Count} device{(screens.Count == 1 ? "" : "s")}."
+                : $"\"{name}\" published — {screens.Count} device{(screens.Count == 1 ? "" : "s")}.";
             LastError = null;
             Progress = null;
 
             RefreshNow();
+            onDone?.Invoke(true);
         }
         catch (Exception ex)
         {
             Fail($"Could not publish: {Plainly(ex)}");
             Plugin.Log.Warning($"[rooms] publish failed: {ex.GetType().Name}");
+            onDone?.Invoke(false);
         }
     }
 
@@ -545,14 +575,14 @@ public sealed class RoomService
 
     private async Task SaveScreensAsync(string roomId, string roomName, int expectedRevision,
                                         IReadOnlyList<ManifestScreen> screens,
-                                        Action<bool, bool>? onDone)
+                                        Action<bool, bool, int>? onDone)
     {
         var url = Normalise(cfg.RelayUrl);
         var token = cfg.RelayToken;
         if (url.Length == 0 || token.Length == 0)
         {
             Fail("There is no server address or identity yet.");
-            onDone?.Invoke(false, false);
+            onDone?.Invoke(false, false, 0);
             return;
         }
 
@@ -578,31 +608,39 @@ public sealed class RoomService
                     LastError = "Another editor updated this room — refreshed to the latest version.";
                     Progress = null;
                     RefreshNow();
-                    onDone?.Invoke(false, true);
+                    onDone?.Invoke(false, true, 0);
                     return;
                 }
-                Refuse(url, token, status, answer, "Could not save screens");
-                onDone?.Invoke(false, false);
+                Refuse(url, token, status, answer, "Could not save devices");
+                onDone?.Invoke(false, false, 0);
                 return;
             }
 
             if (status != HttpStatusCode.OK)
             {
-                Refuse(url, token, status, answer, "Could not save screens");
-                onDone?.Invoke(false, false);
+                Refuse(url, token, status, answer, "Could not save devices");
+                onDone?.Invoke(false, false, 0);
                 return;
             }
 
-            Message = $"Saved {Ui.Count(screens.Count, "screen")} to \"{roomName}\".";
+            var savedRevision = expectedRevision + 1;
+            try
+            {
+                if ((JObject.Parse(answer)["room"] as JObject)?.Value<int?>("revision") is { } rev)
+                    savedRevision = rev;
+            }
+            catch { }
+
+            Message = $"Saved {Ui.Count(screens.Count, "device")} to \"{roomName}\".";
             LastError = null;
             Progress = null;
             RefreshNow();
-            onDone?.Invoke(true, false);
+            onDone?.Invoke(true, false, savedRevision);
         }
         catch (Exception ex)
         {
-            Fail($"Could not save screens: {Plainly(ex)}");
-            onDone?.Invoke(false, false);
+            Fail($"Could not save devices: {Plainly(ex)}");
+            onDone?.Invoke(false, false, 0);
         }
     }
 

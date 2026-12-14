@@ -30,7 +30,10 @@ public sealed class ManifestScreen
     [JsonProperty("width")] public float Width { get; set; } = 3f;
     [JsonProperty("height")] public float Height { get; set; } = 1.6875f;
 
-    [JsonProperty("fit")] public bool Fit { get; set; } = true;
+    [JsonProperty("fit")] public bool Fit { get; set; } = false;
+
+    [JsonProperty("smartSize", NullValueHandling = NullValueHandling.Ignore)]
+    public bool? SmartSize { get; set; }
 
     [JsonProperty("opacity")] public float Opacity { get; set; } = 1f;
 
@@ -45,7 +48,7 @@ public sealed class ManifestScreen
 
     [JsonProperty("tint")] public float[]? Tint { get; set; }
 
-    [JsonProperty("fitting")] public string Fitting { get; set; } = "fill";
+    [JsonProperty("fitting")] public string Fitting { get; set; } = "letterbox";
 
     [JsonProperty("dwell")] public float Dwell { get; set; } = 15f;
 
@@ -95,6 +98,30 @@ public sealed class ManifestScreen
     [JsonProperty("lightFade", NullValueHandling = NullValueHandling.Ignore)]
     public float? LightFade { get; set; }
 
+    [JsonProperty("lightShape", NullValueHandling = NullValueHandling.Ignore)]
+    public string? LightShape { get; set; }
+
+    [JsonProperty("lightAngle", NullValueHandling = NullValueHandling.Ignore)]
+    public float? LightAngle { get; set; }
+
+    [JsonProperty("lightSoftness", NullValueHandling = NullValueHandling.Ignore)]
+    public float? LightSoftness { get; set; }
+
+    [JsonProperty("lightWidth", NullValueHandling = NullValueHandling.Ignore)]
+    public float? LightWidth { get; set; }
+
+    [JsonProperty("lightHeight", NullValueHandling = NullValueHandling.Ignore)]
+    public float? LightHeight { get; set; }
+
+    [JsonProperty("lightFalloff", NullValueHandling = NullValueHandling.Ignore)]
+    public float? LightFalloff { get; set; }
+
+    [JsonProperty("lightSpecular", NullValueHandling = NullValueHandling.Ignore)]
+    public bool? LightSpecular { get; set; }
+
+    [JsonProperty("lightShadows", NullValueHandling = NullValueHandling.Ignore)]
+    public bool? LightShadows { get; set; }
+
     [JsonProperty("idleMode", NullValueHandling = NullValueHandling.Ignore)]
     public string? IdleMode { get; set; }
 
@@ -118,6 +145,7 @@ public sealed class ManifestScreen
             "video" => ScreenPlacement.EmitterKind.Video,
             _ => AllMusicSources(srcs) ? ScreenPlacement.EmitterKind.Music : ScreenPlacement.EmitterKind.Video,
         };
+        var isLegacyVideoFit = parsedKind == ScreenPlacement.EmitterKind.Video && SmartSize is null && Fit;
 
         return new ScreenPlacement
         {
@@ -136,20 +164,34 @@ public sealed class ManifestScreen
             DampenerAggression = DampenerAggression is { } da ? Math.Clamp(da, 0f, 100f) : 50f,
             PriorityGroup = ScreenPlacement.NormaliseChannel(PriorityGroup),
             Priority = Priority ?? 0,
-            AmbientLight = AmbientLight ?? false,
+            AmbientLight = AmbientLight ?? parsedKind == ScreenPlacement.EmitterKind.Video,
             LightColor = LightColor is { Length: >= 3 } lc
                 ? new Vector3(lc[0], lc[1], lc[2])
                 : new Vector3(1.0f, 0.88f, 0.72f),
             LightIntensity = LightIntensity is > 0.01f ? LightIntensity.Value : 1.6f,
             LightRange = LightRange is > 0.5f ? LightRange.Value : 8.0f,
-            LightOffset = LightOffset is > 0.1f ? LightOffset.Value : 1.75f,
+            LightOffset = LightOffset is > 0.05f ? LightOffset.Value : 0.5f,
             LightFadeSeconds = LightFade is > 0.1f ? LightFade.Value : 2.5f,
+            LightShape = LightShape?.ToLowerInvariant() switch
+            {
+                "spot" => ScreenPlacement.HouseLightShape.Spot,
+                "flat" => ScreenPlacement.HouseLightShape.Flat,
+                "point" => ScreenPlacement.HouseLightShape.Point,
+                _ => ScreenPlacement.HouseLightShape.Point,
+            },
+            LightAngle = LightAngle is { } la ? Math.Clamp(la, 5f, 180f) : 75f,
+            LightSoftness = LightSoftness is { } ls ? Math.Clamp(ls, 0f, 180f) : 45f,
+            LightWidth = LightWidth is > 0.1f ? Math.Clamp(LightWidth.Value, 0.2f, 20f) : 3.0f,
+            LightHeight = LightHeight is > 0.1f ? Math.Clamp(LightHeight.Value, 0.2f, 20f) : 3.0f,
+            LightFalloff = LightFalloff is > 0.05f ? Math.Clamp(LightFalloff.Value, 0.2f, 8.0f) : 1.5f,
+            LightSpecular = LightSpecular ?? false,
+            LightShadows = LightShadows ?? false,
             HouseId = houseId,
             Position = new Vector3(At(Pos, 0), At(Pos, 1), At(Pos, 2)),
             RotationDegrees = new Vector3(At(Rot, 0), At(Rot, 1), At(Rot, 2)),
             Width = Width,
             Height = Height,
-            FitToImage = Fit,
+            FitToImage = parsedKind == ScreenPlacement.EmitterKind.Video ? (SmartSize ?? false) : (SmartSize ?? Fit),
             Opacity = Opacity,
             Brightness = Brightness,
             Contrast = Contrast,
@@ -160,12 +202,14 @@ public sealed class ManifestScreen
                 ? new Vector3(ec[0], ec[1], ec[2])
                 : new Vector3(0.10f, 0.10f, 0.11f),
             Tint = Tint is { Length: >= 3 } t ? new Vector3(t[0], t[1], t[2]) : Vector3.One,
-            Fit = Fitting?.ToLowerInvariant() switch
-            {
-                "stretch" => ScreenPlacement.Fitting.Stretch,
-                "letterbox" => ScreenPlacement.Fitting.Letterbox,
-                _ => ScreenPlacement.Fitting.Fill,
-            },
+            Fit = isLegacyVideoFit
+                ? ScreenPlacement.Fitting.Letterbox
+                : Fitting?.ToLowerInvariant() switch
+                {
+                    "stretch" => ScreenPlacement.Fitting.Stretch,
+                    "fill" => ScreenPlacement.Fitting.Fill,
+                    _ => ScreenPlacement.Fitting.Letterbox,
+                },
             DwellSeconds = Dwell,
             Change = Change?.ToLowerInvariant() switch
             {
@@ -208,6 +252,7 @@ public sealed class ManifestScreen
             Width = s.Width,
             Height = s.Height,
             Fit = s.FitToImage,
+            SmartSize = s.FitToImage ? true : null,
             Opacity = s.Opacity,
             Brightness = s.Brightness,
             Contrast = s.Contrast,
@@ -242,6 +287,14 @@ public sealed class ManifestScreen
             LightRange = hasLight ? s.LightRange : null,
             LightOffset = s.Kind == ScreenPlacement.EmitterKind.Video && s.AmbientLight ? s.LightOffset : null,
             LightFade = s.Kind == ScreenPlacement.EmitterKind.HouseLight ? s.LightFadeSeconds : null,
+            LightShape = s.Kind == ScreenPlacement.EmitterKind.HouseLight ? s.LightShape.ToString().ToLowerInvariant() : null,
+            LightAngle = s.Kind == ScreenPlacement.EmitterKind.HouseLight ? s.LightAngle : null,
+            LightSoftness = s.Kind == ScreenPlacement.EmitterKind.HouseLight ? s.LightSoftness : null,
+            LightWidth = s.Kind == ScreenPlacement.EmitterKind.HouseLight ? s.LightWidth : null,
+            LightHeight = s.Kind == ScreenPlacement.EmitterKind.HouseLight ? s.LightHeight : null,
+            LightFalloff = s.Kind == ScreenPlacement.EmitterKind.HouseLight ? s.LightFalloff : null,
+            LightSpecular = s.Kind == ScreenPlacement.EmitterKind.HouseLight && s.LightSpecular ? true : null,
+            LightShadows = s.Kind == ScreenPlacement.EmitterKind.HouseLight && s.LightShadows ? true : null,
             Sources = new List<string>(s.Sources),
         };
     }

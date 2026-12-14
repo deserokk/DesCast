@@ -31,10 +31,6 @@ public sealed class PlacementWindow : Window
     private string confirmDelete = string.Empty;
     private string evictConfirmId = string.Empty;
 
-    private bool sharing;
-    private string shareName = string.Empty;
-    private int shareVisibility;
-
     private static readonly string[] VisibilityLabels =
     {
         "Private",
@@ -47,14 +43,6 @@ public sealed class PlacementWindow : Window
         RoomVisibility.Private,
         RoomVisibility.Public,
         RoomVisibility.Whitelist,
-    };
-
-    private static readonly string[] NameSuggestions =
-    {
-        "My Home",
-        "Private Chambers",
-        "Apartment",
-        "Venue",
     };
 
     public PlacementWindow(Plugin plugin)
@@ -131,7 +119,6 @@ public sealed class PlacementWindow : Window
             else
             {
                 DrawRoomList(here);
-                DrawShare(here);
             }
         }
         ImGui.EndChild();
@@ -289,7 +276,7 @@ public sealed class PlacementWindow : Window
 
         if (inThisHouse == 0 && mineElsewhere == 0)
         {
-            ImGui.TextDisabled("No rooms here — share this house below, or visit a shared room.");
+            ImGui.TextDisabled("No rooms here — open Edit Devices to place and publish devices.");
             return;
         }
 
@@ -632,6 +619,8 @@ public sealed class PlacementWindow : Window
             Ui.ErrorText("Delete this room and its whitelist? This cannot be undone.");
             if (Chrome.NeonButton("Delete Room", Neon.Red, primary: true))
             {
+                if (ulong.TryParse(room.HouseId, out var hid))
+                    plugin.PruneLocalScreensForHouse(hid);
                 rooms.DeleteDeliberately(room.Id);
                 confirmDelete = string.Empty;
                 expanded = string.Empty;
@@ -640,157 +629,6 @@ public sealed class PlacementWindow : Window
             if (Chrome.NeonButton("Keep Room", Neon.Dim))
                 confirmDelete = string.Empty;
         }
-    }
-
-    private void DrawShare(GameView.HouseLocation? here)
-    {
-        if (here is not { } location || !plugin.Game.CanPlaceHere()) return;
-
-        var rooms = plugin.Rooms;
-        var houseId = location.Id.ToString();
-        var existing = rooms.MyRoomIdFor(houseId);
-        var sharedEditable = existing is null ? rooms.EditableSharedRoomFor(houseId) : null;
-        var count = CountScreensIn(location);
-
-        ImGui.Spacing();
-        Chrome.BeginCard();
-
-        if (existing is { } held && rooms.LoadedAt is not null && !Holds(rooms.Rooms, held))
-        {
-            Ui.ErrorText("This house's published room is no longer on the server.");
-            if (Chrome.NeonButton("Reset Room Link", Neon.Accent))
-                rooms.ForgetMyRoomId(houseId);
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Unlinks the missing room so you can publish a new one.");
-        }
-        else if (sharedEditable is not null && count == 0)
-        {
-            ImGui.TextWrapped($"You are an Editor on \"{sharedEditable.Name}\" — use Edit Devices to update it.");
-        }
-        else if (count == 0)
-        {
-            ImGui.TextDisabled("Add a device to publish this room.");
-        }
-        else if (!sharing)
-        {
-            var btnLabel = existing is null
-                ? "Publish Room"
-                : $"Update Room ({Ui.Count(count, "device")})";
-
-            if (Chrome.NeonButton(btnLabel, Neon.Green, primary: true))
-            {
-                sharing = true;
-                shareName = NameOf(existing);
-                shareVisibility = VisibilityOf(existing, rooms);
-            }
-
-            if (rooms.Message is { } said)
-            {
-                ImGui.SameLine();
-                ImGui.TextColored(Neon.Green, said);
-            }
-        }
-        else
-        {
-            var innerW = Chrome.CardInnerWidth;
-            var gap = 6f * Chrome.Scale;
-            var comboW = MathF.Min(120f * Chrome.Scale, innerW * 0.42f);
-            var nameW = MathF.Max(80f, innerW - comboW - gap);
-
-            ImGui.SetNextItemWidth(nameW);
-            var go = ImGui.InputTextWithHint("##sharename", "Room name", ref shareName,
-                RoomService.MaxNameChars, ImGuiInputTextFlags.EnterReturnsTrue);
-
-            ImGui.SameLine(0f, gap);
-            ImGui.SetNextItemWidth(comboW);
-            ImGui.Combo("##sharewho", ref shareVisibility, VisibilityLabels, VisibilityLabels.Length);
-
-            if (shareName.Trim().Length == 0)
-            {
-                ImGui.Spacing();
-                var curX = 0f;
-                for (var i = 0; i < NameSuggestions.Length; i++)
-                {
-                    var suggestion = NameSuggestions[i];
-                    var btnW = ImGui.CalcTextSize(suggestion).X + 24f * Chrome.Scale;
-                    if (i > 0 && curX + btnW <= innerW)
-                        ImGui.SameLine(0f, gap);
-                    else
-                        curX = 0f;
-
-                    if (Chrome.NeonButton(suggestion, Neon.Accent))
-                        shareName = suggestion;
-                    curX += btnW + gap;
-                }
-            }
-
-            ImGui.Spacing();
-            if (Chrome.NeonButton(existing is null ? "Publish" : "Update", Neon.Green,
-                    primary: true, disabled: rooms.Busy))
-                go = true;
-
-            ImGui.SameLine();
-            if (Chrome.NeonButton("Cancel", Neon.Dim))
-            {
-                sharing = false;
-                shareName = string.Empty;
-            }
-
-            var payload = ScreensIn(location);
-            if (RoomService.WhyUnpublishable(payload) is { } problem)
-                Ui.ErrorText(problem);
-
-            if (go && !rooms.Busy)
-            {
-                plugin.Rooms.Publish(houseId, shareName, VisibilityValues[shareVisibility], payload);
-                sharing = false;
-            }
-        }
-
-        Chrome.EndCard();
-    }
-
-    private int CountScreensIn(GameView.HouseLocation location)
-    {
-        var n = 0;
-        foreach (var s in plugin.Config.Screens)
-            if (location.Matches(s)) n++;
-        return n;
-    }
-
-    private List<ManifestScreen> ScreensIn(GameView.HouseLocation location)
-    {
-        var screens = new List<ManifestScreen>();
-        foreach (var s in plugin.Config.Screens)
-            if (location.Matches(s)) screens.Add(ManifestScreen.From(s, string.Empty));
-        return screens;
-    }
-
-    private static bool Holds(IReadOnlyList<ServerRoom> rooms, string id)
-    {
-        foreach (var room in rooms)
-            if (room.Id == id) return true;
-        return false;
-    }
-
-    private string NameOf(string? roomId)
-    {
-        if (roomId is null) return string.Empty;
-        foreach (var room in plugin.Rooms.Rooms)
-            if (room.Id == roomId) return room.Name;
-        return string.Empty;
-    }
-
-    private static int VisibilityOf(string? roomId, RoomService rooms)
-    {
-        if (roomId is null) return 0;
-        foreach (var room in rooms.Rooms)
-        {
-            if (room.Id != roomId) continue;
-            var at = Array.IndexOf(VisibilityValues, room.Visibility);
-            return at < 0 ? 0 : at;
-        }
-        return 0;
     }
 
     private void DrawFooter(

@@ -11,6 +11,7 @@ using Dalamud.Interface.Windowing;
 using Dalamud.IoC;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
+using RenderLightShape = FFXIVClientStructs.FFXIV.Client.Graphics.Render.LightShape;
 
 namespace DesCast;
 
@@ -530,12 +531,15 @@ public sealed class Plugin : IDalamudPlugin
     private void FillScreensHere(GameView.HouseLocation location, List<ScreenPlacement> into, bool poweredOnly = false)
     {
         into.Clear();
-        var own = Config.Screens;
-        for (var i = 0; i < own.Count; i++)
+        if (!Rooms.HasOwnedRoomFor(location.Id.ToString()))
         {
-            var s = own[i];
-            if (s.Enabled && (!poweredOnly || s.Powered) && location.Matches(s))
-                into.Add(s);
+            var own = Config.Screens;
+            for (var i = 0; i < own.Count; i++)
+            {
+                var s = own[i];
+                if (s.Enabled && (!poweredOnly || s.Powered) && location.Matches(s))
+                    into.Add(s);
+            }
         }
 
         var shared = Rooms.Screens;
@@ -561,11 +565,14 @@ public sealed class Plugin : IDalamudPlugin
     internal int DeviceCountHere(GameView.HouseLocation location)
     {
         var count = 0;
-        var own = Config.Screens;
-        for (var i = 0; i < own.Count; i++)
+        if (!Rooms.HasOwnedRoomFor(location.Id.ToString()))
         {
-            var s = own[i];
-            if (s.Enabled && location.Matches(s)) count++;
+            var own = Config.Screens;
+            for (var i = 0; i < own.Count; i++)
+            {
+                var s = own[i];
+                if (s.Enabled && location.Matches(s)) count++;
+            }
         }
 
         var shared = Rooms.Screens;
@@ -590,9 +597,12 @@ public sealed class Plugin : IDalamudPlugin
 
     private bool AnyScreensHere(GameView.HouseLocation location)
     {
-        var own = Config.Screens;
-        for (var i = 0; i < own.Count; i++)
-            if (own[i].Enabled && location.Matches(own[i])) return true;
+        if (!Rooms.HasOwnedRoomFor(location.Id.ToString()))
+        {
+            var own = Config.Screens;
+            for (var i = 0; i < own.Count; i++)
+                if (own[i].Enabled && location.Matches(own[i])) return true;
+        }
         var shared = Rooms.Screens;
         for (var i = 0; i < shared.Count; i++)
             if (shared[i].Enabled && location.Matches(shared[i])) return true;
@@ -607,10 +617,25 @@ public sealed class Plugin : IDalamudPlugin
 
     private IEnumerable<ScreenPlacement> ScreensHere(GameView.HouseLocation location)
     {
-        foreach (var s in Config.Screens)
-            if (s.Enabled && location.Matches(s)) yield return s;
+        if (!Rooms.HasOwnedRoomFor(location.Id.ToString()))
+        {
+            foreach (var s in Config.Screens)
+                if (s.Enabled && location.Matches(s)) yield return s;
+        }
         foreach (var s in Rooms.Screens)
             if (s.Enabled && location.Matches(s)) yield return s;
+        if (buildWindow.ActiveSharedDraftHouseId == location.Id)
+        {
+            foreach (var s in buildWindow.ActiveSharedDraftScreens)
+                if (s.Enabled && location.Matches(s)) yield return s;
+        }
+    }
+
+    internal void PruneLocalScreensForHouse(ulong houseId)
+    {
+        if (houseId == 0) return;
+        var removed = Config.Screens.RemoveAll(s => s.HouseId == houseId);
+        if (removed > 0) Config.Save();
     }
 
     private IEnumerable<ScreenPlacement> PoweredScreensHere(GameView.HouseLocation location)
@@ -1275,15 +1300,24 @@ public sealed class Plugin : IDalamudPlugin
                         }
                     }
 
+                    var rot = Quaternion.CreateFromRotationMatrix(s.RotationMatrix);
                     var level = s.Powered && hasRgb ? Math.Clamp(s.LastFade, 0f, 1f) : 0f;
                     lightRequestsStaging.Add(new WorldLightManager.LightRequest(
                         "amb:" + VolumeControl.KeyFor(s),
+                        RenderLightShape.SpotLight,
                         s.Position + s.Normal * s.LightOffset,
+                        rot,
+                        Vector3.One,
                         rgb,
                         IsAmbientBounce: true,
                         BaseIntensity: s.LightIntensity,
                         TargetLevel: level,
                         Range: s.LightRange,
+                        SpotAngleDegrees: 140f,
+                        AngularFalloffDegrees: 80f,
+                        FalloffFactor: 1.5f,
+                        Specular: false,
+                        CastShadows: false,
                         FadeUpSeconds: 0.25f,
                         FadeDownSeconds: 0.25f));
                 }
@@ -1327,15 +1361,33 @@ public sealed class Plugin : IDalamudPlugin
                     }
 
                     s.LightDimmed = linkedPlaying;
+                    var shape = s.LightShape switch
+                    {
+                        ScreenPlacement.HouseLightShape.Flat => RenderLightShape.FlatLight,
+                        ScreenPlacement.HouseLightShape.Point => RenderLightShape.PointLight,
+                        _ => RenderLightShape.SpotLight,
+                    };
+                    var rot = Quaternion.CreateFromRotationMatrix(s.RotationMatrix);
+                    var scale = s.LightShape == ScreenPlacement.HouseLightShape.Flat
+                        ? new Vector3(Math.Clamp(s.LightWidth, 0.2f, 20f), Math.Clamp(s.LightHeight, 0.2f, 20f), 1f)
+                        : Vector3.One;
                     var targetLevel = (!s.Powered || linkedPlaying) ? 0f : 1f;
                     lightRequestsStaging.Add(new WorldLightManager.LightRequest(
                         "hl:" + VolumeControl.KeyFor(s),
+                        shape,
                         s.Position,
+                        rot,
+                        scale,
                         s.LightColor,
                         IsAmbientBounce: false,
                         BaseIntensity: s.LightIntensity,
                         TargetLevel: targetLevel,
                         Range: s.LightRange,
+                        SpotAngleDegrees: s.LightAngle,
+                        AngularFalloffDegrees: s.LightSoftness,
+                        FalloffFactor: s.LightFalloff,
+                        Specular: s.LightSpecular,
+                        CastShadows: s.LightShadows,
                         FadeUpSeconds: s.LightFadeSeconds,
                         FadeDownSeconds: MathF.Min(1.5f, s.LightFadeSeconds)));
                 }
@@ -1485,12 +1537,17 @@ public sealed class Plugin : IDalamudPlugin
         foreach (var s in ScreensHere(location))
         {
             if (s.Kind != ScreenPlacement.EmitterKind.HouseLight) continue;
+            var lightVec = new Vector4(s.LightColor.X, s.LightColor.Y, s.LightColor.Z, s.LightDimmed ? 0.45f : 0.95f);
+            if (s.LightShape is ScreenPlacement.HouseLightShape.Spot or ScreenPlacement.HouseLightShape.Flat)
+            {
+                var beamCol = UI.Neon.U((s.Powered ? lightVec : UI.Neon.Dim) with { W = s.Powered ? 0.45f : 0.22f });
+                DrawLightBeamGuide(dl, s, beamCol, scale);
+            }
             if (!GameGui.WorldToScreen(s.Position, out var pt)) continue;
 
             var ch = ScreenPlacement.NormaliseChannel(s.Channel);
             var chTag = ch.Length > 0 ? ch : "Main";
             var label = $"{s.Name} [{chTag}]";
-            var lightVec = new Vector4(s.LightColor.X, s.LightColor.Y, s.LightColor.Z, s.LightDimmed ? 0.45f : 0.95f);
             var borderCol = UI.Neon.U(s.Powered ? lightVec : UI.Neon.Dim);
 
             Vector2 iconSize;
@@ -1517,6 +1574,74 @@ public sealed class Plugin : IDalamudPlugin
             using (Fonts.Label.Push())
                 dl.AddText(new Vector2(min.X + padX + iconSize.X + gap, min.Y + (pillH - textSize.Y) * 0.5f),
                            UI.Neon.U(s.Powered && !s.LightDimmed ? UI.Neon.Body : UI.Neon.Dim), label);
+        }
+    }
+
+    private void DrawLightBeamGuide(ImDrawListPtr dl, ScreenPlacement s, uint col, float scale)
+    {
+        var rot = s.RotationMatrix;
+        var fwd = Vector3.Transform(Vector3.UnitZ, rot);
+        var ux = Vector3.Transform(Vector3.UnitX, rot);
+        var uy = Vector3.Transform(Vector3.UnitY, rot);
+        var len = MathF.Min(Math.Clamp(s.LightRange, 0.5f, 30f), 3.5f);
+        var thick = MathF.Max(1.2f, 1.35f * scale);
+
+        if (GameGui.WorldToScreen(s.Position, out var p0)
+            && GameGui.WorldToScreen(s.Position + fwd * len, out var p1))
+        {
+            dl.AddLine(p0, p1, col, thick);
+        }
+
+        if (s.LightShape == ScreenPlacement.HouseLightShape.Spot)
+        {
+            var halfRad = Math.Clamp(s.LightAngle, 5f, 160f) * 0.5f * (MathF.PI / 180f);
+            var r = MathF.Min(len * MathF.Tan(halfRad), 6f);
+            var ringCenter = s.Position + fwd * len;
+            const int segs = 12;
+            Span<Vector2> rim = stackalloc Vector2[segs];
+            Span<bool> ok = stackalloc bool[segs];
+            for (var i = 0; i < segs; i++)
+            {
+                var a = i * (2f * MathF.PI / segs);
+                var pt3 = ringCenter + ux * (MathF.Cos(a) * r) + uy * (MathF.Sin(a) * r);
+                ok[i] = GameGui.WorldToScreen(pt3, out rim[i]);
+            }
+            for (var i = 0; i < segs; i++)
+            {
+                var j = (i + 1) % segs;
+                if (ok[i] && ok[j]) dl.AddLine(rim[i], rim[j], col, thick);
+            }
+            if (GameGui.WorldToScreen(s.Position, out var apex))
+            {
+                for (var i = 0; i < segs; i += 3)
+                    if (ok[i]) dl.AddLine(apex, rim[i], col, thick);
+            }
+        }
+        else if (s.LightShape == ScreenPlacement.HouseLightShape.Flat)
+        {
+            var hw = Math.Clamp(s.LightWidth, 0.2f, 20f) * 0.5f;
+            var hh = Math.Clamp(s.LightHeight, 0.2f, 20f) * 0.5f;
+            Span<Vector3> baseC = stackalloc Vector3[4];
+            baseC[0] = s.Position - ux * hw - uy * hh;
+            baseC[1] = s.Position + ux * hw - uy * hh;
+            baseC[2] = s.Position + ux * hw + uy * hh;
+            baseC[3] = s.Position - ux * hw + uy * hh;
+
+            Span<Vector2> baseS = stackalloc Vector2[4];
+            Span<bool> baseOk = stackalloc bool[4];
+            Span<Vector2> farS = stackalloc Vector2[4];
+            Span<bool> farOk = stackalloc bool[4];
+            for (var i = 0; i < 4; i++)
+            {
+                baseOk[i] = GameGui.WorldToScreen(baseC[i], out baseS[i]);
+                farOk[i] = GameGui.WorldToScreen(baseC[i] + fwd * len, out farS[i]);
+            }
+            for (var i = 0; i < 4; i++)
+            {
+                var j = (i + 1) % 4;
+                if (baseOk[i] && baseOk[j]) dl.AddLine(baseS[i], baseS[j], col, thick);
+                if (baseOk[i] && farOk[i]) dl.AddLine(baseS[i], farS[i], col, thick);
+            }
         }
     }
 
@@ -1819,10 +1944,8 @@ public sealed class Plugin : IDalamudPlugin
                 }
             }
 
-            var panelAspect = isVideo
-                ? s.Width / MathF.Max(s.Height, 0.0001f)
-                : s.WidthFor(imageAspect) / MathF.Max(s.HeightFor(imageAspect), 0.0001f);
-            var effectiveFit = isVideo && s.FitToImage ? ScreenPlacement.Fitting.Letterbox : s.Fit;
+            var panelAspect = s.WidthFor(imageAspect) / MathF.Max(s.HeightFor(imageAspect), 0.0001f);
+            var effectiveFit = s.FitToImage ? ScreenPlacement.Fitting.Letterbox : s.Fit;
             var (uvScale, clipOutside) = FitUv(effectiveFit, panelAspect, imageAspect);
 
             var next = SlideAt(slides, s, now, 1);
@@ -1834,8 +1957,8 @@ public sealed class Plugin : IDalamudPlugin
             var progress = s.ChangeProgressAt(now, slides.Count);
             var (nextUv, _) = FitUv(effectiveFit, panelAspect, nextAspect);
 
-            var axisX = isVideo ? s.AxisX : s.AxisXFor(imageAspect);
-            var axisY = isVideo ? s.AxisY : s.AxisYFor(imageAspect);
+            var axisX = s.AxisXFor(imageAspect);
+            var axisY = s.AxisYFor(imageAspect);
 
             var fade = 1f;
             if (csDriven && activeCast is not null)
@@ -2746,14 +2869,26 @@ public sealed class Plugin : IDalamudPlugin
         return null;
     }
 
+    private List<ScreenPlacement> CommandCandidates(GameView.HouseLocation? location)
+    {
+        var list = new List<ScreenPlacement>();
+        if (location is { } loc)
+        {
+            foreach (var s in DevicesHere(loc)) list.Add(s);
+        }
+        else
+        {
+            list.AddRange(Config.Screens);
+        }
+        return list;
+    }
+
     internal ScreenPlacement? TargetHere(
         out GameView.HouseLocation? location, out int screensHere)
     {
         location = Game.GetLocation();
 
-        var mine = new List<ScreenPlacement>();
-        foreach (var s in Config.Screens)
-            if (location is null || location.Value.Matches(s)) mine.Add(s);
+        var mine = CommandCandidates(location);
 
         screensHere = mine.Count;
         return ResolveTarget(buildWindow.SelectedScreen, mine, location, quiet: true);
@@ -2763,9 +2898,7 @@ public sealed class Plugin : IDalamudPlugin
     {
         var location = Game.GetLocation();
 
-        var mine = new List<ScreenPlacement>();
-        foreach (var s in Config.Screens)
-            if (location is null || location.Value.Matches(s)) mine.Add(s);
+        var mine = CommandCandidates(location);
 
         if (ResolveTarget(buildWindow.SelectedScreen, mine, location) is not { } screen) return;
 
@@ -2870,10 +3003,9 @@ public sealed class Plugin : IDalamudPlugin
             return false;
         }
 
-        var mine = 0;
-        ScreenPlacement? only = null;
-        foreach (var s in Config.Screens)
-            if (location.Value.Matches(s)) { mine++; only = s; }
+        var candidates = CommandCandidates(location.Value);
+        var mine = candidates.Count;
+        ScreenPlacement? only = mine == 1 ? candidates[0] : null;
 
         target = buildWindow.SelectedScreen;
         if (target is not null && !location.Value.Matches(target)) target = null;
@@ -2901,7 +3033,7 @@ public sealed class Plugin : IDalamudPlugin
         if (RelayRoomForHere.Length == 0)
         {
             Chat.Print("DesCast: nobody can join this room yet. Share it first — "
-                       + "/descast opens the room list, and the share block is at the bottom.");
+                       + "/descast build lets you publish this room.");
             return false;
         }
 

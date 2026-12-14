@@ -29,6 +29,27 @@ public sealed class BuildWindow : Window
     private bool draftConflict;
     private int saveSucceededFlag;
     private int saveConflictFlag;
+    private int savedRevisionValue;
+    private long publishedHouseFlag;
+
+    private bool publishingRoom;
+    private string publishName = string.Empty;
+    private int publishVisibility;
+
+    private static readonly string[] PublishVisibilityLabels = { "Private", "Public", "Whitelist" };
+    private static readonly RoomVisibility[] PublishVisibilityValues =
+    {
+        RoomVisibility.Private,
+        RoomVisibility.Public,
+        RoomVisibility.Whitelist,
+    };
+    private static readonly string[] PublishNameSuggestions =
+    {
+        "My Home",
+        "Private Chambers",
+        "Apartment",
+        "Venue",
+    };
 
     internal bool Minimized { get; set; }
 
@@ -59,6 +80,7 @@ public sealed class BuildWindow : Window
 
     private static readonly string[] PriorityLabels = { "Low", "Normal", "High", "Top" };
     private static readonly string[] IdleModeLabels = { "No Source", "Bouncing DVD" };
+    private static readonly string[] LightShapeLabels = { "Spot (Cone)", "Flat (Area Beam)", "Point (Sphere)" };
     private readonly List<string> boostPresetScratch = new();
 
     private static readonly (string Label, string Value)[] ChannelPresets =
@@ -150,34 +172,41 @@ public sealed class BuildWindow : Window
         var location = plugin.Game.GetLocation();
         var canPlace = location is not null && plugin.Game.CanPlaceHere();
 
+        var prunedHid = (ulong)Interlocked.Exchange(ref publishedHouseFlag, 0);
+        if (prunedHid != 0)
+            plugin.PruneLocalScreensForHouse(prunedHid);
+
+        var editableRoom = location is { } syncLoc && canPlace
+            ? plugin.Rooms.EditableRoomFor(syncLoc.Id.ToString())
+            : null;
+
         if (Interlocked.Exchange(ref saveSucceededFlag, 0) != 0)
         {
             draftDirty = false;
             draftConflict = false;
-            if (plugin.Rooms.FindRoom(draftRoomId) is { } updatedRoom)
-                draftBaseRevision = Math.Max(draftBaseRevision, updatedRoom.Revision);
+            var returnedRev = Volatile.Read(ref savedRevisionValue);
+            var latestRev = plugin.Rooms.FindRoom(draftRoomId)?.Revision ?? 0;
+            draftBaseRevision = Math.Max(draftBaseRevision, Math.Max(returnedRev, latestRev));
+            if (editableRoom is { Mine: true } && draftRoomId == editableRoom.Id)
+                plugin.PruneLocalScreensForHouse(draftHouseId);
         }
         if (Interlocked.Exchange(ref saveConflictFlag, 0) != 0)
             draftConflict = true;
 
-        var sharedRoom = location is { } syncLoc && canPlace
-            ? plugin.Rooms.EditableSharedRoomFor(syncLoc.Id.ToString())
-            : null;
-
-        if (location is { } activeLoc && sharedRoom is not null)
+        if (location is { } activeLoc && editableRoom is not null)
         {
-            if (draftRoomId != sharedRoom.Id || draftHouseId != activeLoc.Id)
-                LoadSharedDraft(sharedRoom, activeLoc.Id);
-            else if (sharedRoom.Revision != draftBaseRevision)
+            if (draftRoomId != editableRoom.Id || draftHouseId != activeLoc.Id)
+                LoadSharedDraft(editableRoom, activeLoc.Id);
+            else if (editableRoom.Revision != draftBaseRevision)
             {
                 if (!draftDirty)
-                    LoadSharedDraft(sharedRoom, activeLoc.Id);
+                    LoadSharedDraft(editableRoom, activeLoc.Id);
                 else
                     draftConflict = true;
             }
             plugin.Rooms.SuppressedRoomId = draftRoomId;
         }
-        else if (!draftDirty || sharedRoom is null)
+        else if (!draftDirty || editableRoom is null)
         {
             ClearSharedDraft();
         }
@@ -199,7 +228,7 @@ public sealed class BuildWindow : Window
             }
         }
 
-        DrawHeaderActions(actionsRightX, location, canPlace, mineCount, sharedRoom);
+        DrawHeaderActions(actionsRightX, location, canPlace, mineCount, editableRoom);
 
         var pad = Chrome.Pad;
         ImGui.SetCursorPos(new Vector2(pad, bodyTopY));
@@ -217,7 +246,7 @@ public sealed class BuildWindow : Window
             }
             else
             {
-                DrawBody(cfg, loc, canPlace, mineCount, sharedRoom);
+                DrawBody(cfg, loc, canPlace, mineCount, editableRoom);
             }
         }
         ImGui.EndChild();
@@ -225,7 +254,7 @@ public sealed class BuildWindow : Window
 
     private void DrawHeaderActions(
         float closeLocalX, GameView.HouseLocation? location, bool canPlace, int mineCount,
-        ServerRoom? sharedRoom)
+        ServerRoom? editableRoom)
     {
         var scale = Chrome.Scale;
         var headerH = Chrome.HeaderHeight;
@@ -243,15 +272,15 @@ public sealed class BuildWindow : Window
         var exportX = addX - gap - btnBox;
         var exportY = MathF.Round((headerH - btnBox) * 0.5f);
 
-        var hasExportable = mineCount > 0 || (sharedRoom is not null && draftScreens.Count > 0);
+        var hasExportable = editableRoom is not null ? draftScreens.Count > 0 : mineCount > 0;
         ImGui.SetCursorPos(new Vector2(exportX, exportY));
         if (Chrome.IconPill("##export", FontAwesomeIcon.Copy, btnBox, Neon.Accent,
                             disabled: !hasExportable, subtle: true)
             && location is { } exportLoc)
         {
-            var sourceList = mineCount > 0
-                ? plugin.Config.Screens.FindAll(s => exportLoc.Matches(s))
-                : new List<ScreenPlacement>(draftScreens);
+            var sourceList = editableRoom is not null
+                ? new List<ScreenPlacement>(draftScreens)
+                : plugin.Config.Screens.FindAll(s => exportLoc.Matches(s));
             ImGui.SetClipboardText(plugin.ExportManifest(sourceList, plugin.DescribeLocation(exportLoc)));
             copiedAt = DateTimeOffset.UtcNow;
         }
@@ -260,13 +289,13 @@ public sealed class BuildWindow : Window
 
         ImGui.SetCursorPos(new Vector2(addX, addY));
         if (Chrome.NeonButton(addLabel, Neon.Green, primary: true, disabled: !canPlace))
-            PlaceInFrontOfPlayer(location, addToShared: sharedRoom is not null && (editingShared || mineCount == 0));
+            PlaceInFrontOfPlayer(location, addToShared: editableRoom is not null);
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip(canPlace ? "Place a new device in front of you" : "No build permission here");
     }
 
     private void DrawBody(
-        Configuration cfg, GameView.HouseLocation loc, bool canPlace, int mineCount, ServerRoom? sharedRoom)
+        Configuration cfg, GameView.HouseLocation loc, bool canPlace, int mineCount, ServerRoom? editableRoom)
     {
         ImGui.TextColored(Neon.Dim, plugin.DescribeLocation(loc));
         if (DateTimeOffset.UtcNow - copiedAt < TimeSpan.FromSeconds(2))
@@ -276,22 +305,29 @@ public sealed class BuildWindow : Window
         }
         ImGui.Spacing();
 
-        if (sharedRoom is not null && draftRoomId == sharedRoom.Id)
+        if (editableRoom is not null && draftRoomId == editableRoom.Id)
         {
             Chrome.BeginCard();
-            Chrome.SectionLabel($"Shared Room: {sharedRoom.Name} (Editor)");
+            var roleLabel = editableRoom.Mine ? "Owner" : "Editor";
+            Chrome.SectionLabel($"{editableRoom.Name} ({roleLabel})");
+
+            if (cfg.IsPaused(editableRoom.Id))
+            {
+                ImGui.TextColored(Neon.Dim, "Room is paused in DesCast — devices hidden locally.");
+                ImGui.Spacing();
+            }
 
             if (draftConflict)
             {
-                Ui.ErrorText("Updated by another editor — reload latest or save to overwrite.");
+                Ui.ErrorText("Updated by another editor — reload latest or update to overwrite.");
                 if (Chrome.NeonButton("Reload Latest", Neon.Amber))
-                    LoadSharedDraft(sharedRoom, loc.Id);
+                    LoadSharedDraft(editableRoom, loc.Id);
                 ImGui.Spacing();
             }
 
             if (draftScreens.Count == 0)
             {
-                ImGui.TextColored(Neon.Dim, "No devices in this shared room.");
+                ImGui.TextColored(Neon.Dim, "No devices in this room.");
             }
             else
             {
@@ -313,23 +349,34 @@ public sealed class BuildWindow : Window
 
             ImGui.Spacing();
             var busy = plugin.Rooms.Busy;
-            if (Chrome.NeonButton("Save to Room", Neon.Green, primary: true, disabled: !draftDirty || busy))
+            if (Chrome.NeonButton("Update", Neon.Green, primary: true, disabled: !draftDirty || busy))
             {
                 var payload = new List<ManifestScreen>(draftScreens.Count);
                 for (var i = 0; i < draftScreens.Count; i++)
                     payload.Add(ManifestScreen.From(draftScreens[i], string.Empty));
-                plugin.Rooms.SaveScreens(sharedRoom, payload, (ok, conflict) =>
+                plugin.Rooms.SaveScreens(editableRoom, payload, (ok, conflict, newRev) =>
                 {
-                    if (ok) Interlocked.Exchange(ref saveSucceededFlag, 1);
-                    else if (conflict) Interlocked.Exchange(ref saveConflictFlag, 1);
+                    if (ok)
+                    {
+                        Volatile.Write(ref savedRevisionValue, newRev);
+                        Interlocked.Exchange(ref saveSucceededFlag, 1);
+                    }
+                    else if (conflict)
+                    {
+                        Interlocked.Exchange(ref saveConflictFlag, 1);
+                    }
                 });
             }
             if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-                ImGui.SetTooltip(draftDirty ? "Save changes directly to this shared room" : "No unsaved changes");
+                ImGui.SetTooltip(draftDirty ? "Push changes to this room" : "No unsaved changes");
 
             ImGui.SameLine();
             if (Chrome.NeonButton("Discard", Neon.Dim, disabled: !draftDirty || busy))
-                LoadSharedDraft(sharedRoom, loc.Id);
+                LoadSharedDraft(editableRoom, loc.Id);
+            if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                ImGui.SetTooltip(draftDirty ? "Discard unsaved changes and reload from room" : "No unsaved changes");
+
+            DrawReadOnlyOthers(loc, "Other shared (read-only):");
 
             if (plugin.Rooms.LastError is { } roomErr)
             {
@@ -344,8 +391,7 @@ public sealed class BuildWindow : Window
 
             Chrome.EndCard();
         }
-
-        if (mineCount > 0 || sharedRoom is null)
+        else
         {
             Chrome.BeginCard();
             Chrome.SectionLabel("Devices");
@@ -372,21 +418,12 @@ public sealed class BuildWindow : Window
             if (!anyLocal)
                 ImGui.TextColored(Neon.Dim, "No local devices in this room.");
 
-            var shared = 0;
-            foreach (var sh in plugin.Rooms.Screens)
-            {
-                if (!loc.Matches(sh)) continue;
-                if (shared++ == 0)
-                {
-                    ImGui.Spacing();
-                    ImGui.TextColored(Neon.Dim, "Shared (read-only):");
-                }
-                ImGui.TextColored(Neon.Dim, $"  {sh.Name}  ({Ui.Count(sh.Sources.Count, "image")})");
-            }
-            if (shared > 0 && ImGui.IsItemHovered())
-                ImGui.SetTooltip("Published by the room owner.");
+            DrawReadOnlyOthers(loc, "Shared (read-only):");
 
             Chrome.EndCard();
+
+            if (canPlace)
+                DrawPublishCard(loc, mineCount);
         }
 
         if (SelectedScreen is { } targetScreen && loc.Matches(targetScreen))
@@ -403,6 +440,162 @@ public sealed class BuildWindow : Window
             if (!canPlace)
                 ImGui.EndDisabled();
         }
+    }
+
+    private void DrawReadOnlyOthers(GameView.HouseLocation loc, string heading)
+    {
+        var shared = 0;
+        foreach (var sh in plugin.Rooms.Screens)
+        {
+            if (!loc.Matches(sh)) continue;
+            if (shared++ == 0)
+            {
+                ImGui.Spacing();
+                ImGui.TextColored(Neon.Dim, heading);
+            }
+            ImGui.TextColored(Neon.Dim, $"  {sh.Name}");
+        }
+        if (shared > 0 && ImGui.IsItemHovered())
+            ImGui.SetTooltip("Published by another room owner.");
+    }
+
+    private void DrawPublishCard(GameView.HouseLocation loc, int mineCount)
+    {
+        var rooms = plugin.Rooms;
+        var houseId = loc.Id.ToString();
+        var existing = rooms.MyRoomIdFor(houseId);
+
+        Chrome.BeginCard();
+        Chrome.SectionLabel("Publish Room");
+
+        if (existing is { } held && rooms.LoadedAt is not null && !HoldsRoom(rooms.Rooms, held))
+        {
+            Ui.ErrorText("This house's published room is no longer on the server.");
+            if (Chrome.NeonButton("Reset Room Link", Neon.Accent))
+                rooms.ForgetMyRoomId(houseId);
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Unlinks the missing room so you can publish a new one.");
+        }
+        else if (mineCount == 0)
+        {
+            ImGui.TextDisabled("Add a device to publish this room.");
+        }
+        else if (!publishingRoom)
+        {
+            if (Chrome.NeonButton("Publish Room", Neon.Green, primary: true))
+            {
+                publishingRoom = true;
+                publishName = RoomNameOf(existing);
+                publishVisibility = RoomVisibilityOf(existing, rooms);
+            }
+
+            if (rooms.LastError is { } err)
+            {
+                ImGui.Spacing();
+                Ui.ErrorText(err);
+            }
+            else if (rooms.Message is { } said)
+            {
+                ImGui.SameLine();
+                ImGui.TextColored(Neon.Green, said);
+            }
+        }
+        else
+        {
+            var innerW = Chrome.CardInnerWidth;
+            var gap = 6f * Chrome.Scale;
+            var comboW = MathF.Min(120f * Chrome.Scale, innerW * 0.42f);
+            var nameW = MathF.Max(80f, innerW - comboW - gap);
+
+            ImGui.SetNextItemWidth(nameW);
+            var go = ImGui.InputTextWithHint("##sharename", "Room name", ref publishName,
+                RoomService.MaxNameChars, ImGuiInputTextFlags.EnterReturnsTrue);
+
+            ImGui.SameLine(0f, gap);
+            ImGui.SetNextItemWidth(comboW);
+            ImGui.Combo("##sharewho", ref publishVisibility, PublishVisibilityLabels, PublishVisibilityLabels.Length);
+
+            if (publishName.Trim().Length == 0)
+            {
+                ImGui.Spacing();
+                var curX = 0f;
+                for (var i = 0; i < PublishNameSuggestions.Length; i++)
+                {
+                    var suggestion = PublishNameSuggestions[i];
+                    var btnW = ImGui.CalcTextSize(suggestion).X + 24f * Chrome.Scale;
+                    if (i > 0 && curX + btnW <= innerW)
+                        ImGui.SameLine(0f, gap);
+                    else
+                        curX = 0f;
+
+                    if (Chrome.NeonButton(suggestion, Neon.Accent))
+                        publishName = suggestion;
+                    curX += btnW + gap;
+                }
+            }
+
+            ImGui.Spacing();
+            if (Chrome.NeonButton("Publish", Neon.Green, primary: true, disabled: rooms.Busy))
+                go = true;
+
+            ImGui.SameLine();
+            if (Chrome.NeonButton("Cancel##pub_cancel", Neon.Dim))
+            {
+                publishingRoom = false;
+                publishName = string.Empty;
+            }
+
+            var payload = LocalScreensPayload(loc);
+            if (RoomService.WhyUnpublishable(payload) is { } problem)
+                Ui.ErrorText(problem);
+
+            if (go && !rooms.Busy)
+            {
+                var targetHouseId = loc.Id;
+                plugin.Rooms.Publish(houseId, publishName, PublishVisibilityValues[publishVisibility], payload, ok =>
+                {
+                    if (ok) Interlocked.Exchange(ref publishedHouseFlag, (long)targetHouseId);
+                });
+                publishingRoom = false;
+            }
+        }
+
+        Chrome.EndCard();
+    }
+
+    private List<ManifestScreen> LocalScreensPayload(GameView.HouseLocation location)
+    {
+        var screens = new List<ManifestScreen>();
+        foreach (var s in plugin.Config.Screens)
+            if (location.Matches(s)) screens.Add(ManifestScreen.From(s, string.Empty));
+        return screens;
+    }
+
+    private static bool HoldsRoom(IReadOnlyList<ServerRoom> rooms, string id)
+    {
+        foreach (var room in rooms)
+            if (room.Id == id) return true;
+        return false;
+    }
+
+    private string RoomNameOf(string? roomId)
+    {
+        if (roomId is null) return string.Empty;
+        foreach (var room in plugin.Rooms.Rooms)
+            if (room.Id == roomId) return room.Name;
+        return string.Empty;
+    }
+
+    private static int RoomVisibilityOf(string? roomId, RoomService rooms)
+    {
+        if (roomId is null) return 0;
+        foreach (var room in rooms.Rooms)
+        {
+            if (room.Id != roomId) continue;
+            var at = Array.IndexOf(PublishVisibilityValues, room.Visibility);
+            return at < 0 ? 0 : at;
+        }
+        return 0;
     }
 
     private void DrawEditor(ScreenPlacement s, Configuration cfg, bool isSharedDraft)
@@ -442,6 +635,24 @@ public sealed class BuildWindow : Window
             {
                 if (MathF.Abs(s.LightRange - 8.0f) < 0.01f) s.LightRange = 10.0f;
                 if (MathF.Abs(s.LightIntensity - 1.6f) < 0.01f) s.LightIntensity = 1.8f;
+                s.LightShape = ScreenPlacement.HouseLightShape.Spot;
+                s.LightAngle = 75f;
+                s.LightSoftness = 45f;
+                s.LightFalloff = 1.5f;
+                s.LightSpecular = false;
+                s.LightShadows = false;
+                s.RotationDegrees = new Vector3(90f, s.RotationDegrees.Y, 0f);
+            }
+            else if (nextKind == ScreenPlacement.EmitterKind.Video && s.Kind != ScreenPlacement.EmitterKind.Video)
+            {
+                s.FitToImage = false;
+                s.Fit = ScreenPlacement.Fitting.Letterbox;
+                s.AmbientLight = true;
+            }
+            else if (nextKind == ScreenPlacement.EmitterKind.Info && s.Kind != ScreenPlacement.EmitterKind.Info)
+            {
+                s.FitToImage = false;
+                s.Fit = ScreenPlacement.Fitting.Letterbox;
             }
             s.Kind = nextKind;
             dirty = true;
@@ -753,15 +964,6 @@ public sealed class BuildWindow : Window
                 dirty = true;
             }
 
-            var fit = s.FitToImage;
-            var fitRowY = ImGui.GetCursorPosY();
-            if (Chrome.Toggle("##fit", ref fit)) { s.FitToImage = fit; dirty = true; }
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Fit panel proportions to the image within its width and height bounds");
-            ImGui.SameLine(0f, 6f * scale);
-            ImGui.SetCursorPosY(fitRowY + textOffsetY);
-            ImGui.TextUnformatted("Auto Aspect");
-
             if (s.FitToImage)
             {
                 ImGui.TextColored(Neon.Dim, $"{plugin.HeightOf(s):0.00} m  ({s.DescribeAspect(plugin.AspectOf(s))})");
@@ -777,7 +979,7 @@ public sealed class BuildWindow : Window
                 }
 
                 ImGui.SetNextItemWidth(controlW);
-                if (ImGui.BeginCombo("Aspect Preset", s.DescribeAspect(plugin.AspectOf(s))))
+                if (ImGui.BeginCombo("Auto Aspect", s.DescribeAspect(0f)))
                 {
                     foreach (var (shapeName, pw, ph) in ScreenPlacement.AspectPresets)
                     {
@@ -787,6 +989,8 @@ public sealed class BuildWindow : Window
                     }
                     ImGui.EndCombo();
                 }
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Automatically size this screen to a common display aspect ratio.");
 
                 var fitting = (int)s.Fit;
                 ImGui.SetNextItemWidth(controlW);
@@ -795,7 +999,20 @@ public sealed class BuildWindow : Window
                     s.Fit = (ScreenPlacement.Fitting)fitting;
                     dirty = true;
                 }
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("How mismatched media fits inside this fixed screen (Letterbox adds black bars).");
             }
+
+            var smartSize = s.FitToImage;
+            var smartRowY = ImGui.GetCursorPosY();
+            if (Chrome.Toggle("##smartsize", ref smartSize)) { s.FitToImage = smartSize; dirty = true; }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("This will change sizes based on what is being displayed.");
+            ImGui.SameLine(0f, 6f * scale);
+            ImGui.SetCursorPosY(smartRowY + textOffsetY);
+            ImGui.TextUnformatted("Smart Size");
+            if (s.FitToImage)
+                ImGui.TextColored(Neon.Amber, "This will change sizes based on what is being displayed.");
         }
 
         Chrome.EndCard();
@@ -915,6 +1132,86 @@ public sealed class BuildWindow : Window
             Chrome.BeginCard();
             Chrome.SectionLabel("House Light");
 
+            var shapeIdx = (int)s.LightShape;
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.Combo("Type##hl_shape", ref shapeIdx, LightShapeLabels, LightShapeLabels.Length))
+            {
+                s.LightShape = (ScreenPlacement.HouseLightShape)shapeIdx;
+                dirty = true;
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Spot casts a focused cone, Flat projects a rectangular beam, Point emits in all directions");
+
+            if (s.LightShape != ScreenPlacement.HouseLightShape.Point)
+            {
+                if (Chrome.NeonButton("Point Down##hl_down", Neon.Accent))
+                {
+                    s.RotationDegrees = new Vector3(90f, s.RotationDegrees.Y, 0f);
+                    dirty = true;
+                }
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Aim straight down (ceiling light)");
+
+                ImGui.SameLine(0f, 6f * scale);
+                if (Chrome.NeonButton("Aim at Me##hl_aim", Neon.Accent))
+                {
+                    var player = Plugin.Objects.LocalPlayer;
+                    if (player is not null)
+                    {
+                        s.AimToward(player.Position + new Vector3(0f, 1.0f, 0f));
+                        dirty = true;
+                    }
+                }
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Aim beam directly at your character's current position");
+                ImGui.Spacing();
+            }
+
+            if (s.LightShape == ScreenPlacement.HouseLightShape.Spot)
+            {
+                var lAng = s.LightAngle;
+                ImGui.SetNextItemWidth(controlW);
+                if (ImGui.SliderFloat("Cone Angle##hl_ang", ref lAng, 5f, 180f, "%.0f deg"))
+                {
+                    s.LightAngle = Math.Clamp(lAng, 5f, 180f);
+                    dirty = true;
+                }
+
+                var lSoft = s.LightSoftness;
+                ImGui.SetNextItemWidth(controlW);
+                if (ImGui.SliderFloat("Edge Softness##hl_soft", ref lSoft, 0f, 180f, "%.0f deg"))
+                {
+                    s.LightSoftness = Math.Clamp(lSoft, 0f, 180f);
+                    dirty = true;
+                }
+            }
+            else if (s.LightShape == ScreenPlacement.HouseLightShape.Flat)
+            {
+                var lWid = s.LightWidth;
+                ImGui.SetNextItemWidth(controlW);
+                if (ImGui.SliderFloat("Beam Width (m)##hl_bw", ref lWid, 0.2f, 20f, "%.2f"))
+                {
+                    s.LightWidth = Math.Clamp(lWid, 0.2f, 20f);
+                    dirty = true;
+                }
+
+                var lHgt = s.LightHeight;
+                ImGui.SetNextItemWidth(controlW);
+                if (ImGui.SliderFloat("Beam Length (m)##hl_bh", ref lHgt, 0.2f, 20f, "%.2f"))
+                {
+                    s.LightHeight = Math.Clamp(lHgt, 0.2f, 20f);
+                    dirty = true;
+                }
+
+                var lSoft = s.LightSoftness;
+                ImGui.SetNextItemWidth(controlW);
+                if (ImGui.SliderFloat("Edge Softness##hl_soft", ref lSoft, 0f, 180f, "%.0f deg"))
+                {
+                    s.LightSoftness = Math.Clamp(lSoft, 0f, 180f);
+                    dirty = true;
+                }
+            }
+
             var lCol = s.LightColor;
             ImGui.SetNextItemWidth(controlW);
             if (ImGui.ColorEdit3("Color##hlcol", ref lCol))
@@ -933,11 +1230,21 @@ public sealed class BuildWindow : Window
 
             var lRng = s.LightRange;
             ImGui.SetNextItemWidth(controlW);
-            if (ImGui.SliderFloat("Radius (m)##hl_rng", ref lRng, 1.5f, 30.0f, "%.1f"))
+            if (ImGui.SliderFloat("Range (m)##hl_rng", ref lRng, 1.5f, 30.0f, "%.1f"))
             {
                 s.LightRange = lRng;
                 dirty = true;
             }
+
+            var lFall = s.LightFalloff;
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.SliderFloat("Falloff##hl_fall", ref lFall, 0.2f, 8.0f, "%.2f"))
+            {
+                s.LightFalloff = Math.Clamp(lFall, 0.2f, 8.0f);
+                dirty = true;
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Higher falloff cuts light off closer to the fixture so it does not bleed through distant walls");
 
             var lFade = s.LightFadeSeconds;
             ImGui.SetNextItemWidth(controlW);
@@ -947,6 +1254,26 @@ public sealed class BuildWindow : Window
                 dirty = true;
             }
 
+            var specY = ImGui.GetCursorPosY();
+            var lSpec = s.LightSpecular;
+            if (Chrome.Toggle("##hl_spec", ref lSpec)) { s.LightSpecular = lSpec; dirty = true; }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Enable glossy specular highlights / floor glare");
+            ImGui.SameLine(0f, 6f * scale);
+            ImGui.SetCursorPosY(specY + textOffsetY);
+            ImGui.TextUnformatted("Reflections / Glare");
+
+            ImGui.SameLine(0f, 16f * scale);
+            ImGui.SetCursorPosY(specY);
+            var lShad = s.LightShadows;
+            if (Chrome.Toggle("##hl_shad", ref lShad)) { s.LightShadows = lShad; dirty = true; }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Experimental native FFXIV dynamic shadow casting");
+            ImGui.SameLine(0f, 6f * scale);
+            ImGui.SetCursorPosY(specY + textOffsetY);
+            ImGui.TextUnformatted("Cast Shadows");
+
+            ImGui.Spacing();
             var statusText = !s.Powered ? "Off"
                 : s.LightDimmed ? "Dimmed (channel playing)"
                 : "Lit (standby)";
@@ -1111,7 +1438,7 @@ public sealed class BuildWindow : Window
 
                 var ambOff = s.LightOffset;
                 ImGui.SetNextItemWidth(controlW);
-                if (ImGui.SliderFloat("Front Offset (m)##amb_off", ref ambOff, 0.5f, 4.0f, "%.2f"))
+                if (ImGui.SliderFloat("Front Offset (m)##amb_off", ref ambOff, 0.1f, 4.0f, "%.2f"))
                 {
                     s.LightOffset = ambOff;
                     dirty = true;
@@ -1311,6 +1638,9 @@ public sealed class BuildWindow : Window
             Name = $"Device {count + 1}",
             Position = player.Position + forward * 2.0f + new Vector3(0f, 1.3f, 0f),
             HouseId = location.Value.Id,
+            FitToImage = false,
+            Fit = ScreenPlacement.Fitting.Letterbox,
+            AmbientLight = true,
         };
         screen.FaceToward(player.Position);
 

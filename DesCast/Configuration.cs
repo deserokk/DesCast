@@ -84,6 +84,12 @@ public class Configuration : IPluginConfiguration
     [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
     public List<SavedCollection> SavedQueues { get; set; } = new();
 
+    [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
+    public List<SavedMedia> FavoriteMusic { get; set; } = new();
+
+    [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
+    public List<SavedCollection> SavedPlaylists { get; set; } = new();
+
     [NonSerialized] private IDalamudPluginInterface? pluginInterface;
 
     public void Initialise(IDalamudPluginInterface pi)

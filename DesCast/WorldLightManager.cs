@@ -15,18 +15,27 @@ internal sealed unsafe class WorldLightManager : IDisposable
 
     internal readonly record struct LightRequest(
         string Key,
+        LightShape Shape,
         Vector3 Position,
+        Quaternion Rotation,
+        Vector3 Scale,
         Vector3 RawColor,
         bool IsAmbientBounce,
         float BaseIntensity,
         float TargetLevel,
         float Range,
+        float SpotAngleDegrees,
+        float AngularFalloffDegrees,
+        float FalloffFactor,
+        bool Specular,
+        bool CastShadows,
         float FadeUpSeconds,
         float FadeDownSeconds);
 
     private sealed class ManagedLight
     {
         public SceneLight* Native;
+        public LightShape Shape;
         public Vector3 SmoothColor;
         public float SmoothIntensity;
         public float Level;
@@ -81,27 +90,43 @@ internal sealed unsafe class WorldLightManager : IDisposable
             for (var i = 0; i < requests.Count; i++)
             {
                 var req = requests[i];
-                if (!lights.TryGetValue(req.Key, out var ml))
+                if (lights.TryGetValue(req.Key, out var existing) && existing.Shape != req.Shape)
                 {
-                    if (lights.Count >= MaxLights) continue;
+                    DestroyNative(existing.Native);
+                    existing.Native = null;
+                }
 
-                    var native = SceneLight.Create(LightShape.PointLight, "DesCastLight", null);
-                    if (native == null || native->RenderLight == null) continue;
+                if (!lights.TryGetValue(req.Key, out var ml) || ml.Native == null)
+                {
+                    if (ml is null && lights.Count >= MaxLights) continue;
+
+                    var native = SceneLight.Create(req.Shape, "DesCastLight", null);
+                    if (native == null || native->RenderLight == null)
+                    {
+                        lights.Remove(req.Key);
+                        continue;
+                    }
 
                     world->AddChild((SceneObject*)native);
                     native->OnAddedToWorld();
-                    native->Scale = Vector3.One;
-                    native->Rotation = Quaternion.Identity;
+                    native->Scale = req.Scale;
+                    native->Rotation = req.Rotation;
 
                     var rlInit = native->RenderLight;
-                    rlInit->LightShape = LightShape.PointLight;
-                    rlInit->LightFlags = LightFlags.SpecularHighlights;
+                    rlInit->LightShape = req.Shape;
                     rlInit->FalloffType = LightFalloffType.Quadratic;
-                    rlInit->FalloffFactor = 1.0f;
                     rlInit->MaxRange = RenderLight.UnlimitedMaxRange;
 
-                    ml = new ManagedLight { Native = native };
-                    lights[req.Key] = ml;
+                    if (ml is null)
+                    {
+                        ml = new ManagedLight { Native = native, Shape = req.Shape };
+                        lights[req.Key] = ml;
+                    }
+                    else
+                    {
+                        ml.Native = native;
+                        ml.Shape = req.Shape;
+                    }
                 }
 
                 ml.SeenThisFrame = true;
@@ -158,18 +183,40 @@ internal sealed unsafe class WorldLightManager : IDisposable
 
                 var visible = ml.SmoothIntensity > 0.005f;
                 nat->Position = req.Position;
+                nat->Rotation = req.Rotation;
+                nat->Scale = req.Scale;
                 nat->IsVisible = visible;
 
                 var rl = nat->RenderLight;
                 if (rl->Transform != null)
+                {
                     rl->Transform->Position = req.Position;
+                    rl->Transform->Rotation = req.Rotation;
+                    rl->Transform->Scale = req.Scale;
+                }
+                rl->LightShape = req.Shape;
                 rl->Color = ml.SmoothColor;
                 rl->Intensity = visible ? ml.SmoothIntensity : 0f;
                 rl->Range = Math.Clamp(req.Range, 0.5f, 40f);
                 rl->MaxRange = RenderLight.UnlimitedMaxRange;
+                rl->FalloffType = LightFalloffType.Quadratic;
+                rl->FalloffFactor = Math.Clamp(req.FalloffFactor, 0.1f, 10f);
+                rl->SpotLightAngleDegrees = Math.Clamp(req.SpotAngleDegrees, 1f, 180f);
+                rl->AngularFalloffDegrees = Math.Clamp(req.AngularFalloffDegrees, 0f, 180f);
+
+                LightFlags flags = 0;
+                if (req.Specular) flags |= LightFlags.SpecularHighlights;
+                if (req.CastShadows) flags |= LightFlags.DynamicShadows | LightFlags.ObjectShadows | LightFlags.CharacterShadows;
+                rl->LightFlags = flags;
+                rl->ShadowPlaneNear = 0.2f;
+                rl->ShadowPlaneFar = rl->Range;
+                rl->CharacterShadowRange = req.CastShadows ? rl->Range : 0f;
 
                 nat->NotifyTransformChanged();
+                nat->UpdateTransforms(false);
                 nat->UpdateCulling();
+                nat->UpdateMaterials();
+                nat->UpdateRender();
             }
 
             staleKeysScratch.Clear();

@@ -26,6 +26,13 @@ public class ScreenPlacement
         DvdBounce = 1,
     }
 
+    public enum HouseLightShape
+    {
+        Spot = 0,
+        Flat = 1,
+        Point = 2,
+    }
+
     public EmitterKind Kind { get; set; } = EmitterKind.Video;
 
     public IdleScreenMode IdleMode { get; set; } = IdleScreenMode.NoSource;
@@ -106,7 +113,7 @@ public class ScreenPlacement
     [NonSerialized] internal float PriorityGain = 1f;
     [NonSerialized] internal bool DampenerContainsEar;
 
-    public bool AmbientLight { get; set; } = false;
+    public bool AmbientLight { get; set; } = true;
 
     public Vector3 LightColor { get; set; } = new(1.0f, 0.88f, 0.72f);
 
@@ -114,14 +121,30 @@ public class ScreenPlacement
 
     public float LightRange { get; set; } = 8.0f;
 
-    public float LightOffset { get; set; } = 1.75f;
+    public HouseLightShape LightShape { get; set; } = HouseLightShape.Spot;
+
+    public float LightAngle { get; set; } = 75f;
+
+    public float LightSoftness { get; set; } = 45f;
+
+    public float LightWidth { get; set; } = 3.0f;
+
+    public float LightHeight { get; set; } = 3.0f;
+
+    public float LightFalloff { get; set; } = 1.5f;
+
+    public bool LightSpecular { get; set; } = false;
+
+    public bool LightShadows { get; set; } = false;
+
+    public float LightOffset { get; set; } = 0.5f;
 
     public float LightFadeSeconds { get; set; } = 2.5f;
 
     [NonSerialized] internal float LastFade = 1f;
     [NonSerialized] internal bool LightDimmed;
 
-    public bool FitToImage { get; set; } = true;
+    public bool FitToImage { get; set; } = false;
 
     public bool Enabled { get; set; } = true;
 
@@ -168,7 +191,7 @@ public class ScreenPlacement
         Letterbox,
     }
 
-    public Fitting Fit { get; set; } = Fitting.Fill;
+    public Fitting Fit { get; set; } = Fitting.Letterbox;
 
     public float Contrast { get; set; } = 1.0f;
 
@@ -301,6 +324,16 @@ public class ScreenPlacement
         if (d.LengthSquared() < 1e-6f) return;
         d = Vector3.Normalize(d);
         RotationDegrees = new Vector3(0f, MathF.Atan2(d.X, d.Z) * 180f / MathF.PI, 0f);
+    }
+
+    public void AimToward(Vector3 target)
+    {
+        var d = target - Position;
+        if (d.LengthSquared() < 1e-6f) return;
+        d = Vector3.Normalize(d);
+        var yaw = MathF.Atan2(d.X, d.Z) * 180f / MathF.PI;
+        var pitch = Math.Clamp(-MathF.Asin(Math.Clamp(d.Y, -1f, 1f)) * 180f / MathF.PI, -90f, 90f);
+        RotationDegrees = new Vector3(pitch, yaw, 0f);
     }
 
     public ScreenPlacement Clone() => (ScreenPlacement)MemberwiseClone();
