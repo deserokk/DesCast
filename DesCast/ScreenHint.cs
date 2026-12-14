@@ -101,7 +101,8 @@ internal static class ScreenHint
     internal static void Tick(
         Configuration cfg, bool uiHidden, bool inLayout, bool canPlace,
         bool buildHidden, bool remoteOpen,
-        Action openRemote, Action openBuild, Action openMain, Action openSettings)
+        Action<ScreenPlacement?> openRemote, Action<ScreenPlacement?> openRadio,
+        Action openBuild, Action openMain, Action openSettings)
     {
         if (!cfg.ScreenHint && !(inLayout && buildHidden))
         {
@@ -135,18 +136,19 @@ internal static class ScreenHint
         if (remoteUp || arranging || recallBuild)
             Draw(cfg, "##descast-pip-remote", radio: false,
                  RemotePip, arranging, recallBuild, canPlace, remoteOpen,
-                 openRemote, openBuild, openMain, openSettings);
+                 openRemote, openRadio, openBuild, openMain, openSettings);
 
         if (noteUp || arranging)
             Draw(cfg, "##descast-pip-note", radio: true,
                  NotePip, arranging, recallBuild: false, canPlace, remoteOpen,
-                 openRemote, openBuild, openMain, openSettings);
+                 openRemote, openRadio, openBuild, openMain, openSettings);
     }
 
     private static void Draw(
         Configuration cfg, string id, bool radio, Pip pip, bool arranging,
         bool recallBuild, bool canPlace, bool remoteOpen,
-        Action openRemote, Action openBuild, Action openMain, Action openSettings)
+        Action<ScreenPlacement?> openRemote, Action<ScreenPlacement?> openRadio,
+        Action openBuild, Action openMain, Action openSettings)
     {
         var device = pip.For;
         var vp = ImGui.GetMainViewport();
@@ -224,7 +226,7 @@ internal static class ScreenHint
                 }
                 else if (recallPrimary)
                 {
-                    ImGui.TextUnformatted("Edit Screens");
+                    ImGui.TextUnformatted("Edit Devices");
                     ImGui.TextDisabled("Click to reopen  ·  Right-click for menus");
                 }
                 else
@@ -249,7 +251,7 @@ internal static class ScreenHint
             {
                 if (!radio)
                 {
-                    if (canPlace && ImGui.MenuItem("Edit Screens")) openBuild();
+                    if (canPlace && ImGui.MenuItem("Edit Devices")) openBuild();
                     if (ImGui.MenuItem("Rooms & Setup")) openMain();
                     if (ImGui.MenuItem("Settings")) openSettings();
                     ImGui.Separator();
@@ -296,7 +298,8 @@ internal static class ScreenHint
         if (pressed)
         {
             if (recallPrimary) openBuild();
-            else openRemote();
+            else if (radio) openRadio(device);
+            else openRemote(device);
         }
     }
 

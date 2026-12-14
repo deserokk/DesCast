@@ -92,6 +92,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly BuildWindow buildWindow;
     private readonly SettingsWindow settingsWindow;
     private readonly RemoteWindow remoteWindow;
+    private readonly RadioWindow radioWindow;
 
     internal bool SettingsWindowOpen
     {
@@ -270,11 +271,16 @@ public sealed class Plugin : IDalamudPlugin
     internal UI.Fonts Fonts { get; }
 
     private readonly Action openRemote;
+    private readonly Action<ScreenPlacement?> openRemoteTarget;
+    private readonly Action<ScreenPlacement?> openRadioTarget;
     private readonly Action openBuild;
     private readonly Action openMain;
     private readonly Action openSettings;
 
     private void OpenRemote() => remoteWindow.IsOpen = true;
+    private void OpenRemoteFor(ScreenPlacement? target) => remoteWindow.OpenFor(target);
+    private void OpenRadioFor(ScreenPlacement? target) => radioWindow.OpenFor(target);
+    internal void OpenQueueFor(ScreenPlacement? target) => remoteWindow.OpenQueueFor(target);
     private void OpenBuild() { buildWindow.IsOpen = true; buildWindow.Minimized = false; }
     private void OpenMain() { placementWindow.IsOpen = true; placementWindow.Minimized = false; }
     private void OpenSettings() { settingsWindow.IsOpen = true; settingsWindow.Minimized = false; }
@@ -282,12 +288,14 @@ public sealed class Plugin : IDalamudPlugin
     public Plugin()
     {
         var loaded = PluginInterface.GetPluginConfig() as Configuration;
-        Config = loaded ?? new Configuration { VolumeCurveVersion = 2 };
+        Config = loaded ?? new Configuration { VolumeCurveVersion = 3 };
         Config.Initialise(PluginInterface);
 
         UiConfig = Config;
 
         openRemote = OpenRemote;
+        openRemoteTarget = OpenRemoteFor;
+        openRadioTarget = OpenRadioFor;
         openBuild = OpenBuild;
         openMain = OpenMain;
         openSettings = OpenSettings;
@@ -333,10 +341,12 @@ public sealed class Plugin : IDalamudPlugin
         buildWindow = new BuildWindow(this);
         settingsWindow = new SettingsWindow(this);
         remoteWindow = new RemoteWindow(this);
+        radioWindow = new RadioWindow(this);
         windows.AddWindow(placementWindow);
         windows.AddWindow(buildWindow);
         windows.AddWindow(settingsWindow);
         windows.AddWindow(remoteWindow);
+        windows.AddWindow(radioWindow);
 
         Commands.AddHandler(CommandName, new CommandInfo(OnCommand)
         {
@@ -681,7 +691,61 @@ public sealed class Plugin : IDalamudPlugin
             && Game.GetLocation() is { } loc && loc.Matches(screen))
             Cast.SetScreenPower(screen.Name, on);
 
+        if (!on && screen.Kind is ScreenPlacement.EmitterKind.Video or ScreenPlacement.EmitterKind.Music)
+        {
+            var ch = ScreenPlacement.NormaliseChannel(screen.Channel);
+            var here = Game.GetLocation();
+            var otherPoweredOnChannel = false;
+            if (here is { } loc2)
+            {
+                foreach (var d in ScreensHere(loc2))
+                {
+                    if (ReferenceEquals(d, screen) || !d.Enabled || !d.Powered) continue;
+                    if (d.Kind is not (ScreenPlacement.EmitterKind.Video or ScreenPlacement.EmitterKind.Music)) continue;
+                    if (string.Equals(ScreenPlacement.NormaliseChannel(d.Channel), ch, StringComparison.Ordinal))
+                    {
+                        otherPoweredOnChannel = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!otherPoweredOnChannel)
+            {
+                var cs = Casts.ForChannel(ch);
+                var castSrc = cs.Current?.Source;
+                cs.StopCast();
+                cs.Queue.Clear();
+                if (castSrc is { Length: > 0 }) DropOrphanedSource(castSrc, screen, here);
+                for (var i = 0; i < screen.Sources.Count; i++)
+                    DropOrphanedSource(screen.Sources[i], screen, here);
+            }
+        }
+
         return true;
+    }
+
+    private void DropOrphanedSource(
+        string rawSrc, ScreenPlacement turnedOff, GameView.HouseLocation? here)
+    {
+        var path = NormalisePath(rawSrc);
+        if (path.Length == 0) return;
+
+        if (here is { } loc)
+        {
+            foreach (var d in ScreensHere(loc))
+            {
+                if (ReferenceEquals(d, turnedOff) || !d.Enabled || !d.Powered) continue;
+                var slides = ExpandSources(d);
+                for (var i = 0; i < slides.Count; i++)
+                {
+                    if (string.Equals(NormalisePath(slides[i]), path, StringComparison.Ordinal))
+                        return;
+                }
+            }
+        }
+
+        DropCastContent(path);
     }
 
     private void ApplySyncedPower(ScreenPlacement s)
@@ -1237,7 +1301,10 @@ public sealed class Plugin : IDalamudPlugin
                         var cs = Casts.ForChannel(linkedCh);
                         if (cs.SourcesForChannel(v.HouseId, v.Name, linkedCh) is not null)
                         {
-                            if (cs.Current is { HeldAtMs: null } && cs.State == CastSync.Phase.Running)
+                            if (cs.Current is { HeldAtMs: null }
+                                && (cs.State is CastSync.Phase.Loading or CastSync.Phase.Waiting or CastSync.Phase.Running
+                                    || (content.TryGetValue(NormalisePath(cs.Current.Source), out var lce)
+                                        && lce.Video is { Running: true, Finished: false, AudioOnly: false })))
                             {
                                 linkedPlaying = true;
                                 break;
@@ -1318,12 +1385,16 @@ public sealed class Plugin : IDalamudPlugin
         var canPlace = Dormancy.Awake && Config.Enabled && ClientState.IsLoggedIn && Game.CanPlaceHere();
         ScreenHint.Tick(
             Config, GameGui.GameUiHidden, wasInLayout, canPlace,
-            !buildWindow.IsOpen || buildWindow.Minimized, remoteWindow.IsOpen,
-            openRemote, openBuild, openMain, openSettings);
+            !buildWindow.IsOpen || buildWindow.Minimized, remoteWindow.IsOpen || radioWindow.IsOpen,
+            openRemoteTarget, openRadioTarget, openBuild, openMain, openSettings);
 
         FrameCost.Mark(FrameCost.Slot.Volume);
 
-        if (!GameGui.GameUiHidden) windows.Draw();
+        if (!GameGui.GameUiHidden)
+        {
+            windows.Draw();
+            remoteWindow.DrawQueueManager();
+        }
         FrameCost.Mark(FrameCost.Slot.Windows);
 
         SweepContent();
@@ -1696,6 +1767,7 @@ public sealed class Plugin : IDalamudPlugin
             CastSync? activeCast = null;
             var csDriven = false;
             var hasReadyVideo = false;
+            var everPlayed = false;
             if (isVideo && s.Kind != ScreenPlacement.EmitterKind.Info)
             {
                 var ch = ScreenPlacement.NormaliseChannel(s.Channel);
@@ -1704,13 +1776,16 @@ public sealed class Plugin : IDalamudPlugin
                 {
                     activeCast = cs;
                     csDriven = true;
-                    hasReadyVideo = content.TryGetValue(NormalisePath(activeSlide), out var ce)
-                                    && ce.Video is { Running: true };
+                    if (content.TryGetValue(NormalisePath(activeSlide), out var ce) && ce.Video is { } cv)
+                    {
+                        hasReadyVideo = cv.Running;
+                        everPlayed = cv.EverPlayed;
+                    }
                 }
             }
 
             var showLoading = PlacementCardHandle() == 0
-                && (isWaiting || (csDriven && activeCast!.State is CastSync.Phase.Loading or CastSync.Phase.Waiting));
+                && (isWaiting || (csDriven && !everPlayed && activeCast!.State is CastSync.Phase.Loading or CastSync.Phase.Waiting));
             if (showLoading)
             {
                 var (loadLabel, loadProgress) = ResolveLoadingStatus(activeSlide, activeCast, csDriven, hasReadyVideo);
@@ -2484,27 +2559,32 @@ public sealed class Plugin : IDalamudPlugin
         return lines;
     }
 
-    private void AimScreenAudio(ScreenPlacement s, List<string> slides)
+    private float ResolveEffectiveUserGain(ScreenPlacement s)
     {
-        if (s.Audio is not { Sampled: true } aim) return;
-
-        var dull = SpatialAudio.DistanceDull(aim.Distance);
-
-        var userGain = VolumeControl.GainFor(s);
+        var uGain = VolumeControl.GainFor(s);
         if (s.Kind == ScreenPlacement.EmitterKind.Music)
         {
             if (s.BoostActive
                 && ScreenPlacement.TryResolveBoostChannel(s.BoostChannel, out var bCh)
                 && primaryVideoByChannel.TryGetValue(bCh, out var bPrimary))
             {
-                userGain = VolumeControl.GainFor(bPrimary);
+                uGain = VolumeControl.GainFor(bPrimary);
             }
             else if (primaryVideoByChannel.TryGetValue(
                          ScreenPlacement.NormaliseChannel(s.Channel), out var sameChPrimary))
             {
-                userGain = VolumeControl.GainFor(sameChPrimary);
+                uGain = VolumeControl.GainFor(sameChPrimary);
             }
         }
+        return uGain;
+    }
+
+    private void AimScreenAudio(ScreenPlacement s, List<string> slides)
+    {
+        if (s.Audio is not { Sampled: true } aim) return;
+
+        var dull = SpatialAudio.DistanceDull(aim.Distance);
+        var userGain = ResolveEffectiveUserGain(s);
         var effectiveGain = aim.Gain * s.PriorityGain;
         var pausePriority = s.PriorityDucked && s.PriorityGain <= 0.005f;
 
@@ -3346,6 +3426,8 @@ public sealed class Plugin : IDalamudPlugin
                         item = listing.Items[0];
                     }
 
+                    var loudnessTask = Loudness.FetchTrimAsync(item.PageUrl, item.Id, LogVideo);
+
                     if (stream is null || needFreshUrl
                         || VideoUrlLooksStale(stream, DateTimeOffset.UtcNow))
                     {
@@ -3508,12 +3590,20 @@ public sealed class Plugin : IDalamudPlugin
                                  + "joined earlier");
                     }
 
+                    if (!loudnessTask.IsCompleted)
+                        await System.Threading.Tasks.Task.WhenAny(
+                            loudnessTask,
+                            System.Threading.Tasks.Task.Delay(500, videoShutdown.Token)).ConfigureAwait(false);
+                    var preTrim = loudnessTask.IsCompletedSuccessfully && loudnessTask.Result is { } pt ? pt : 0f;
+                    var initAudio = await SnapshotInitialAudioAsync(source, preTrim).ConfigureAwait(false);
+
                     var video = new VlcVideo(Game, LogVideo);
                     video.KnownDurationSeconds = item.DurationSeconds ?? 0;
 
                     if (!video.Start(mediaPath, isUrl: streaming, slave, stream.Headers,
-                                     volumePercent: 100,
-                                     audioOnly: music, startAtSeconds: startAt))
+                                     volumePercent: 0,
+                                     audioOnly: music, startAtSeconds: startAt,
+                                     initialAudio: initAudio))
                     {
                         var why = video.Error ?? "VLC would not start";
                         video.Dispose();
@@ -3522,7 +3612,8 @@ public sealed class Plugin : IDalamudPlugin
 
                     current = video;
 
-                    Loudness.Apply(item.PageUrl, item.Id, video, LogVideo);
+                    if (!loudnessTask.IsCompleted)
+                        Loudness.Apply(item.PageUrl, item.Id, video, LogVideo);
 
                     if (!await PublishVideoAsync(source, entry, video).ConfigureAwait(false))
                     {
@@ -3532,6 +3623,12 @@ public sealed class Plugin : IDalamudPlugin
                         await System.Threading.Tasks.Task
                             .Run(() => video.Dispose()).ConfigureAwait(false);
                         return;
+                    }
+
+                    if (slotHeld)
+                    {
+                        System.Threading.Interlocked.Decrement(ref loadsInFlight);
+                        slotHeld = false;
                     }
 
                     Log.Info(music
@@ -3817,6 +3914,69 @@ public sealed class Plugin : IDalamudPlugin
         }).ConfigureAwait(false);
 
         return attached;
+    }
+
+    private async System.Threading.Tasks.Task<VlcVideo.InitialAudio> SnapshotInitialAudioAsync(
+        string source, float trimDb)
+    {
+        var bestGain = 0f;
+        var bestMuffle = 1f;
+        var bestDull = 1f;
+        var bestUserGain = VolumeControl.Gain * VolumeControl.MasterGain;
+        var found = false;
+
+        try
+        {
+            await Framework.RunOnFrameworkThread(() =>
+            {
+                if (Game.GetLocation() is not { } loc) return;
+                foreach (var s in ScreensHere(loc))
+                {
+                    if (!s.Enabled || !s.Powered) continue;
+                    if (s.Kind is ScreenPlacement.EmitterKind.Info
+                            or ScreenPlacement.EmitterKind.Dampener
+                            or ScreenPlacement.EmitterKind.HouseLight) continue;
+                    if (s.Audio is not { Sampled: true } aim) continue;
+
+                    var slides = ExpandSources(s);
+                    var wants = false;
+                    for (var i = 0; i < slides.Count; i++)
+                    {
+                        if (string.Equals(NormalisePath(slides[i]), source, StringComparison.Ordinal))
+                        {
+                            wants = true;
+                            break;
+                        }
+                    }
+                    if (!wants) continue;
+
+                    var effGain = aim.Gain * s.PriorityGain;
+                    var dull = SpatialAudio.DistanceDull(aim.Distance);
+                    var uGain = ResolveEffectiveUserGain(s);
+
+                    if (!found)
+                    {
+                        found = true;
+                        bestGain = effGain;
+                        bestMuffle = aim.Muffle;
+                        bestDull = dull;
+                        bestUserGain = uGain;
+                    }
+                    else
+                    {
+                        if (effGain > bestGain) bestGain = effGain;
+                        if (aim.Muffle < bestMuffle) bestMuffle = aim.Muffle;
+                        if (dull < bestDull) bestDull = dull;
+                        if (uGain > bestUserGain) bestUserGain = uGain;
+                    }
+                }
+            }).ConfigureAwait(false);
+        }
+        catch {  }
+
+        return found
+            ? new VlcVideo.InitialAudio(bestGain, bestMuffle, bestDull, bestUserGain, trimDb, Primed: true)
+            : new VlcVideo.InitialAudio(0f, 0f, 0f, bestUserGain, trimDb, Primed: false);
     }
 
     private async System.Threading.Tasks.Task RetireVideoAsync(ContentEntry entry, VlcVideo video)

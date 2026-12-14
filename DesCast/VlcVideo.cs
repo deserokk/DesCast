@@ -351,7 +351,7 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
 
         var now = PresentedSeconds;
 
-        if (stallFromPosition < 0)
+        if (stallFromPosition < 0 || now < stallFromPosition)
         {
             stallFromPosition = now;
             stallClock.Restart();
@@ -430,9 +430,18 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
               + $" mem={mem}MB ({grown:+#;-#;0}MB since the first beat)";
     }
 
+    public readonly record struct InitialAudio(
+        float Gain,
+        float Muffle,
+        float Dull,
+        float UserGain,
+        float TrimDb,
+        bool Primed);
+
     public bool Start(string mediaPath, bool isUrl, string? audioSlaveUrl,
                       IReadOnlyDictionary<string, string>? headers, int volumePercent,
-                      bool audioOnly = false, double startAtSeconds = 0)
+                      bool audioOnly = false, double startAtSeconds = 0,
+                      InitialAudio? initialAudio = null)
     {
         LibVLC instance;
         lock (SharedLock)
@@ -528,9 +537,35 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
             };
 
             player.Mute = false;
-            player.Volume = Math.Clamp(volumePercent, 0, BaselineVolume);
+            if (initialAudio is { } init)
+            {
+                spatialGain = init.Gain;
+                spatialMuffle = init.Muffle;
+                spatialDull = init.Dull;
+                aimGain = init.Gain;
+                aimMuffle = init.Muffle;
+                aimDull = init.Dull;
+                aimUserGain = init.UserGain;
+                loudnessTrimDb = init.TrimDb;
+                appliedTrimDb = init.TrimDb;
+                spatialAimed = init.Primed;
+                spatialPrimed = init.Primed;
 
-            InstallEqualizer(player);
+                InstallEqualizer(player);
+                var (initVol, initPreampDb, initBoostDb) = ComputeAudioMix(
+                    init.Gain, init.UserGain, init.TrimDb, eqInstalled);
+                if (!init.Primed) initVol = 0;
+                player.Volume = initVol;
+                appliedVolume = initVol;
+                ApplyEqualizer(player, initPreampDb, initBoostDb);
+            }
+            else
+            {
+                var startVol = volumePercent <= 0 ? 0 : Math.Clamp(volumePercent, 0, BaselineVolume);
+                player.Volume = startVol;
+                appliedVolume = startVol;
+                InstallEqualizer(player);
+            }
 
             player.Media = media;
             audioStartedAt = Stopwatch.GetTimestamp();
@@ -889,6 +924,8 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
                     && !System.IO.File.Exists(path + ".incomplete"))
                 {
                     ReopenAt(path, seconds);
+                    stallFromPosition = -1;
+                    stallClock.Restart();
                     return true;
                 }
 
@@ -896,6 +933,8 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
             }
 
             p.Time = targetMs;
+            stallFromPosition = -1;
+            stallClock.Restart();
             return true;
         }
         catch
@@ -1104,45 +1143,16 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
             spatialMuffle = Approach(spatialMuffle, targetMuffle, step);
             spatialDull = Approach(spatialDull, targetDull, step);
 
-            appliedTrimDb = Approach(appliedTrimDb, loudnessTrimDb, step * 20f);
+            appliedTrimDb = !EverPlayed
+                ? loudnessTrimDb
+                : Approach(appliedTrimDb, loudnessTrimDb, step * 20f);
         }
 
         try
         {
 
-            var roomDb = spatialGain <= 1e-5f ? -120f : 20f * MathF.Log10(spatialGain);
-
-            var userGain = aimUserGain;
-            var userDb = userGain <= MuteGain ? -120f : 20f * MathF.Log10(userGain);
-            var totalDb = roomDb + userDb + appliedTrimDb;
-
-            int volume;
-            float preampDb;
-            float extraBoostDb;
-
-            if (userGain <= MuteGain || spatialGain <= 1e-5f || totalDb <= -60f)
-            {
-                volume = 0;
-                preampDb = EqualizerUnityPreampDb;
-                extraBoostDb = 0f;
-            }
-            else if (totalDb <= 0f)
-            {
-                volume = Math.Clamp(
-                    (int)MathF.Round(BaselineVolume * MathF.Pow(10f, totalDb / 60f)),
-                    0, BaselineVolume);
-                preampDb = EqualizerUnityPreampDb;
-                extraBoostDb = 0f;
-            }
-            else
-            {
-                volume = BaselineVolume;
-                preampDb = eqInstalled
-                    ? Math.Clamp(EqualizerUnityPreampDb + totalDb, EqualizerUnityPreampDb, 20f)
-                    : EqualizerUnityPreampDb;
-                var carriedBoost = eqInstalled ? preampDb - EqualizerUnityPreampDb : 0f;
-                extraBoostDb = eqInstalled ? Math.Clamp(totalDb - carriedBoost, 0f, 18f) : 0f;
-            }
+            var (volume, preampDb, extraBoostDb) = ComputeAudioMix(
+                spatialGain, aimUserGain, appliedTrimDb, eqInstalled);
 
             var baseline = volume;
 
@@ -1188,6 +1198,32 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
         {
 
         }
+    }
+
+    private static (int Volume, float PreampDb, float ExtraBoostDb) ComputeAudioMix(
+        float roomGain, float userGain, float trimDb, bool hasEq)
+    {
+        var roomDb = roomGain <= 1e-5f ? -120f : 20f * MathF.Log10(roomGain);
+        var userDb = userGain <= MuteGain ? -120f : 20f * MathF.Log10(userGain);
+        var totalDb = roomDb + userDb + trimDb;
+
+        if (userGain <= MuteGain || roomGain <= 1e-5f || totalDb <= -60f)
+            return (0, EqualizerUnityPreampDb, 0f);
+
+        if (totalDb <= 0f)
+        {
+            var vol = Math.Clamp(
+                (int)MathF.Round(BaselineVolume * MathF.Pow(10f, totalDb / 60f)),
+                0, BaselineVolume);
+            return (vol, EqualizerUnityPreampDb, 0f);
+        }
+
+        var preampDb = hasEq
+            ? Math.Clamp(EqualizerUnityPreampDb + totalDb, EqualizerUnityPreampDb, 20f)
+            : EqualizerUnityPreampDb;
+        var carriedBoost = hasEq ? preampDb - EqualizerUnityPreampDb : 0f;
+        var extraBoostDb = hasEq ? Math.Clamp(totalDb - carriedBoost, 0f, 18f) : 0f;
+        return (BaselineVolume, preampDb, extraBoostDb);
     }
 
     private static float Approach(float current, float target, float maxStep)

@@ -1224,7 +1224,7 @@ public sealed class CastSync
 
             if (r.Ok)
             {
-                if (State == Phase.Loading)
+                if (State is Phase.Loading or Phase.Failed)
                     State = ReleasePassed() ? Phase.Running : Phase.Waiting;
                 Answer(s.Seq, "set");
                 continue;
@@ -1248,7 +1248,7 @@ public sealed class CastSync
         heldPlayer = player;
         if (player.Finished) return;
 
-        if (State == Phase.Loading && player.Running)
+        if (State is Phase.Loading or Phase.Failed && player.Running)
             State = ReleasePassed() ? Phase.Running : Phase.Waiting;
 
         var actual = (long)(player.PresentedSeconds * 1000.0);

@@ -38,6 +38,8 @@ public class Configuration : IPluginConfiguration
 
     public int VolumePercent { get; set; } = 25;
 
+    public int MasterVolumePercent { get; set; } = 100;
+
     public int VolumeCurveVersion { get; set; }
 
     public Dictionary<string, int> ScreenVolume { get; set; } = new();

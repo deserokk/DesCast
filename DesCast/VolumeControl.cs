@@ -34,6 +34,7 @@ internal static class VolumeControl
 {
 
     internal static volatile float Gain = 1f;
+    internal static volatile float MasterGain = 1f;
 
     internal const int Step = 5;
 
@@ -97,6 +98,7 @@ internal static class VolumeControl
     {
         cfg = config;
         openRemote = onRemoteKey;
+        var changed = false;
         if (config.VolumeCurveVersion < 2)
         {
             config.VolumePercent = MigratePercent(config.VolumePercent);
@@ -104,11 +106,20 @@ internal static class VolumeControl
             foreach (var k in keys)
                 config.ScreenVolume[k] = MigratePercent(config.ScreenVolume[k]);
             config.VolumeCurveVersion = 2;
-            config.Save();
+            changed = true;
         }
+        if (config.VolumeCurveVersion < 3)
+        {
+            if (config.VolumePercent == 65) config.VolumePercent = 25;
+            config.VolumeCurveVersion = 3;
+            changed = true;
+        }
+        if (changed) config.Save();
         config.VolumePercent = Snap(config.VolumePercent);
+        config.MasterVolumePercent = Math.Clamp(config.MasterVolumePercent, 0, 100);
         gainDb = TargetDb(config.VolumePercent);
         Gain = Amplitude(gainDb);
+        MasterGain = MasterAmplitude(config.MasterVolumePercent);
 
         Levels.Clear();
         foreach (var (key, percent) in config.ScreenVolume)
@@ -158,7 +169,31 @@ internal static class VolumeControl
     internal static int SegmentsFor(ScreenPlacement s) => PercentFor(s) / Step;
 
     internal static float GainFor(ScreenPlacement s)
-        => Levels.TryGetValue(KeyFor(s), out var level) ? Amplitude(level.SlideDb) : Gain;
+        => (Levels.TryGetValue(KeyFor(s), out var level) ? Amplitude(level.SlideDb) : Gain) * MasterGain;
+
+    internal static void SetMasterPercent(int percent)
+    {
+        if (cfg is null) return;
+        percent = Math.Clamp(percent, 0, 100);
+        if (cfg.MasterVolumePercent == percent) return;
+        cfg.MasterVolumePercent = percent;
+        MasterGain = MasterAmplitude(percent);
+        cfg.Save();
+    }
+
+    internal static void SetDefaultPercent(int percent)
+    {
+        if (cfg is null) return;
+        percent = Snap(percent);
+        if (cfg.VolumePercent == percent) return;
+        cfg.VolumePercent = percent;
+        gainDb = TargetDb(percent);
+        Gain = Amplitude(gainDb);
+        cfg.Save();
+    }
+
+    private static float MasterAmplitude(int percent)
+        => percent <= 0 ? 0f : percent >= 100 ? 1f : MathF.Pow(percent / 100f, 1.5f);
 
     private static int Snap(int percent)
         => Math.Clamp((int)Math.Round(percent / (double)Step) * Step, 0, 100);

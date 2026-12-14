@@ -16,7 +16,53 @@ public sealed class RemoteWindow : Window
     private ScreenPlacement? device;
     private string activeChannel = string.Empty;
 
+    private ScreenPlacement? queueDevice;
+    private string queueChannel = string.Empty;
+
     private CastSync ActiveCast => plugin.CastFor(activeChannel);
+    private CastSync QueueCast => plugin.CastFor(queueChannel);
+
+    internal void OpenFor(ScreenPlacement? target)
+    {
+        if (target is not null && !IsMusicDevice(target))
+            SelectDevice(target);
+        IsOpen = true;
+    }
+
+    internal void OpenQueueFor(ScreenPlacement? target)
+    {
+        var chosen = target ?? device;
+        if (chosen is not null)
+            SelectQueueDevice(chosen);
+        songsOpen = true;
+        focusSongsNext = true;
+    }
+
+    internal void DrawQueueManager()
+    {
+        if (!songsOpen)
+        {
+            lastInputText = string.Empty;
+            lastProbedUrl = string.Empty;
+            linkDebounceLeft = 0.0;
+            savingQueuePrompt = false;
+            ClearRename();
+            return;
+        }
+
+        plugin.TargetHere(out var location, out _);
+        var canDrive = plugin.Game.CanPlaceHere() || plugin.Cast.RemotePassed;
+
+        Neon.Push();
+        using (Chrome.PushSurface())
+        {
+            DrawSongs(location, canDrive);
+        }
+        Neon.Pop();
+    }
+
+    private static bool IsMusicDevice(ScreenPlacement s)
+        => s.Kind == ScreenPlacement.EmitterKind.Music || Plugin.IsSilentSpeaker(s);
 
     private void SelectDevice(ScreenPlacement picked)
     {
@@ -27,10 +73,22 @@ public sealed class RemoteWindow : Window
             dragging = false;
             cachedBarrierReady = -1;
             cachedBarrierTotal = -1;
-            headingFor = int.MinValue;
         }
         device = picked;
         activeChannel = nextCh;
+    }
+
+    private void SelectQueueDevice(ScreenPlacement picked)
+    {
+        var nextCh = ScreenPlacement.NormaliseChannel(picked.Channel);
+        if (!string.Equals(nextCh, queueChannel, StringComparison.Ordinal))
+        {
+            headingFor = int.MinValue;
+            savingQueuePrompt = false;
+            ClearRename();
+        }
+        queueDevice = picked;
+        queueChannel = nextCh;
     }
 
     private const double SettleSeconds = 0.40;
@@ -205,7 +263,6 @@ public sealed class RemoteWindow : Window
         DrawBodyMenu(location);
 
         Flush(force: false);
-        DrawSongs(location, canDrive);
     }
 
     private void ResolveDevice(GameView.HouseLocation? location)
@@ -213,7 +270,8 @@ public sealed class RemoteWindow : Window
         if (VolumeControl.AimedScreen is { } aimed
             && aimed.Kind is not (ScreenPlacement.EmitterKind.Info
                 or ScreenPlacement.EmitterKind.Dampener
-                or ScreenPlacement.EmitterKind.HouseLight))
+                or ScreenPlacement.EmitterKind.HouseLight)
+            && !IsMusicDevice(aimed))
         {
             SelectDevice(aimed);
             return;
@@ -224,6 +282,7 @@ public sealed class RemoteWindow : Window
             && device.Kind is not (ScreenPlacement.EmitterKind.Info
                 or ScreenPlacement.EmitterKind.Dampener
                 or ScreenPlacement.EmitterKind.HouseLight)
+            && !IsMusicDevice(device)
             && here.Matches(device))
         {
             SelectDevice(device);
@@ -232,16 +291,14 @@ public sealed class RemoteWindow : Window
 
         device = null;
 
-        CollectControllableDevices(here, controllableScratch);
+        CollectControllableDevices(here, controllableScratch, includeMusic: false);
         if (controllableScratch.Count == 1)
             SelectDevice(controllableScratch[0]);
     }
 
     private static bool SameControllable(ScreenPlacement a, ScreenPlacement b)
     {
-        var aMusic = a.Kind == ScreenPlacement.EmitterKind.Music || Plugin.IsSilentSpeaker(a);
-        var bMusic = b.Kind == ScreenPlacement.EmitterKind.Music || Plugin.IsSilentSpeaker(b);
-        return aMusic == bMusic
+        return IsMusicDevice(a) == IsMusicDevice(b)
             && string.Equals(a.Name.Trim(), b.Name.Trim(), StringComparison.OrdinalIgnoreCase)
             && string.Equals(
                 ScreenPlacement.NormaliseChannel(a.Channel),
@@ -249,7 +306,7 @@ public sealed class RemoteWindow : Window
                 StringComparison.OrdinalIgnoreCase);
     }
 
-    private void CollectControllableDevices(GameView.HouseLocation location, List<ScreenPlacement> into)
+    private void CollectControllableDevices(GameView.HouseLocation location, List<ScreenPlacement> into, bool includeMusic = true)
     {
         into.Clear();
         foreach (var s in plugin.DevicesHere(location))
@@ -257,6 +314,7 @@ public sealed class RemoteWindow : Window
             if (s.Kind is ScreenPlacement.EmitterKind.Info
                     or ScreenPlacement.EmitterKind.Dampener
                     or ScreenPlacement.EmitterKind.HouseLight) continue;
+            if (!includeMusic && IsMusicDevice(s)) continue;
 
             var dup = false;
             for (var i = 0; i < into.Count; i++)
@@ -386,7 +444,7 @@ public sealed class RemoteWindow : Window
             : canDrive ? "Back 10 seconds" : "Ask the house owner to pass the remote");
 
         var hasQueue = ActiveCast.Queue.Items.Count > 0;
-        var cannotCast = CannotCast(location);
+        var cannotCast = CannotCast(location, device);
         var canStartQueue = !live && hasQueue && canDrive && cannotCast is null
                             && device is not null && location is not null;
         var ppEnabled = (live && canDrive) || canStartQueue;
@@ -446,8 +504,7 @@ public sealed class RemoteWindow : Window
         if (Chrome.IconPill("add", FontAwesomeIcon.Plus, l.Unit, accent,
                             disabled: cannotAdd is not null))
         {
-            songsOpen = true;
-            focusSongsNext = true;
+            OpenQueueFor(device);
         }
         Tip(cannotAdd ?? "Open Queue Manager");
 
@@ -561,19 +618,17 @@ public sealed class RemoteWindow : Window
 
         if (location is { } loc)
         {
-            CollectControllableDevices(loc, controllableScratch);
+            CollectControllableDevices(loc, controllableScratch, includeMusic: false);
             if (controllableScratch.Count > 0)
             {
-                ImGui.TextDisabled("Device / Channel");
+                ImGui.TextDisabled("Screen / Channel");
                 for (var i = 0; i < controllableScratch.Count; i++)
                 {
                     var s = controllableScratch[i];
-                    var kindTag = s.Kind == ScreenPlacement.EmitterKind.Music || Plugin.IsSilentSpeaker(s)
-                        ? "Music" : "Video";
                     var ch = ScreenPlacement.NormaliseChannel(s.Channel);
                     var chTag = ch.Length > 0 ? $" · {ch}" : " · Main";
                     var isSelected = device is not null && SameControllable(s, device);
-                    if (ImGui.MenuItem($"{Short(s.Name)} ({kindTag}{chTag})##dev_{i}", string.Empty, isSelected))
+                    if (ImGui.MenuItem($"{Short(s.Name)} (Video{chTag})##dev_{i}", string.Empty, isSelected))
                         SelectDevice(s);
                 }
                 ImGui.Separator();
@@ -644,24 +699,37 @@ public sealed class RemoteWindow : Window
                     if (location is { } locTarget)
                     {
                         CollectControllableDevices(locTarget, controllableScratch);
-                        var currentLabel = device is null
+                        if (queueDevice is null || !locTarget.Matches(queueDevice))
+                        {
+                            queueDevice = null;
+                            if (device is not null && locTarget.Matches(device))
+                                SelectQueueDevice(device);
+                            else if (controllableScratch.Count == 1)
+                                SelectQueueDevice(controllableScratch[0]);
+                        }
+
+                        var currentLabel = queueDevice is null
                             ? "Select device / channel..."
-                            : $"{Short(device.Name)} ({(PrefixFor() ? "Music" : "Video")}{(activeChannel.Length > 0 ? $" · {activeChannel}" : " · Main")})";
+                            : $"{Short(queueDevice.Name)} ({(QueuePrefix() ? "Music" : "Video")}{(queueChannel.Length > 0 ? $" · {queueChannel}" : " · Main")})";
                         ImGui.SetNextItemWidth(ImGui.GetContentRegionAvail().X);
                         if (ImGui.BeginCombo("##target-dev", currentLabel))
                         {
                             for (var i = 0; i < controllableScratch.Count; i++)
                             {
                                 var s = controllableScratch[i];
-                                var isMusic = s.Kind == ScreenPlacement.EmitterKind.Music || Plugin.IsSilentSpeaker(s);
+                                var isMusic = IsMusicDevice(s);
                                 var ch = ScreenPlacement.NormaliseChannel(s.Channel);
                                 var label = $"{Short(s.Name)} ({(isMusic ? "Music" : "Video")}{(ch.Length > 0 ? $" · {ch}" : " · Main")})##pick_{i}";
-                                if (ImGui.Selectable(label, device is not null && SameControllable(s, device)))
-                                    SelectDevice(s);
+                                if (ImGui.Selectable(label, queueDevice is not null && SameControllable(s, queueDevice)))
+                                    SelectQueueDevice(s);
                             }
                             ImGui.EndCombo();
                         }
                         ImGui.Spacing();
+                    }
+                    else
+                    {
+                        queueDevice = null;
                     }
 
                     if (Chrome.NeonButton("Queue##tab-q", Neon.Accent, primary: !showCollectionTab))
@@ -730,7 +798,7 @@ public sealed class RemoteWindow : Window
                                     {
                                         lastProbedUrl = trimmed;
                                         linkDebounceLeft = 0.0;
-                                        plugin.BeginLinkPreview(trimmed, PrefixFor());
+                                        plugin.BeginLinkPreview(trimmed, QueuePrefix());
                                     }
                                     else
                                     {
@@ -753,7 +821,7 @@ public sealed class RemoteWindow : Window
                                 if (!string.Equals(trimmed, lastProbedUrl, StringComparison.Ordinal))
                                 {
                                     lastProbedUrl = trimmed;
-                                    plugin.BeginLinkPreview(trimmed, PrefixFor());
+                                    plugin.BeginLinkPreview(trimmed, QueuePrefix());
                                 }
                             }
                             else if (trimmed.Length > 0)
@@ -769,7 +837,7 @@ public sealed class RemoteWindow : Window
                                 && !string.Equals(trimmed, lastProbedUrl, StringComparison.Ordinal))
                             {
                                 lastProbedUrl = trimmed;
-                                plugin.BeginLinkPreview(trimmed, PrefixFor());
+                                plugin.BeginLinkPreview(trimmed, QueuePrefix());
                             }
                         }
 
@@ -806,20 +874,20 @@ public sealed class RemoteWindow : Window
                                               disabled: !ready || cannotAdd is not null)
                             && preview is not null)
                         {
-                            plugin.CommitLinkPreview(preview, start: false, target: string.Empty, house: 0, channel: activeChannel);
+                            plugin.CommitLinkPreview(preview, start: false, target: string.Empty, house: 0, channel: queueChannel);
                             ClearLinkInput();
                         }
 
                         ImGui.SameLine();
 
-                        var cannotCast = CannotCast(location);
+                        var cannotCast = CannotCast(location, queueDevice);
                         var playable = ready && canDrive && cannotCast is null;
 
                         if (Chrome.NeonButton(preview is { Count: > 1 } ? "Play the whole list" : "Play it now",
                                               Neon.Green, primary: true, disabled: !playable)
-                            && preview is not null && device is not null && location is { } here)
+                            && preview is not null && queueDevice is not null && location is { } here)
                         {
-                            plugin.CommitLinkPreview(preview, start: true, target: device.Name, house: here.Id, channel: activeChannel);
+                            plugin.CommitLinkPreview(preview, start: true, target: queueDevice.Name, house: here.Id, channel: queueChannel);
                             ClearLinkInput();
                         }
 
@@ -883,7 +951,9 @@ public sealed class RemoteWindow : Window
         }
     }
 
-    private bool PrefixFor() => device is not null && (device.Kind == ScreenPlacement.EmitterKind.Music || Plugin.IsSilentSpeaker(device));
+    private bool QueuePrefix() => PrefixFor(queueDevice);
+
+    private static bool PrefixFor(ScreenPlacement? target) => target is not null && IsMusicDevice(target);
 
     private static void DrawPreview(Plugin.LinkPreview preview)
     {
@@ -907,7 +977,7 @@ public sealed class RemoteWindow : Window
 
     private void DrawQueue(bool canDrive, GameView.HouseLocation? location)
     {
-        var queue = ActiveCast.Queue;
+        var queue = QueueCast.Queue;
         var count = queue.Items.Count;
 
         var toggleLine = MathF.Max(20f * Chrome.TextScale, ImGui.GetTextLineHeight());
@@ -942,7 +1012,7 @@ public sealed class RemoteWindow : Window
 
         ImGui.SetCursorPosY(toggleY + toggleLine + 6f * Chrome.Scale);
 
-        var cast = ActiveCast.Current;
+        var cast = QueueCast.Current;
         var playing = cast is null ? -1 : queue.IndexOf(cast.Source);
 
         if (count == 0)
@@ -1007,8 +1077,8 @@ public sealed class RemoteWindow : Window
 
         ImGui.Spacing();
 
-        var canPlayRow = canDrive && CannotCast(location) is null
-                         && device is not null && location is not null;
+        var canPlayRow = canDrive && CannotCast(location, queueDevice) is null
+                         && queueDevice is not null && location is not null;
 
         var listH = MathF.Max(110f * Chrome.Scale, ImGui.GetContentRegionAvail().Y);
         ImGui.BeginChild("##queue-rows", new Vector2(0f, listH), false);
@@ -1120,8 +1190,8 @@ public sealed class RemoteWindow : Window
 
         if (moveFrom >= 0) queue.Move(moveFrom, moveBy);
         if (remove >= 0) queue.RemoveAt(remove);
-        if (playIdx >= 0 && device is not null && location is { } here)
-            Report(ActiveCast.Cast(queue.Items[playIdx].Source, device.Name, here.Id));
+        if (playIdx >= 0 && queueDevice is not null && location is { } here)
+            Report(QueueCast.Cast(queue.Items[playIdx].Source, queueDevice.Name, here.Id));
     }
 
     private void DrawCollection(bool canDrive, GameView.HouseLocation? location)
@@ -1130,7 +1200,7 @@ public sealed class RemoteWindow : Window
         var savedQueues = plugin.Config.SavedQueues;
         var cannotAdd = CannotAdd(location);
         var canAdd = cannotAdd is null;
-        var canPlay = canDrive && CannotCast(location) is null && device is not null && location is not null;
+        var canPlay = canDrive && CannotCast(location, queueDevice) is null && queueDevice is not null && location is not null;
 
         var rowBtn = MathF.Round(24f * Chrome.Scale);
         var btnGap = MathF.Round(4f * Chrome.Scale);
@@ -1242,16 +1312,16 @@ public sealed class RemoteWindow : Window
                 var f = favs[queueFav];
                 var retargeted = RetargetSource(f.Source);
                 if (retargeted.Length > 0)
-                    ActiveCast.Queue.Add(new[] { new QueueItem { Source = retargeted, Title = f.Title, DurationSeconds = f.DurationSeconds } });
+                    QueueCast.Queue.Add(new[] { new QueueItem { Source = retargeted, Title = f.Title, DurationSeconds = f.DurationSeconds } });
             }
-            if (playFav >= 0 && playFav < favs.Count && device is not null && location is { } hereFav)
+            if (playFav >= 0 && playFav < favs.Count && queueDevice is not null && location is { } hereFav)
             {
                 var f = favs[playFav];
                 var retargeted = RetargetSource(f.Source);
                 if (retargeted.Length > 0)
                 {
-                    ActiveCast.Queue.InsertFirst(new QueueItem { Source = retargeted, Title = f.Title, DurationSeconds = f.DurationSeconds });
-                    Report(ActiveCast.Cast(retargeted, device.Name, hereFav.Id));
+                    QueueCast.Queue.InsertFirst(new QueueItem { Source = retargeted, Title = f.Title, DurationSeconds = f.DurationSeconds });
+                    Report(QueueCast.Cast(retargeted, queueDevice.Name, hereFav.Id));
                 }
             }
         }
@@ -1380,13 +1450,13 @@ public sealed class RemoteWindow : Window
         {
             var list = BuildQueueItems(savedQueues[appendSq].Items);
             if (list.Count > 0)
-                ActiveCast.Queue.Add(list);
+                QueueCast.Queue.Add(list);
         }
-        if (playSq >= 0 && playSq < savedQueues.Count && device is not null && location is { } hereSq)
+        if (playSq >= 0 && playSq < savedQueues.Count && queueDevice is not null && location is { } hereSq)
         {
             var list = BuildQueueItems(savedQueues[playSq].Items);
             if (list.Count > 0)
-                plugin.ApplyQueueListing(list, list[0].Source, device.Name, hereSq.Id, start: true, channel: activeChannel);
+                plugin.ApplyQueueListing(list, list[0].Source, queueDevice.Name, hereSq.Id, start: true, channel: queueChannel);
         }
     }
 
@@ -1470,7 +1540,7 @@ public sealed class RemoteWindow : Window
     {
         var page = CollectionKey(source);
         if (page.Length == 0) return string.Empty;
-        return (PrefixFor() ? Plugin.MusicPrefix : Plugin.VideoPrefix) + page;
+        return (QueuePrefix() ? Plugin.MusicPrefix : Plugin.VideoPrefix) + page;
     }
 
     private static string CollectionKey(string source)
@@ -1481,7 +1551,7 @@ public sealed class RemoteWindow : Window
 
     private string CollectionTitleFor(string source)
     {
-        foreach (var q in ActiveCast.Queue.Items)
+        foreach (var q in QueueCast.Queue.Items)
         {
             if (string.Equals(CollectionKey(q.Source), CollectionKey(source), StringComparison.OrdinalIgnoreCase)
                 && q.Title.Length > 0)
@@ -1521,7 +1591,7 @@ public sealed class RemoteWindow : Window
 
         while (favs.Count >= 200) favs.RemoveAt(0);
         var durSecs = 0;
-        foreach (var q in ActiveCast.Queue.Items)
+        foreach (var q in QueueCast.Queue.Items)
         {
             if (string.Equals(CollectionKey(q.Source), key, StringComparison.OrdinalIgnoreCase))
             {
@@ -1636,14 +1706,14 @@ public sealed class RemoteWindow : Window
         return null;
     }
 
-    private string? CannotCast(GameView.HouseLocation? location)
+    private string? CannotCast(GameView.HouseLocation? location, ScreenPlacement? target)
     {
         if (location is null) return "(only inside a house)";
 
         if (plugin.RelayRoomForHere.Length == 0) return "(share this room first)";
 
         if (!plugin.Relay.Live) return "(not connected)";
-        if (device is null) return "(look at a screen first)";
+        if (target is null) return "(select a device first)";
         return null;
     }
 

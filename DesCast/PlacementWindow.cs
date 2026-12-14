@@ -279,22 +279,40 @@ public sealed class PlacementWindow : Window
         }
 
         var inThisHouse = hereId.Length == 0 ? 0 : CountIn(held, hereId);
-        var split = inThisHouse > 0 && inThisHouse < held.Count;
+        var mineElsewhere = 0;
+        for (var i = 0; i < held.Count; i++)
+        {
+            var r = held[i];
+            if (r.HouseId != hereId && (r.Mine || r.CanEdit))
+                mineElsewhere++;
+        }
 
-        if (split)
+        if (inThisHouse == 0 && mineElsewhere == 0)
+        {
+            ImGui.TextDisabled("No rooms here — share this house below, or visit a shared room.");
+            return;
+        }
+
+        if (inThisHouse > 0)
         {
             Chrome.SectionLabel("THIS HOUSE");
             ImGui.Spacing();
             for (var i = 0; i < held.Count; i++)
                 if (held[i].HouseId == hereId) DrawRoom(i, held[i], hereId);
-
-            ImGui.Spacing();
-            Chrome.SectionLabel("OTHER ROOMS");
-            ImGui.Spacing();
         }
 
-        for (var i = 0; i < held.Count; i++)
-            if (!split || held[i].HouseId != hereId) DrawRoom(i, held[i], hereId);
+        if (mineElsewhere > 0)
+        {
+            if (inThisHouse > 0) ImGui.Spacing();
+            Chrome.SectionLabel("YOUR ROOMS");
+            ImGui.Spacing();
+            for (var i = 0; i < held.Count; i++)
+            {
+                var r = held[i];
+                if (r.HouseId != hereId && (r.Mine || r.CanEdit))
+                    DrawRoom(i, r, hereId);
+            }
+        }
     }
 
     private static int CountIn(IReadOnlyList<ServerRoom> rooms, string houseId)

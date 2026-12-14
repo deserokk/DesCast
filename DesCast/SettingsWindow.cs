@@ -252,6 +252,26 @@ public sealed class SettingsWindow : Window
         Chrome.EndCard();
 
         Chrome.BeginCard();
+        Chrome.SectionLabel("Audio");
+        ImGui.Spacing();
+
+        var masterVol = Math.Clamp(cfg.MasterVolumePercent, 0, 100);
+        ImGui.SetNextItemWidth(MathF.Min(260f * Chrome.Scale, Chrome.CardInnerWidth));
+        if (ImGui.SliderInt("Room Device Volume##master-vol", ref masterVol, 0, 100, "%d%%"))
+            VolumeControl.SetMasterPercent(masterVol);
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Global local volume multiplier for all DesCast devices in the room (your ears only).");
+
+        var defVol = Math.Clamp(cfg.VolumePercent, 0, 100);
+        ImGui.SetNextItemWidth(MathF.Min(260f * Chrome.Scale, Chrome.CardInnerWidth));
+        if (ImGui.SliderInt("New Device Default##default-vol", ref defVol, 0, 100, "%d%%"))
+            VolumeControl.SetDefaultPercent(defVol);
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Starting volume for newly placed screens and radios you haven't adjusted yet.");
+
+        Chrome.EndCard();
+
+        Chrome.BeginCard();
         Chrome.SectionLabel("Media Tools");
         ImGui.Spacing();
 
