@@ -879,6 +879,9 @@ public sealed class Plugin : IDalamudPlugin
 
         if (Relay.ConsumeRelayRestarted()) Casts.OnRelayRestarted();
 
+        var locNow = Config.Enabled && ClientState.IsLoggedIn ? Game.GetLocation() : null;
+        Casts.SetHouse(locNow?.Id ?? 0);
+
         while (Relay.TryDequeue(out var ev) && ev is not null)
         {
 
@@ -891,7 +894,6 @@ public sealed class Plugin : IDalamudPlugin
             Casts.Handle(ev);
         }
 
-        var locNow = Config.Enabled && ClientState.IsLoggedIn ? Game.GetLocation() : null;
         if (locNow is { } hereLoc)
         {
             FillScreensHere(hereLoc, relayScreensScratch);
@@ -1035,10 +1037,11 @@ public sealed class Plugin : IDalamudPlugin
         }
     }
 
-    private static (string? Target, bool Ducked) ChannelContextFor(string ch, List<ScreenPlacement> screens)
+    private static (string? Target, bool Ducked, bool HasVideo) ChannelContextFor(string ch, List<ScreenPlacement> screens)
     {
         string? firstTarget = null;
         var allDucked = true;
+        var hasVideo = false;
         for (var i = 0; i < screens.Count; i++)
         {
             var s = screens[i];
@@ -1050,9 +1053,10 @@ public sealed class Plugin : IDalamudPlugin
                 continue;
 
             firstTarget ??= s.Name;
+            if (s.Kind == ScreenPlacement.EmitterKind.Video) hasVideo = true;
             if (!s.PriorityDucked && !s.BoostActive) allDucked = false;
         }
-        return (firstTarget, firstTarget is not null && allDucked);
+        return (firstTarget, firstTarget is not null && allDucked, hasVideo);
     }
 
     private void PollPrefetch()
@@ -4024,7 +4028,8 @@ public sealed class Plugin : IDalamudPlugin
 
                 if (!trouble.IsRunning) trouble.Restart();
 
-                Casts.ReportLoadFailed(source, LogScrub.Clean(failure));
+                if (permanent || failures >= 3 || trouble.Elapsed >= TimeSpan.FromSeconds(25))
+                    Casts.ReportLoadFailed(source, LogScrub.Clean(failure));
 
                 if (!preferStreaming && item is { IsDirectLink: false })
                 {

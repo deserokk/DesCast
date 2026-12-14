@@ -210,6 +210,7 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
     private readonly Stopwatch since = Stopwatch.StartNew();
 
     private volatile bool heardSomething;
+    private volatile bool isWatched = true;
 
     private long firstFrameAtMs = -1;
     private volatile bool endReached;
@@ -321,11 +322,13 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
         if (audioOnly)
         {
             if (heardSomething || PresentedSeconds > 0.001) { heardSomething = true; return null; }
+            if (!isWatched || player is { State: VLCState.Paused }) { since.Restart(); return null; }
             if (since.Elapsed < FirstFrameDeadline) return null;
             return $"no first frame after {FirstFrameDeadline.TotalSeconds:F0}s";
         }
 
         if (Interlocked.Read(ref frameCounter) > 0) return null;
+        if (!isWatched || player is { State: VLCState.Paused }) { since.Restart(); return null; }
         if (since.Elapsed < FirstFrameDeadline) return null;
         return $"no first frame after {FirstFrameDeadline.TotalSeconds:F0}s";
     }
@@ -884,6 +887,7 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
 
     public void SetWatched(bool watched)
     {
+        isWatched = watched;
         if (stopping) return;
         var p = player;
         if (p is null) return;

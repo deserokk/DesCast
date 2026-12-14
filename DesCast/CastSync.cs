@@ -62,7 +62,7 @@ public sealed class CastSync
 
     public const int MinimumLeadMs = 350;
 
-    public const int RosterWindowMs = 1500;
+    public const int RosterWindowMs = 2500;
 
     public const int BarrierMaxMs = 60_000;
 
@@ -427,9 +427,17 @@ public sealed class CastSync
             ["total"] = barrierTotalMs,
         });
 
+        var setCount = 0;
+        var skipCount = 0;
+        foreach (var answer in roster.Values)
+        {
+            if (answer == 1) setCount++;
+            else if (answer == 2) skipCount++;
+        }
+
         Expect(Want.Release, seq, now);
         log($"cast: release {seq} at {t} (lead {MinimumLeadMs}ms, waited {waited}ms, "
-            + $"roster {roster.Count})");
+            + $"roster {roster.Count} [set={setCount}, skip={skipCount}])");
     }
 
     private const int ConfirmAfterMs = 3000;
@@ -924,7 +932,6 @@ public sealed class CastSync
 
         if (!roster.ContainsKey(cid))
         {
-            if (relay.NowMs() - barrierOpenedMs > RosterWindowMs) return;
             if (roster.Count >= MaxRoster) return;
             roster[cid] = answer;
             return;
@@ -992,9 +999,14 @@ public sealed class CastSync
         });
     }
 
-    public void Tick(ulong houseHere, string? autoplayTarget = null, bool priorityDucked = false)
+    private bool hasVideoOnChannel;
+
+    public void SetHouse(ulong houseHere) => hereHouse = houseHere;
+
+    public void Tick(ulong houseHere, string? autoplayTarget = null, bool priorityDucked = false, bool hasVideoOnChannel = false)
     {
         hereHouse = houseHere;
+        this.hasVideoOnChannel = hasVideoOnChannel;
 
         var now = relay.NowMs();
         if (lastTickMs > 0)
@@ -1220,7 +1232,7 @@ public sealed class CastSync
     {
         while (reports.TryDequeue(out var r))
         {
-            if (state is not { } s || !SameMedia(r.Source, s.Source)) continue;
+            if (state is not { } s || !MatchesPrimaryMedia(r.Source, s.Source)) continue;
 
             if (r.Ok)
             {
@@ -1244,7 +1256,7 @@ public sealed class CastSync
 
     public void Observe(string source, ICastPlayer player, bool watched)
     {
-        if (state is not { } s || !SameMedia(source, s.Source)) return;
+        if (state is not { } s || !MatchesPrimaryMedia(source, s.Source)) return;
         heldPlayer = player;
         if (player.Finished) return;
 
@@ -1562,6 +1574,13 @@ public sealed class CastSync
 
     private static bool SameSource(string a, string b)
         => string.Equals(a.Trim(), b.Trim(), StringComparison.Ordinal);
+
+    private bool MatchesPrimaryMedia(string source, string castSource)
+    {
+        if (hasVideoOnChannel && castSource.TrimStart().StartsWith("video:", StringComparison.OrdinalIgnoreCase))
+            return SameSource(source, castSource);
+        return SameMedia(source, castSource);
+    }
 
     internal static bool SameMedia(string a, string b)
     {
