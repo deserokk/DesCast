@@ -839,6 +839,7 @@ public sealed class Plugin : IDalamudPlugin
             Casts.OnRoomChanged();
             lock (prefetchLock) prefetchedSources.Clear();
             screenFade.Clear();
+            screenPowerAnim.Clear();
         }
 
         if (Relay.ConsumeRelayRestarted()) Casts.OnRelayRestarted();
@@ -877,6 +878,8 @@ public sealed class Plugin : IDalamudPlugin
     private readonly HashSet<string> prefetchedSources = new(StringComparer.Ordinal);
     private readonly object prefetchLock = new();
     private readonly Dictionary<string, float> screenFade = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, float> screenPowerAnim = new(StringComparer.Ordinal);
+    private ulong powerAnimHouseId;
     private readonly Dictionary<string, int> priorityGroupMax = new(StringComparer.Ordinal);
     private readonly List<ScreenPlacement> relayScreensScratch = new(16);
     private readonly HashSet<string> priorityActiveSources = new(StringComparer.Ordinal);
@@ -1813,6 +1816,11 @@ public sealed class Plugin : IDalamudPlugin
         if (migrated) Config.Save();
 
         var relayNow = RelayNow();
+        if (location.Id != powerAnimHouseId)
+        {
+            screenPowerAnim.Clear();
+            powerAnimHouseId = location.Id;
+        }
         FillScreensHere(location, drawScreensScratch);
 
         for (var i = 0; i < drawScreensScratch.Count; i++)
@@ -1829,6 +1837,35 @@ public sealed class Plugin : IDalamudPlugin
             var now = relayNow;
 
             if (s.Kind is ScreenPlacement.EmitterKind.Dampener or ScreenPlacement.EmitterKind.HouseLight) continue;
+
+            var powerAnimLevel = s.Powered ? 1f : 0f;
+            if (s.Kind == ScreenPlacement.EmitterKind.Video && !buildWindow.IsOpen)
+            {
+                var pKey = VolumeControl.KeyFor(s);
+                if (!screenPowerAnim.TryGetValue(pKey, out powerAnimLevel))
+                {
+                    powerAnimLevel = s.Powered ? 1f : 0f;
+                    screenPowerAnim[pKey] = powerAnimLevel;
+                }
+                else
+                {
+                    var targetPower = s.Powered ? 1f : 0f;
+                    if (powerAnimLevel != targetPower)
+                    {
+                        var dtPower = Math.Clamp(ImGui.GetIO().DeltaTime, 0f, 0.25f);
+                        powerAnimLevel = powerAnimLevel < targetPower
+                            ? MathF.Min(1f, powerAnimLevel + dtPower / 0.42f)
+                            : MathF.Max(0f, powerAnimLevel - dtPower / 0.34f);
+                        screenPowerAnim[pKey] = powerAnimLevel;
+                    }
+                }
+            }
+            var offPowerAnim = s.Kind == ScreenPlacement.EmitterKind.Video && !buildWindow.IsOpen && powerAnimLevel > 0.001f
+                ? -powerAnimLevel
+                : 1f;
+            var onPowerAnim = s.Kind == ScreenPlacement.EmitterKind.Video && !buildWindow.IsOpen && powerAnimLevel < 0.999f
+                ? powerAnimLevel
+                : 1f;
 
             if (!s.Powered)
             {
@@ -1856,7 +1893,8 @@ public sealed class Plugin : IDalamudPlugin
                     s.EdgeColour,
                     offHandle,
 
-                    0, offUv, 0f, (int)ScreenPlacement.Transition.Cut));
+                    0, offUv, 0f, (int)ScreenPlacement.Transition.Cut,
+                    PowerAnim: offPowerAnim));
                 continue;
             }
 
@@ -1886,7 +1924,7 @@ public sealed class Plugin : IDalamudPlugin
                 var dt = Math.Clamp(ImGui.GetIO().DeltaTime, 0f, 0.25f);
                 currentFade = MathF.Min(1f, currentFade + dt / 0.45f);
                 screenFade[key] = currentFade;
-                s.LastFade = 0f;
+                s.LastFade = onPowerAnim < 0.999f ? onPowerAnim : 0f;
 
                 var dvdAspect = s.Width / MathF.Max(s.Height, 0.0001f);
                 var (dvdScale, dvdOffset, dvdColor) = IdleSplash.ComputeDvdBounce(now, dvdAspect);
@@ -1910,7 +1948,8 @@ public sealed class Plugin : IDalamudPlugin
                     VolumeControl.OsdFor(s, dvdAspect),
                     BlackBacking: false,
                     UvOffset: dvdOffset,
-                    Screensaver: true));
+                    Screensaver: true,
+                    PowerAnim: onPowerAnim));
                 continue;
             }
 
@@ -1966,7 +2005,8 @@ public sealed class Plugin : IDalamudPlugin
                         (int)ScreenPlacement.Transition.Cut,
                         VolumeControl.OsdFor(s, blankAspect),
                         BlackBacking: false,
-                        LoadBar: new Vector4(loadProgress, 1f, loadTime, blankAspect)));
+                        LoadBar: new Vector4(loadProgress, 1f, loadTime, blankAspect),
+                        PowerAnim: onPowerAnim));
                     continue;
                 }
             }
@@ -2014,7 +2054,7 @@ public sealed class Plugin : IDalamudPlugin
                     fade = existing;
                 }
             }
-            s.LastFade = fade;
+            s.LastFade = fade * (onPowerAnim < 0.999f ? onPowerAnim : 1f);
 
             drawList.Add(new ScreenRenderer.Panel(
                 s.Position,
@@ -2036,7 +2076,8 @@ public sealed class Plugin : IDalamudPlugin
                 progress,
                 (int)s.Change,
                 VolumeControl.OsdFor(s, panelAspect),
-                BlackBacking: isVideo));
+                BlackBacking: isVideo,
+                PowerAnim: onPowerAnim));
         }
 
         PublishLightRequests(location.Id, drawScreensScratch);

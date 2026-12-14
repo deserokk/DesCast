@@ -483,6 +483,39 @@ float4 PSMain(VSOut i) : SV_Target
         }
     }
 
+    // TV power-on shutter & power-off CRT phosphor collapse animation.
+    if (Edge.w < 0.999)
+    {
+        if (Edge.w >= 0.0)
+        {
+            float p = saturate(Edge.w);
+            float halfX = smoothstep(0.0, 0.30, p) * 1.06;
+            float halfY = max(0.022, smoothstep(0.24, 0.88, p) * 1.06);
+            float mx = 1.0 - smoothstep(max(0.0, halfX - 0.05), halfX + 0.02, abs(u));
+            float my = 1.0 - smoothstep(max(0.0, halfY - 0.06), halfY + 0.025, abs(v));
+            float openMask = mx * my;
+            float scanline = exp(-(v * v) / 0.0022) * mx * smoothstep(0.0, 0.08, p) * (1.0 - smoothstep(0.22, 0.78, p));
+            float reveal = saturate(openMask * smoothstep(0.24, 0.72, p));
+            float3 animRgb = saturate(c.rgb * reveal + float3(0.76, 0.89, 1.0) * scanline * 0.95);
+            c.rgb = lerp(animRgb, c.rgb, smoothstep(0.84, 1.0, p));
+            c.a = 1.0;
+        }
+        else
+        {
+            float p = saturate(-Edge.w);
+            float halfY = lerp(0.018, 1.05, pow(smoothstep(0.38, 1.0, p), 1.6));
+            float halfX = lerp(0.030, 1.05, smoothstep(0.08, 0.54, p));
+            float my = exp(-pow(abs(v) / halfY, 2.5));
+            float mx = 1.0 - smoothstep(max(0.0, halfX - 0.04), halfX + 0.025, abs(u));
+            float beam = mx * my * smoothstep(0.0, 0.16, p);
+            float dotGlow = exp(-(u * u * 38.0 + v * v * 72.0)) * smoothstep(0.02, 0.20, p) * (1.0 - smoothstep(0.50, 0.88, p));
+            float3 glowCol = float3(0.76, 0.90, 1.0);
+            float env = 0.85 * (1.0 - 0.45 * smoothstep(0.75, 1.0, p));
+            c.rgb = saturate(glowCol * (beam * env + dotGlow * 1.15));
+            c.a = 1.0;
+        }
+    }
+
     // Soften the panel edge in panel space, not image space, so the fade stays put when
     // the picture is cropped or letterboxed.
     if (Grade.z > 0.0001)
@@ -658,7 +691,8 @@ float4 PSMain(VSOut i) : SV_Target
         bool BlackBacking = false,
         Vector2 UvOffset = default,
         bool Screensaver = false,
-        Vector4 LoadBar = default);
+        Vector4 LoadBar = default,
+        float PowerAnim = 1f);
 
     public bool Render(
         int width, int height,
@@ -736,7 +770,7 @@ float4 PSMain(VSOut i) : SV_Target
                         panel.Screensaver ? 3f : (panel.ClipOutside ? (panel.BlackBacking ? 2f : 1f) : 0f)),
                     Tint = new Vector4(panel.Tint, 0f),
                     Uv = new Vector4(panel.UvScale, MathF.Max(panel.Thickness, 0f) * 0.5f, 0f),
-                    Edge = new Vector4(panel.EdgeColour, 0f),
+                    Edge = new Vector4(panel.EdgeColour, panel.PowerAnim),
                     Change = new Vector4(
                         panel.NextSrv != 0 ? Math.Clamp(panel.ChangeProgress, 0f, 1f) : 0f,
                         panel.ChangeMode,
