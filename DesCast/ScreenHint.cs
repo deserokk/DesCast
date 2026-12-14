@@ -18,6 +18,8 @@ internal static class ScreenHint
 
     internal const float NearYalms = SpatialAudio.FullVolumeYalms;
 
+    internal const float PropFallbackYalms = 2.5f;
+
     private const int MaxNameChars = 22;
 
     internal static ScreenPlacement? NearRadio { get; private set; }

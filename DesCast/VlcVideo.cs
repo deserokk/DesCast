@@ -118,7 +118,7 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
 
     public bool AudioOnly => audioOnly;
 
-    private const float SpatialRampSeconds = 0.080f;
+    private const float SpatialRampSeconds = 0.22f;
 
     private const double UnaimedGraceMs = 250.0;
 

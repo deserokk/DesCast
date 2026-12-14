@@ -31,6 +31,10 @@ internal sealed class SpatialAim
     internal float DampenerMult = 1f;
     internal float DampenerMuffle;
     internal float LastDampenerAggression = 50f;
+    internal float SmoothOcclusion;
+    internal bool OcclusionPrimed;
+    internal long LastRadioLosAt;
+    internal bool LastRadioLosBlocked;
 }
 
 internal sealed class SpatialAudio
@@ -93,6 +97,10 @@ internal sealed class SpatialAudio
     private const double ProbeIntervalMs = 8.0;
 
     private const int MaxProbesPerTick = 8;
+
+    private const float OcclusionRampSeconds = 0.35f;
+
+    private const double RadioLosIntervalMs = 80.0;
 
     private readonly System.Collections.Generic.List<ScreenPlacement> activeDampenersScratch = new(8);
     private long lastTickAt;
@@ -235,6 +243,8 @@ internal sealed class SpatialAudio
                     aim.BlockedMask = blocked ? 1 : 0;
                     aim.Primed = 1;
                     aim.Cursor = 0;
+                    aim.LastRadioLosBlocked = blocked;
+                    aim.LastRadioLosAt = clock.ElapsedTicks;
                 }
                 else
                 {
@@ -255,11 +265,26 @@ internal sealed class SpatialAudio
                 : Math.Min(hits, known) / (float)known;
             aim.Occlusion = occlusion;
 
-            var occCurve = occlusion <= 0f ? 0f : MathF.Pow(occlusion, 0.75f);
+            if (!aim.OcclusionPrimed && (aim.Primed > 0 || OcclusionError is not null))
+            {
+                aim.SmoothOcclusion = occlusion;
+                aim.OcclusionPrimed = true;
+            }
+            else if (aim.OcclusionPrimed)
+            {
+                aim.SmoothOcclusion = Approach(aim.SmoothOcclusion, occlusion, dt / OcclusionRampSeconds);
+            }
+            else
+            {
+                aim.SmoothOcclusion = 0f;
+            }
 
-            var baseGain = DistanceGain(distance, outdoors) * (1f - occCurve * (1f - OccludedAmplitude));
+            var smoothOcc = aim.SmoothOcclusion;
+            var occGain = smoothOcc <= 0f ? 1f : MathF.Pow(OccludedAmplitude, smoothOcc);
+
+            var baseGain = DistanceGain(distance, outdoors) * occGain;
             aim.Gain = baseGain * aim.DampenerMult;
-            aim.Muffle = MathF.Max(occlusion, aim.DampenerMuffle);
+            aim.Muffle = MathF.Max(smoothOcc, aim.DampenerMuffle);
             aim.Sampled = true;
         }
 
@@ -276,6 +301,23 @@ internal sealed class SpatialAudio
         if (current < target) return MathF.Min(target, current + step);
         if (current > target) return MathF.Max(target, current - step);
         return target;
+    }
+
+    internal bool HasRadioLineOfSight(ScreenPlacement s, Vector3 ear)
+    {
+        if (OcclusionError is not null) return false;
+
+        var aim = s.Audio ??= new SpatialAim();
+        var now = clock.ElapsedTicks;
+        var maxAge = (long)(RadioLosIntervalMs * Stopwatch.Frequency / 1000.0);
+        if (aim.LastRadioLosAt == 0 || now - aim.LastRadioLosAt >= maxAge)
+        {
+            aim.LastRadioLosBlocked = ProbeOnePoint(s, 0, ear);
+            aim.LastRadioLosAt = now;
+            Probes++;
+        }
+
+        return !aim.LastRadioLosBlocked;
     }
 
     private bool ProbeOnePoint(ScreenPlacement s, int index, Vector3 ear)

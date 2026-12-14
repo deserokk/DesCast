@@ -680,9 +680,15 @@ public sealed class Plugin : IDalamudPlugin
 
     private ScreenPlacement? NearestRadio(IReadOnlyList<ScreenPlacement> screens)
     {
-        ScreenPlacement? best = null;
-        var bestDistance = float.MaxValue;
+        ScreenPlacement? bestLos = null;
+        var bestLosDistance = float.MaxValue;
+        ScreenPlacement? bestClose = null;
+        var bestCloseDistance = float.MaxValue;
         Vector3? ear = null;
+
+        var closeCap = Spatial.OcclusionError is not null
+            ? ScreenHint.NearYalms
+            : ScreenHint.PropFallbackYalms;
 
         for (var i = 0; i < screens.Count; i++)
         {
@@ -693,13 +699,24 @@ public sealed class Plugin : IDalamudPlugin
             if (ear is not { } at) return null;
 
             var distance = Vector3.Distance(at, s.Position);
-            if (distance > ScreenHint.NearYalms || distance >= bestDistance) continue;
+            if (distance > SpatialAudio.SilenceYalms) continue;
 
-            bestDistance = distance;
-            best = s;
+            if (Spatial.HasRadioLineOfSight(s, at))
+            {
+                if (distance < bestLosDistance)
+                {
+                    bestLosDistance = distance;
+                    bestLos = s;
+                }
+            }
+            else if (distance <= closeCap && distance < bestCloseDistance)
+            {
+                bestCloseDistance = distance;
+                bestClose = s;
+            }
         }
 
-        return best;
+        return bestLos ?? bestClose;
     }
 
     internal IEnumerable<ScreenPlacement> DevicesHere(GameView.HouseLocation location)
