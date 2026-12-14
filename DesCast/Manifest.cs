@@ -122,6 +122,18 @@ public sealed class ManifestScreen
     [JsonProperty("lightShadows", NullValueHandling = NullValueHandling.Ignore)]
     public bool? LightShadows { get; set; }
 
+    [JsonProperty("lightFixture", NullValueHandling = NullValueHandling.Ignore)]
+    public string? LightFixture { get; set; }
+
+    [JsonProperty("lightFixtureSize", NullValueHandling = NullValueHandling.Ignore)]
+    public float? LightFixtureSize { get; set; }
+
+    [JsonProperty("lightVolumetric", NullValueHandling = NullValueHandling.Ignore)]
+    public bool? LightVolumetric { get; set; }
+
+    [JsonProperty("lightBeamDensity", NullValueHandling = NullValueHandling.Ignore)]
+    public float? LightBeamDensity { get; set; }
+
     [JsonProperty("idleMode", NullValueHandling = NullValueHandling.Ignore)]
     public string? IdleMode { get; set; }
 
@@ -187,6 +199,14 @@ public sealed class ManifestScreen
             LightFalloff = LightFalloff is > 0.05f ? Math.Clamp(LightFalloff.Value, 0.2f, 8.0f) : 1.5f,
             LightSpecular = LightSpecular ?? false,
             LightShadows = LightShadows ?? false,
+            LightFixture = LightFixture?.ToLowerInvariant() switch
+            {
+                "square" or "squareceilinglamp" => ScreenPlacement.HouseLightFixture.SquareCeilingLamp,
+                _ => ScreenPlacement.HouseLightFixture.None,
+            },
+            LightFixtureSize = LightFixtureSize is > 0.05f ? Math.Clamp(LightFixtureSize.Value, 0.15f, 2.5f) : 0.70f,
+            LightVolumetric = LightVolumetric ?? false,
+            LightBeamDensity = LightBeamDensity is > 0.01f ? Math.Clamp(LightBeamDensity.Value, 0.05f, 1.5f) : 0.45f,
             HouseId = houseId,
             Position = new Vector3(At(Pos, 0), At(Pos, 1), At(Pos, 2)),
             RotationDegrees = new Vector3(At(Rot, 0), At(Rot, 1), At(Rot, 2)),
@@ -298,6 +318,14 @@ public sealed class ManifestScreen
             LightFalloff = s.Kind == ScreenPlacement.EmitterKind.HouseLight ? s.LightFalloff : null,
             LightSpecular = s.Kind == ScreenPlacement.EmitterKind.HouseLight && s.LightSpecular ? true : null,
             LightShadows = s.Kind == ScreenPlacement.EmitterKind.HouseLight && s.LightShadows ? true : null,
+            LightFixture = s.Kind == ScreenPlacement.EmitterKind.HouseLight && s.LightFixture != ScreenPlacement.HouseLightFixture.None
+                ? s.LightFixture.ToString().ToLowerInvariant()
+                : null,
+            LightFixtureSize = s.Kind == ScreenPlacement.EmitterKind.HouseLight && s.LightFixture != ScreenPlacement.HouseLightFixture.None
+                ? s.LightFixtureSize
+                : null,
+            LightVolumetric = s.Kind == ScreenPlacement.EmitterKind.HouseLight && s.LightVolumetric ? true : null,
+            LightBeamDensity = s.Kind == ScreenPlacement.EmitterKind.HouseLight && s.LightVolumetric ? s.LightBeamDensity : null,
             Sources = new List<string>(s.Sources),
         };
     }

@@ -32,6 +32,19 @@ internal sealed unsafe class WorldLightManager : IDisposable
         float FadeUpSeconds,
         float FadeDownSeconds);
 
+    internal readonly record struct ActiveLightSnapshot(
+        string Key,
+        Vector3 Position,
+        Vector3 Direction,
+        Vector3 Color,
+        float Intensity,
+        float Level,
+        float Range,
+        float CosOuter,
+        float CosInner,
+        float FalloffFactor,
+        int Shape);
+
     private sealed class ManagedLight
     {
         public SceneLight* Native;
@@ -45,6 +58,19 @@ internal sealed unsafe class WorldLightManager : IDisposable
 
     private readonly Dictionary<string, ManagedLight> lights = new(StringComparer.Ordinal);
     private readonly List<string> staleKeysScratch = new(16);
+    private readonly object snapshotLock = new();
+    private readonly List<ActiveLightSnapshot> activeSnapshot = new(MaxLights);
+    private readonly List<ActiveLightSnapshot> stagingSnapshot = new(MaxLights);
+
+    internal void CopySnapshot(List<ActiveLightSnapshot> dst)
+    {
+        dst.Clear();
+        lock (snapshotLock)
+        {
+            for (var i = 0; i < activeSnapshot.Count; i++)
+                dst.Add(activeSnapshot[i]);
+        }
+    }
 
     private SceneWorld* activeWorld;
     private ulong activeHouseId;
@@ -75,6 +101,7 @@ internal sealed unsafe class WorldLightManager : IDisposable
             if (houseId == 0 || requests.Count == 0)
             {
                 if (lights.Count > 0) ClearAll();
+                else lock (snapshotLock) activeSnapshot.Clear();
                 return;
             }
 
@@ -84,6 +111,7 @@ internal sealed unsafe class WorldLightManager : IDisposable
             foreach (var ml in lights.Values)
                 ml.SeenThisFrame = false;
 
+            stagingSnapshot.Clear();
             var clampedDt = Math.Clamp(dt, 0.001f, 0.25f);
             var ambientAlpha = 1f - MathF.Exp(-clampedDt * 12f);
 
@@ -217,6 +245,37 @@ internal sealed unsafe class WorldLightManager : IDisposable
                 nat->UpdateCulling();
                 nat->UpdateMaterials();
                 nat->UpdateRender();
+
+                var fwd = Vector3.Transform(Vector3.UnitZ, req.Rotation);
+                var fwdLenSq = fwd.LengthSquared();
+                fwd = fwdLenSq > 1e-6f ? fwd / MathF.Sqrt(fwdLenSq) : -Vector3.UnitY;
+                var halfAngleDeg = Math.Clamp(req.SpotAngleDegrees * 0.5f, 0.5f, 89.5f);
+                var innerAngleDeg = Math.Clamp(halfAngleDeg - Math.Clamp(req.AngularFalloffDegrees, 0f, 180f) * 0.5f, 0f, halfAngleDeg);
+                var shapeCode = req.Shape switch
+                {
+                    LightShape.SpotLight => 0,
+                    LightShape.FlatLight => 1,
+                    _ => 2,
+                };
+                stagingSnapshot.Add(new ActiveLightSnapshot(
+                    req.Key,
+                    req.Position,
+                    fwd,
+                    ml.SmoothColor,
+                    visible ? ml.SmoothIntensity : 0f,
+                    ml.Level,
+                    rl->Range,
+                    MathF.Cos(halfAngleDeg * (MathF.PI / 180f)),
+                    MathF.Cos(innerAngleDeg * (MathF.PI / 180f)),
+                    rl->FalloffFactor,
+                    shapeCode));
+            }
+
+            lock (snapshotLock)
+            {
+                activeSnapshot.Clear();
+                for (var i = 0; i < stagingSnapshot.Count; i++)
+                    activeSnapshot.Add(stagingSnapshot[i]);
             }
 
             staleKeysScratch.Clear();
@@ -270,6 +329,7 @@ internal sealed unsafe class WorldLightManager : IDisposable
         lights.Clear();
         activeWorld = null;
         activeHouseId = 0;
+        lock (snapshotLock) activeSnapshot.Clear();
     }
 
     public void Dispose() => ClearAll();
@@ -279,6 +339,7 @@ internal sealed unsafe class WorldLightManager : IDisposable
         lights.Clear();
         activeWorld = null;
         activeHouseId = 0;
+        lock (snapshotLock) activeSnapshot.Clear();
     }
 
     private static void DestroyNative(SceneLight* native)

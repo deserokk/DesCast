@@ -270,6 +270,24 @@ public sealed class Plugin : IDalamudPlugin
     }
 
     private readonly List<ScreenRenderer.Panel> drawList = new();
+    private readonly List<WorldLightManager.ActiveLightSnapshot> activeLightsScratch = new(16);
+    private readonly List<ScreenRenderer.SceneLightData> sceneLightsScratch = new(16);
+    private readonly List<ScreenRenderer.VolumetricBeam> beamList = new(16);
+    private bool anyReceiveLightingThisFrame;
+
+    private bool TryFindLightSnapshot(string key, out WorldLightManager.ActiveLightSnapshot snap)
+    {
+        for (var i = 0; i < activeLightsScratch.Count; i++)
+        {
+            if (string.Equals(activeLightsScratch[i].Key, key, StringComparison.Ordinal))
+            {
+                snap = activeLightsScratch[i];
+                return true;
+            }
+        }
+        snap = default;
+        return false;
+    }
 
     internal UI.Fonts Fonts { get; }
 
@@ -1824,6 +1842,28 @@ public sealed class Plugin : IDalamudPlugin
         if (!Renderer.Initialised && !Renderer.Initialise()) return false;
 
         drawList.Clear();
+        beamList.Clear();
+        activeLightsScratch.Clear();
+        sceneLightsScratch.Clear();
+        anyReceiveLightingThisFrame = false;
+
+        Lights.CopySnapshot(activeLightsScratch);
+        for (var i = 0; i < activeLightsScratch.Count; i++)
+        {
+            var al = activeLightsScratch[i];
+            if (al.Intensity <= 0.005f) continue;
+            sceneLightsScratch.Add(new ScreenRenderer.SceneLightData(
+                al.Position,
+                al.Direction,
+                al.Color,
+                al.Intensity,
+                al.Range,
+                al.CosOuter,
+                al.CosInner,
+                al.FalloffFactor,
+                al.Shape));
+        }
+
         priorityActiveSources.Clear();
         priorityPausedSources.Clear();
         var migrated = false;
@@ -1853,7 +1893,68 @@ public sealed class Plugin : IDalamudPlugin
             var s = drawScreensScratch[i];
             var now = relayNow;
 
-            if (s.Kind is ScreenPlacement.EmitterKind.Dampener or ScreenPlacement.EmitterKind.HouseLight) continue;
+            if (s.Kind == ScreenPlacement.EmitterKind.HouseLight)
+            {
+                var level = s.Powered && !s.LightDimmed ? 1f : 0f;
+                var fxColor = Vector3.Clamp(s.LightColor, Vector3.Zero, Vector3.One);
+                if (TryFindLightSnapshot("hl:" + VolumeControl.KeyFor(s), out var hlSnap))
+                {
+                    level = Math.Clamp(hlSnap.Level, 0f, 1f);
+                    fxColor = hlSnap.Color;
+                }
+
+                var rot = s.RotationMatrix;
+                if (s.LightFixture != ScreenPlacement.HouseLightFixture.None)
+                {
+                    var side = Math.Clamp(s.LightFixtureSize, 0.15f, 2.5f);
+                    var half = side * 0.5f;
+                    var fxAxisX = Vector3.Transform(Vector3.UnitX * half, rot);
+                    var fxAxisY = Vector3.Transform(Vector3.UnitY * half, rot);
+                    drawList.Add(new ScreenRenderer.Panel(
+                        s.Position,
+                        fxAxisX,
+                        fxAxisY,
+                        1f,
+                        1f, 1f, 1f,
+                        fxColor,
+                        0f,
+                        Vector2.One,
+                        false,
+                        side * 0.095f,
+                        new Vector3(0.088f, 0.092f, 0.100f),
+                        0,
+                        0,
+                        Vector2.One,
+                        0f,
+                        0,
+                        ReceiveLighting: true,
+                        FixtureMode: (int)s.LightFixture,
+                        FixtureLevel: level));
+                    anyReceiveLightingThisFrame = true;
+                }
+
+                if (s.LightShape == ScreenPlacement.HouseLightShape.Spot && s.LightVolumetric && level > 0.004f)
+                {
+                    var fwd = Vector3.Transform(Vector3.UnitZ, rot);
+                    var lenSq = fwd.LengthSquared();
+                    fwd = lenSq > 1e-6f ? fwd / MathF.Sqrt(lenSq) : -Vector3.UnitY;
+                    var halfRad = Math.Clamp(s.LightAngle, 5f, 175f) * 0.5f * (MathF.PI / 180f);
+                    beamList.Add(new ScreenRenderer.VolumetricBeam(
+                        s.Position,
+                        fwd,
+                        fxColor,
+                        Math.Clamp(s.LightRange, 0.5f, 30f),
+                        halfRad,
+                        Math.Clamp(s.LightBeamDensity, 0.05f, 1.5f),
+                        level));
+                }
+
+                continue;
+            }
+
+            if (s.Kind == ScreenPlacement.EmitterKind.Dampener) continue;
+
+            var receiveLight = s.Kind == ScreenPlacement.EmitterKind.Info && !s.AmbientLight;
 
             var powerAnimLevel = s.Powered ? 1f : 0f;
             if (s.Kind == ScreenPlacement.EmitterKind.Video && !buildWindow.IsOpen)
@@ -1896,6 +1997,7 @@ public sealed class Plugin : IDalamudPlugin
                 var offPanelAspect = s.Width / MathF.Max(s.HeightFor(0f), 0.0001f);
                 var (offUv, offClip) = FitUv(s.Fit, offPanelAspect, 0f);
 
+                if (receiveLight) anyReceiveLightingThisFrame = true;
                 drawList.Add(new ScreenRenderer.Panel(
                     s.Position,
                     s.AxisX,
@@ -1911,7 +2013,8 @@ public sealed class Plugin : IDalamudPlugin
                     offHandle,
 
                     0, offUv, 0f, (int)ScreenPlacement.Transition.Cut,
-                    PowerAnim: offPowerAnim));
+                    PowerAnim: offPowerAnim,
+                    ReceiveLighting: receiveLight));
                 continue;
             }
 
@@ -2073,6 +2176,7 @@ public sealed class Plugin : IDalamudPlugin
             }
             s.LastFade = fade * (onPowerAnim < 0.999f ? onPowerAnim : 1f);
 
+            if (receiveLight) anyReceiveLightingThisFrame = true;
             drawList.Add(new ScreenRenderer.Panel(
                 s.Position,
                 axisX,
@@ -2094,24 +2198,28 @@ public sealed class Plugin : IDalamudPlugin
                 (int)s.Change,
                 VolumeControl.OsdFor(s, panelAspect),
                 BlackBacking: isVideo,
-                PowerAnim: onPowerAnim));
+                PowerAnim: onPowerAnim,
+                ReceiveLighting: receiveLight));
         }
 
         PublishLightRequests(location.Id, drawScreensScratch);
 
-        return drawList.Count > 0;
+        return drawList.Count > 0 || beamList.Count > 0;
     }
 
     private void Composite()
     {
 
         Game.CaptureDepth();
+        if (anyReceiveLightingThisFrame)
+            Game.CaptureSceneColor();
 
         var cam = Game.GetRenderCameraForComposite();
         if (cam is null) return;
 
         var viewport = ImGui.GetMainViewport();
         var size = viewport.Size;
+        var timeSec = (float)(RelayNow().ToUnixTimeMilliseconds() % 3_600_000L) / 1000f;
 
         if (!Renderer.Render(
                 (int)size.X, (int)size.Y,
@@ -2121,7 +2229,10 @@ public sealed class Plugin : IDalamudPlugin
                 reverseDepth: true,
                 Config.DisableOcclusion,
 
-                Config.AvoidGameUi && !GameGui.GameUiHidden))
+                Config.AvoidGameUi && !GameGui.GameUiHidden,
+                System.Runtime.InteropServices.CollectionsMarshal.AsSpan(beamList),
+                System.Runtime.InteropServices.CollectionsMarshal.AsSpan(sceneLightsScratch),
+                timeSec))
             return;
 
         var output = Renderer.OutputHandle;

@@ -81,6 +81,7 @@ public sealed class BuildWindow : Window
     private static readonly string[] PriorityLabels = { "Low", "Normal", "High", "Top" };
     private static readonly string[] IdleModeLabels = { "No Source", "Bouncing DVD" };
     private static readonly string[] LightShapeLabels = { "Spot (Cone)", "Flat (Area Beam)", "Point (Sphere)" };
+    private static readonly string[] LightFixtureLabels = { "None", "Square Ceiling Lamp" };
     private readonly List<string> boostPresetScratch = new();
 
     private static readonly (string Label, string Value)[] ChannelPresets =
@@ -1304,6 +1305,51 @@ public sealed class BuildWindow : Window
             ImGui.TextUnformatted("Cast Shadows");
 
             ImGui.Spacing();
+            var fixIdx = (int)s.LightFixture;
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.Combo("Fixture##hl_fix", ref fixIdx, LightFixtureLabels, LightFixtureLabels.Length))
+            {
+                s.LightFixture = (ScreenPlacement.HouseLightFixture)fixIdx;
+                dirty = true;
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Optional ephemeral lamp housing that dims cleanly with the light");
+
+            if (s.LightFixture != ScreenPlacement.HouseLightFixture.None)
+            {
+                var fSize = s.LightFixtureSize;
+                ImGui.SetNextItemWidth(controlW);
+                if (ImGui.SliderFloat("Fixture Size (m)##hl_fsize", ref fSize, 0.15f, 2.50f, "%.2f"))
+                {
+                    s.LightFixtureSize = Math.Clamp(fSize, 0.15f, 2.50f);
+                    dirty = true;
+                }
+            }
+
+            if (s.LightShape == ScreenPlacement.HouseLightShape.Spot)
+            {
+                var volY = ImGui.GetCursorPosY();
+                var lVol = s.LightVolumetric;
+                if (Chrome.Toggle("##hl_vol", ref lVol)) { s.LightVolumetric = lVol; dirty = true; }
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Render a soft volumetric light beam and subtle drifting dust motes");
+                ImGui.SameLine(0f, 6f * scale);
+                ImGui.SetCursorPosY(volY + textOffsetY);
+                ImGui.TextUnformatted("Volumetric Beam");
+
+                if (s.LightVolumetric)
+                {
+                    var bDens = s.LightBeamDensity;
+                    ImGui.SetNextItemWidth(controlW);
+                    if (ImGui.SliderFloat("Beam Density##hl_vdens", ref bDens, 0.05f, 1.50f, "%.2f"))
+                    {
+                        s.LightBeamDensity = Math.Clamp(bDens, 0.05f, 1.50f);
+                        dirty = true;
+                    }
+                }
+            }
+
+            ImGui.Spacing();
             var statusText = !s.Powered ? "Off"
                 : s.LightDimmed ? "Dimmed (channel playing)"
                 : "Lit (standby)";
@@ -1443,7 +1489,7 @@ public sealed class BuildWindow : Window
             if (Chrome.Toggle("##amb_tog", ref amb)) { s.AmbientLight = amb; dirty = true; }
             if (ImGui.IsItemHovered())
                 ImGui.SetTooltip(s.Kind == ScreenPlacement.EmitterKind.Info
-                    ? "Cast a soft forward glow sampled once from the displayed image (best for backlit panels)"
+                    ? "Cast a soft forward glow (best for backlit panels). Off = matte poster that receives dynamic room lighting."
                     : "Cast a real-time light in front of this screen matched to the video's colors");
             ImGui.SameLine(0f, 6f * scale);
             ImGui.SetCursorPosY(ambY + textOffsetY);

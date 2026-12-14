@@ -17,9 +17,13 @@ public sealed class ScreenRenderer : IDisposable
 
     private ID3D11VertexShader? vs;
     private ID3D11PixelShader? ps;
+    private ID3D11PixelShader? psBeam;
     private ID3D11Buffer? cb;
+    private ID3D11Buffer? lightCb;
+    private ID3D11Buffer? beamCb;
     private ID3D11SamplerState? sampler;
     private ID3D11BlendState? blend;
+    private ID3D11BlendState? additiveBlend;
     private ID3D11RasterizerState? raster;
     private ID3D11DepthStencilState? noDepth;
 
@@ -34,7 +38,7 @@ public sealed class ScreenRenderer : IDisposable
 
     public bool Initialised { get; private set; }
 
-    private System.Threading.Tasks.Task<(ReadOnlyMemory<byte> Vs, ReadOnlyMemory<byte> Ps)>? compileTask;
+    private System.Threading.Tasks.Task<(ReadOnlyMemory<byte> Vs, ReadOnlyMemory<byte> Ps, ReadOnlyMemory<byte> PsBeam)>? compileTask;
 
     public string? Error { get; private set; }
 
@@ -60,6 +64,45 @@ public sealed class ScreenRenderer : IDisposable
         public Vector4 Change;
         public Vector4 Osd;
         public Vector4 LoadBar;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LightGpu
+    {
+        public Vector4 PosRange;
+        public Vector4 DirCosOut;
+        public Vector4 ColorInt;
+        public Vector4 Extra;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Size = 16 * 64)]
+    private struct LightGpuArray { }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LightsBlock
+    {
+        public Vector4 LightMeta;
+        public LightGpuArray Lights;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BeamParams
+    {
+        public Matrix4x4 ViewProj;
+        public Matrix4x4 InvViewProj;
+        public Vector4 CamPos;
+        public Vector4 ApexRange;
+        public Vector4 DirTan;
+        public Vector4 ColorDens;
+        public Vector4 Flags;
+        public Vector4 Flags2;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BeamBlock
+    {
+        public BeamParams Head;
+        public UiRectArray Rects;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -93,6 +136,33 @@ cbuffer Params : register(b0)
     float4 UiRects[64];
 };
 
+struct SceneLightGpu
+{
+    float4 PosRange;
+    float4 DirCosOut;
+    float4 ColorInt;
+    float4 Extra;
+};
+
+cbuffer SceneLights : register(b1)
+{
+    float4 LightMeta; // x = count, y = hasSceneColor, z = sceneW, w = sceneH
+    SceneLightGpu Lights[16];
+};
+
+cbuffer BeamParams : register(b2)
+{
+    row_major float4x4 BViewProj;
+    row_major float4x4 BInvViewProj;
+    float4 BCamPos;    // xyz = eye, w = timeSeconds
+    float4 BApexRange; // xyz = apex, w = range
+    float4 BDirTan;    // xyz = dir, w = tanHalfAngle
+    float4 BColorDens; // rgb = color, w = density
+    float4 BFlags;     // x reverseZ, y disableOcclusion, z depthW, w depthH
+    float4 BFlags2;    // x uiRectCount, y cosHalfAngle, z level, w 0
+    float4 BUiRects[64];
+};
+
 static const uint2 OsGlyphs[16] = {
     uint2(14u | (17u<<5) | (19u<<10) | (21u<<15) | (25u<<20) | (17u<<25), 14u), // 0
     uint2( 4u | (12u<<5) | ( 4u<<10) | ( 4u<<15) | ( 4u<<20) | ( 4u<<25), 14u), // 1
@@ -123,7 +193,64 @@ bool SampleOsdGlyph(uint2 g, float gx, float gy)
 Texture2D<float4> Content     : register(t0);
 Texture2D<float4> NextContent : register(t2);
 Texture2D<float>  SceneDepth  : register(t1);
+Texture2D<float4> SceneColor  : register(t3);
 SamplerState      LinearClamp : register(s0);
+
+float3 EvaluateDynamicLighting(float3 worldPos, float3 surfNormal, float2 screenUv)
+{
+    float3 accum = float3(0.24, 0.24, 0.26);
+    int count = clamp((int)LightMeta.x, 0, 16);
+    [loop] for (int li = 0; li < count; li++)
+    {
+        float3 lPos = Lights[li].PosRange.xyz;
+        float range = max(Lights[li].PosRange.w, 0.5);
+        float3 delta = lPos - worldPos;
+        float dist = length(delta);
+        if (dist >= range) continue;
+
+        float3 lDir = (dist > 1e-4) ? (delta / dist) : surfNormal;
+        float normDist = saturate(dist / range);
+        float falloffExp = max(Lights[li].Extra.y, 0.2);
+        float atten = pow(saturate(1.0 - normDist * normDist), falloffExp) / (1.0 + 0.14 * dist * dist);
+
+        float cone = 1.0;
+        int lShape = (int)(Lights[li].Extra.z + 0.5);
+        if (lShape == 0)
+        {
+            float3 spotFwd = normalize(Lights[li].DirCosOut.xyz);
+            float cosTheta = dot(-lDir, spotFwd);
+            float cosOut = Lights[li].DirCosOut.w;
+            float cosIn = max(Lights[li].Extra.x, cosOut + 0.001);
+            cone = smoothstep(cosOut, cosIn, cosTheta);
+        }
+        else if (lShape == 1)
+        {
+            float3 flatFwd = normalize(Lights[li].DirCosOut.xyz);
+            cone = smoothstep(-0.15, 0.45, dot(-lDir, flatFwd));
+        }
+
+        float ndl = saturate((dot(surfNormal, lDir) + 0.20) / 1.20);
+        accum += Lights[li].ColorInt.rgb * (Lights[li].ColorInt.w * atten * cone * ndl * 0.85);
+    }
+
+    if (LightMeta.y > 0.5 && LightMeta.z > 4.0 && LightMeta.w > 4.0)
+    {
+        int2 maxSc = int2((int)LightMeta.z - 1, (int)LightMeta.w - 1);
+        int2 sc = clamp(int2(screenUv * LightMeta.zw), int2(0, 0), maxSc);
+        float3 s0 = SceneColor.Load(int3(sc, 0)).rgb;
+        float3 s1 = SceneColor.Load(int3(clamp(sc + int2(-6, 0), int2(0, 0), maxSc), 0)).rgb;
+        float3 s2 = SceneColor.Load(int3(clamp(sc + int2( 6, 0), int2(0, 0), maxSc), 0)).rgb;
+        float3 s3 = SceneColor.Load(int3(clamp(sc + int2(0, -6), int2(0, 0), maxSc), 0)).rgb;
+        float3 s4 = SceneColor.Load(int3(clamp(sc + int2(0,  6), int2(0, 0), maxSc), 0)).rgb;
+        float3 sceneAvg = (s0 * 2.0 + s1 + s2 + s3 + s4) * (1.0 / 6.0);
+        float sceneLuma = dot(sceneAvg, float3(0.2126, 0.7152, 0.0722));
+        float3 sceneTint = clamp(sceneAvg / max(sceneLuma, 0.06), 0.55, 1.55);
+        float sceneBoost = smoothstep(0.05, 0.72, sceneLuma) * 0.62;
+        accum += lerp(float3(1.0, 1.0, 1.0), sceneTint, 0.55) * sceneBoost;
+    }
+
+    return clamp(accum, float3(0.18, 0.18, 0.20), float3(1.40, 1.40, 1.40));
+}
 
 struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 
@@ -153,6 +280,7 @@ float4 PSMain(VSOut i) : SV_Target
     float halfT = Uv.z;
     float u, v, t;
     bool onFace = true;
+    float3 hitNormal = n;
 
     if (halfT < 0.0005)
     {
@@ -210,6 +338,9 @@ float4 PSMain(VSOut i) : SV_Target
         // The picture is on the front face only: the slab hit on the normal axis, on the
         // side facing out. Everything else is an edge.
         onFace = (axis == 2) && (dot(local, n) > 0.0);
+        if (axis == 0)      hitNormal = (dot(local, nx) >= 0.0) ? nx : -nx;
+        else if (axis == 1) hitNormal = (dot(local, ny) >= 0.0) ? ny : -ny;
+        else                hitNormal = (dot(local, n)  >= 0.0) ? n  : -n;
 
         u = dot(local, nx) / lx;
         v = dot(local, ny) / ly;
@@ -242,11 +373,44 @@ float4 PSMain(VSOut i) : SV_Target
             discard;
     }
 
-    // Sides take a flat colour and none of the picture handling below.
+    // Ephemeral House Light fixture (Square Ceiling Lamp): matte charcoal housing + recessed dimming diffuser.
+    if (Grade.w >= 3.5)
+    {
+        float fLevel = saturate(Uv.w);
+        float3 litEnv = EvaluateDynamicLighting(hit, hitNormal, i.uv);
+        if (!onFace)
+        {
+            float3 frameRgb = float3(0.088, 0.092, 0.100) * litEnv + Tint.rgb * (fLevel * 0.025);
+            return float4(saturate(frameRgb), Center.w);
+        }
+
+        float edgeDist = max(abs(u), abs(v));
+        if (edgeDist > 0.87)
+        {
+            float3 bezel = float3(0.092, 0.096, 0.106) * litEnv;
+            return float4(saturate(bezel), Center.w);
+        }
+        if (edgeDist > 0.82)
+        {
+            float3 groove = float3(0.042, 0.045, 0.052) * litEnv + Tint.rgb * (fLevel * 0.16);
+            return float4(saturate(groove), Center.w);
+        }
+
+        float du = u / 0.82;
+        float dv = v / 0.82;
+        float rad = length(float2(du, dv));
+        float3 offGlass = float3(0.115, 0.120, 0.130) * litEnv;
+        float glowProfile = (0.72 + 0.36 * exp(-rad * rad * 1.9)) * smoothstep(1.04, 0.74, max(abs(du), abs(dv)));
+        float3 onGlass = Tint.rgb * glowProfile * (0.95 + 0.25 * fLevel);
+        return float4(saturate(lerp(offGlass, onGlass, fLevel)), Center.w);
+    }
+
+    // Sides take a flat colour (lit when non-backlit) and none of the picture handling below.
     if (!onFace)
     {
-        float4 side = float4(Edge.rgb, Center.w);
-        return side;
+        float3 sideCol = Edge.rgb;
+        if (Tint.w > 0.5) sideCol *= EvaluateDynamicLighting(hit, hitNormal, i.uv);
+        return float4(saturate(sideCol), Center.w);
     }
 
     float2 baseUv = float2(u * 0.5 + 0.5, 0.5 - v * 0.5);
@@ -329,6 +493,11 @@ float4 PSMain(VSOut i) : SV_Target
         c.rgb = lerp(luma.xxx, c.rgb, Grade.y);
 
         c.rgb = saturate(c.rgb);
+    }
+
+    if (Tint.w > 0.5)
+    {
+        c.rgb = saturate(c.rgb * EvaluateDynamicLighting(hit, n, i.uv));
     }
 
     // In-world loading bar below the centered status label.
@@ -527,6 +696,196 @@ float4 PSMain(VSOut i) : SV_Target
     c.a *= Center.w;
     return c;
 }
+
+float Hash31(float3 p)
+{
+    p = frac(p * float3(0.1031, 0.1030, 0.0973));
+    p += dot(p, p.yxz + 33.33);
+    return frac((p.x + p.y) * p.z);
+}
+
+float DustField(float3 wp, float tSec)
+{
+    float3 drift1 = float3(tSec * 0.07, -tSec * 0.11, tSec * 0.05);
+    float3 p1 = (wp + drift1) * 3.4;
+    float3 cell1 = floor(p1);
+    float3 frac1 = frac(p1);
+    float r1 = Hash31(cell1);
+    float3 off1 = float3(Hash31(cell1 + 7.1), Hash31(cell1 + 13.7), Hash31(cell1 + 29.3)) * 0.62 + 0.19;
+    float d1 = length(frac1 - off1);
+    float mote1 = (r1 > 0.72) ? smoothstep(0.085, 0.012, d1) : 0.0;
+
+    float3 drift2 = float3(-tSec * 0.05, -tSec * 0.08, tSec * 0.06);
+    float3 p2 = (wp + drift2) * 5.2 + 19.3;
+    float3 cell2 = floor(p2);
+    float3 frac2 = frac(p2);
+    float r2 = Hash31(cell2);
+    float3 off2 = float3(Hash31(cell2 + 3.3), Hash31(cell2 + 11.9), Hash31(cell2 + 23.1)) * 0.62 + 0.19;
+    float d2 = length(frac2 - off2);
+    float mote2 = (r2 > 0.78) ? smoothstep(0.075, 0.010, d2) * 0.65 : 0.0;
+
+    return mote1 + mote2;
+}
+
+float4 PSBeam(VSOut i) : SV_Target
+{
+    int rectCount = (int)BFlags2.x;
+    for (int r = 0; r < rectCount; r++)
+    {
+        float4 box = BUiRects[r];
+        if (i.pos.x >= box.x && i.pos.x <= box.z && i.pos.y >= box.y && i.pos.y <= box.w)
+            discard;
+    }
+
+    float2 ndc = float2(i.uv.x * 2.0 - 1.0, 1.0 - i.uv.y * 2.0);
+    float4 p = mul(float4(ndc, 0.5, 1.0), BInvViewProj);
+    p /= p.w;
+    float3 dir = normalize(p.xyz - BCamPos.xyz);
+
+    float tScene = 1000.0;
+    if (BFlags.y < 0.5)
+    {
+        int2 dcoord = int2(i.uv * float2(BFlags.z, BFlags.w));
+        float sceneZ = SceneDepth.Load(int3(dcoord, 0));
+        bool atFar = (BFlags.x > 0.5) ? (sceneZ <= 1e-6) : (sceneZ >= 0.999999);
+        if (!atFar)
+        {
+            float4 sp = mul(float4(ndc, sceneZ, 1.0), BInvViewProj);
+            sp /= sp.w;
+            tScene = length(sp.xyz - BCamPos.xyz);
+        }
+    }
+
+    float3 spotD = normalize(BDirTan.xyz);
+    float3 apex = BApexRange.xyz - spotD * 0.06;
+    float beamLen = max(BApexRange.w, 0.5) + 0.06;
+    float cosT = clamp(BFlags2.y, 0.02, 0.9995);
+    float cos2 = cosT * cosT;
+    float tanT = max(BDirTan.w, 0.01);
+
+    float3 co = BCamPos.xyz - apex;
+    float vD = dot(dir, spotD);
+    float coD = dot(co, spotD);
+
+    // Intersect ray with axial slab 0 <= dot(P(t) - apex, spotD) <= beamLen.
+    float s0, s1;
+    if (abs(vD) < 1e-5)
+    {
+        if (coD < 0.0 || coD > beamLen) discard;
+        s0 = 0.05;
+        s1 = tScene;
+    }
+    else
+    {
+        float ts0 = -coD / vD;
+        float ts1 = (beamLen - coD) / vD;
+        s0 = max(min(ts0, ts1), 0.05);
+        s1 = min(max(ts0, ts1), tScene);
+    }
+    if (s1 <= s0) discard;
+
+    // Solve (h(t))^2 - cos2 * |P(t) - apex|^2 >= 0 on the convex forward half-space h(t) >= 0.
+    float qa = vD * vD - cos2;
+    float qb = 2.0 * (coD * vD - cos2 * dot(co, dir));
+    float qc = coD * coD - cos2 * dot(co, co);
+
+    float tEnter = s0;
+    float tExit = s1;
+    if (abs(qa) < 1e-5)
+    {
+        if (abs(qb) < 1e-5)
+        {
+            if (qc < 0.0) discard;
+        }
+        else
+        {
+            float rLin = -qc / qb;
+            if (qb > 0.0) tEnter = max(s0, rLin);
+            else          tExit  = min(s1, rLin);
+        }
+    }
+    else
+    {
+        float disc = qb * qb - 4.0 * qa * qc;
+        if (disc <= 0.0)
+        {
+            if (qa < 0.0) discard;
+        }
+        else
+        {
+            float sd = sqrt(disc);
+            float r0 = (-qb - sd) / (2.0 * qa);
+            float r1 = (-qb + sd) / (2.0 * qa);
+            if (r0 > r1) { float tmp = r0; r0 = r1; r1 = tmp; }
+
+            if (qa < 0.0)
+            {
+                tEnter = max(s0, r0);
+                tExit  = min(s1, r1);
+            }
+            else
+            {
+                if (s0 >= r0 && s1 <= r1) discard;
+                tEnter = (s0 > r0 && s0 < r1) ? r1 : s0;
+                tExit  = (s1 > r0 && s1 < r1) ? r0 : s1;
+            }
+        }
+    }
+
+    if (tExit <= tEnter) discard;
+
+    float pathLen = tExit - tEnter;
+    float jitter = frac(52.9829189 * frac(dot(i.pos.xy, float2(0.06711056, 0.00583715))));
+    const int steps = 8;
+    float stepSz = pathLen / (float)steps;
+
+    float fogAccum = 0.0;
+    float dustAccum = 0.0;
+    float tSec = BCamPos.w;
+
+    [unroll] for (int si = 0; si < steps; si++)
+    {
+        float ts = tEnter + ((float)si + jitter) * stepSz;
+        float3 wp = BCamPos.xyz + dir * ts;
+        float3 rel = wp - apex;
+        float axial = dot(rel, spotD);
+        float maxR = max(axial * tanT, 0.02);
+        float radDist = length(rel - spotD * axial);
+
+        float radialAtten = pow(saturate(1.0 - radDist / maxR), 1.85);
+        float axialAtten = pow(saturate(1.0 - axial / beamLen), 1.35) * smoothstep(0.04, 0.34, axial);
+        float depthSoft = saturate((tScene - ts) / 0.45);
+        float localDensity = radialAtten * axialAtten * depthSoft;
+
+        fogAccum += localDensity * stepSz;
+        if (localDensity > 0.02)
+        {
+            float mote = DustField(wp, tSec);
+            dustAccum += mote * radialAtten * axialAtten * depthSoft * min(stepSz * 1.4, 0.45);
+        }
+    }
+
+    // Subtle bulb flare right at the fixture mouth.
+    float3 toMouth = BApexRange.xyz - BCamPos.xyz;
+    float mouthDist = length(toMouth);
+    float flare = 0.0;
+    if (mouthDist > 0.15 && tScene > mouthDist - 0.18)
+    {
+        float3 toMouthDir = toMouth / mouthDist;
+        float align = dot(dir, toMouthDir);
+        float perp = mouthDist * sqrt(max(0.0, 1.0 - align * align));
+        float facing = smoothstep(-0.25, 0.35, dot(-toMouthDir, spotD));
+        flare = exp(-(perp * perp) / 0.032) * facing * smoothstep(0.15, 0.55, mouthDist) * 0.22;
+    }
+
+    float density = max(BColorDens.w, 0.0);
+    float beamAlpha = (1.0 - exp(-fogAccum * density * 0.52)) * 0.55 + dustAccum * density * 0.28 + flare * BFlags2.z;
+    beamAlpha = saturate(beamAlpha);
+    if (beamAlpha < 0.002) discard;
+
+    float3 outCol = saturate(BColorDens.rgb + float3(0.08, 0.08, 0.08) * dustAccum);
+    return float4(outCol, beamAlpha);
+}
 ";
 
     public bool Initialise()
@@ -538,7 +897,8 @@ float4 PSMain(VSOut i) : SV_Target
         {
             if (!TryCompile("VSMain", "vs_5_0", out var v)) throw new InvalidOperationException(Error ?? "vertex shader");
             if (!TryCompile("PSMain", "ps_5_0", out var p)) throw new InvalidOperationException(Error ?? "pixel shader");
-            return (v, p);
+            if (!TryCompile("PSBeam", "ps_5_0", out var pb)) throw new InvalidOperationException(Error ?? "beam shader");
+            return (v, p, pb);
         });
 
         if (!compileTask.IsCompleted) return false;
@@ -552,13 +912,26 @@ float4 PSMain(VSOut i) : SV_Target
         try
         {
             var dev = game.Device!;
-            var (vsCode, psCode) = compileTask.Result;
+            var (vsCode, psCode, psBeamCode) = compileTask.Result;
 
             vs = dev.CreateVertexShader(vsCode.Span);
             ps = dev.CreatePixelShader(psCode.Span);
+            psBeam = dev.CreatePixelShader(psBeamCode.Span);
 
             cb = dev.CreateBuffer(
                 (uint)Marshal.SizeOf<ParamsBlock>(),
+                BindFlags.ConstantBuffer,
+                ResourceUsage.Dynamic,
+                CpuAccessFlags.Write);
+
+            lightCb = dev.CreateBuffer(
+                (uint)Marshal.SizeOf<LightsBlock>(),
+                BindFlags.ConstantBuffer,
+                ResourceUsage.Dynamic,
+                CpuAccessFlags.Write);
+
+            beamCb = dev.CreateBuffer(
+                (uint)Marshal.SizeOf<BeamBlock>(),
                 BindFlags.ConstantBuffer,
                 ResourceUsage.Dynamic,
                 CpuAccessFlags.Write);
@@ -586,6 +959,20 @@ float4 PSMain(VSOut i) : SV_Target
                 RenderTargetWriteMask = ColorWriteEnable.All,
             };
             blend = dev.CreateBlendState(bd);
+
+            var abd = new BlendDescription();
+            abd.RenderTarget[0] = new RenderTargetBlendDescription
+            {
+                BlendEnable = true,
+                SourceBlend = Blend.SourceAlpha,
+                DestinationBlend = Blend.One,
+                BlendOperation = BlendOperation.Add,
+                SourceBlendAlpha = Blend.Zero,
+                DestinationBlendAlpha = Blend.One,
+                BlendOperationAlpha = BlendOperation.Add,
+                RenderTargetWriteMask = ColorWriteEnable.All,
+            };
+            additiveBlend = dev.CreateBlendState(abd);
 
             raster = dev.CreateRasterizerState(new RasterizerDescription
             {
@@ -668,6 +1055,26 @@ float4 PSMain(VSOut i) : SV_Target
         return true;
     }
 
+    public readonly record struct SceneLightData(
+        Vector3 Position,
+        Vector3 Direction,
+        Vector3 Color,
+        float Intensity,
+        float Range,
+        float CosOuter,
+        float CosInner,
+        float FalloffFactor,
+        int Shape);
+
+    public readonly record struct VolumetricBeam(
+        Vector3 Position,
+        Vector3 Direction,
+        Vector3 Color,
+        float Range,
+        float HalfAngleRad,
+        float Density,
+        float Level);
+
     public readonly record struct Panel(
         Vector3 Center,
         Vector3 AxisX,
@@ -692,15 +1099,21 @@ float4 PSMain(VSOut i) : SV_Target
         Vector2 UvOffset = default,
         bool Screensaver = false,
         Vector4 LoadBar = default,
-        float PowerAnim = 1f);
+        float PowerAnim = 1f,
+        bool ReceiveLighting = false,
+        int FixtureMode = 0,
+        float FixtureLevel = 1f);
 
     public bool Render(
         int width, int height,
         GameView.CameraState cam,
         ReadOnlySpan<Panel> screens,
-        bool reverseDepth, bool disableOcclusion, bool avoidGameUi)
+        bool reverseDepth, bool disableOcclusion, bool avoidGameUi,
+        ReadOnlySpan<VolumetricBeam> beams = default,
+        ReadOnlySpan<SceneLightData> sceneLights = default,
+        float timeSeconds = 0f)
     {
-        if (!Initialised || screens.Length == 0) return false;
+        if (!Initialised || (screens.Length == 0 && beams.Length == 0)) return false;
         if (game.DepthSrv == null && !disableOcclusion) return false;
         if (!EnsureTarget(width, height)) return false;
 
@@ -727,85 +1140,181 @@ float4 PSMain(VSOut i) : SV_Target
             ctx.PSSetShader(ps);
             ctx.PSSetSampler(0, sampler);
             ctx.PSSetConstantBuffer(0, cb);
+            ctx.PSSetConstantBuffer(1, lightCb);
             ctx.PSSetShaderResource(1, game.DepthSrv);
+            if (game.SceneColorSrv != null)
+                ctx.PSSetShaderResource(3, game.SceneColorSrv);
 
-            if (order.Length < screens.Length)
+            var lightCount = Math.Min(sceneLights.Length, 16);
+            var mappedLights = ctx.Map(lightCb!, MapMode.WriteDiscard);
+            unsafe
             {
-                order = new int[screens.Length];
-                orderKeys = new float[screens.Length];
+                var lDst = (byte*)mappedLights.DataPointer;
+                *(Vector4*)lDst = new Vector4(
+                    lightCount,
+                    game.SceneColorSrv != null ? 1f : 0f,
+                    game.SceneColorWidth,
+                    game.SceneColorHeight);
+                var gDst = (LightGpu*)(lDst + sizeof(Vector4));
+                for (var li = 0; li < lightCount; li++)
+                {
+                    var sl = sceneLights[li];
+                    gDst[li] = new LightGpu
+                    {
+                        PosRange = new Vector4(sl.Position, sl.Range),
+                        DirCosOut = new Vector4(sl.Direction, sl.CosOuter),
+                        ColorInt = new Vector4(sl.Color, sl.Intensity),
+                        Extra = new Vector4(sl.CosInner, sl.FalloffFactor, sl.Shape, 0f),
+                    };
+                }
             }
-
-            for (var i = 0; i < screens.Length; i++)
-            {
-                order[i] = i;
-                orderKeys[i] = Vector3.DistanceSquared(screens[i].Center, cam.Position);
-            }
-
-            Array.Sort(orderKeys, order, 0, screens.Length);
+            ctx.Unmap(lightCb!, 0);
 
             var drew = false;
-            for (var oi = screens.Length - 1; oi >= 0; oi--)
+            if (screens.Length > 0)
             {
-                var panel = screens[order[oi]];
-                if (panel.ContentSrv == 0) continue;
-
-                var p = new Params
+                if (order.Length < screens.Length)
                 {
-                    ViewProj = cam.ViewProjection,
-                    InvViewProj = cam.InverseViewProjection,
-                    CamPos = new Vector4(cam.Position, 0f),
-                    Center = new Vector4(panel.Center, Math.Clamp(panel.Opacity, 0f, 1f)),
-                    AxisX = new Vector4(panel.AxisX, 0f),
-                    AxisY = new Vector4(panel.AxisY, 0f),
-                    Flags = new Vector4(
-                        reverseDepth ? 1f : 0f,
-                        disableOcclusion ? 1f : 0f,
-                        game.RenderWidth > 0 ? game.RenderWidth : width,
-                        game.RenderHeight > 0 ? game.RenderHeight : height),
-                    Flags2 = new Vector4(uiRectCount, MathF.Max(panel.Brightness, 0f), panel.UvOffset.X, panel.UvOffset.Y),
-                    Grade = new Vector4(
-                        MathF.Max(panel.Contrast, 0f),
-                        MathF.Max(panel.Saturation, 0f),
-                        Math.Clamp(panel.EdgeSoftness, 0f, 0.5f),
-                        panel.Screensaver ? 3f : (panel.ClipOutside ? (panel.BlackBacking ? 2f : 1f) : 0f)),
-                    Tint = new Vector4(panel.Tint, 0f),
-                    Uv = new Vector4(panel.UvScale, MathF.Max(panel.Thickness, 0f) * 0.5f, 0f),
-                    Edge = new Vector4(panel.EdgeColour, panel.PowerAnim),
-                    Change = new Vector4(
-                        panel.NextSrv != 0 ? Math.Clamp(panel.ChangeProgress, 0f, 1f) : 0f,
-                        panel.ChangeMode,
-                        panel.NextUvScale.X,
-                        panel.NextUvScale.Y),
-                    Osd = panel.Osd,
-                    LoadBar = panel.LoadBar,
-                };
-
-                if (!TryGetScissor(panel, cam, width, height, out var sx, out var sy, out var sw, out var sh))
-                    (sx, sy, sw, sh) = (0, 0, width, height);
-                ctx.RSSetScissorRect(sx, sy, sw, sh);
-
-                var mapped = ctx.Map(cb!, MapMode.WriteDiscard);
-                unsafe
-                {
-                    var dst = (byte*)mapped.DataPointer;
-                    *(Params*)dst = p;
-
-                    var rectDst = (Vector4*)(dst + Marshal.SizeOf<Params>());
-                    for (var r = 0; r < uiRectCount; r++) rectDst[r] = uiRects[r];
+                    order = new int[screens.Length];
+                    orderKeys = new float[screens.Length];
                 }
-                ctx.Unmap(cb!, 0);
 
-                Marshal.AddRef(panel.ContentSrv);
-                using var content = new ID3D11ShaderResourceView(panel.ContentSrv);
-                ctx.PSSetShaderResource(0, content);
+                for (var i = 0; i < screens.Length; i++)
+                {
+                    order[i] = i;
+                    orderKeys[i] = Vector3.DistanceSquared(screens[i].Center, cam.Position);
+                }
 
-                var nextPtr = panel.NextSrv != 0 ? panel.NextSrv : panel.ContentSrv;
-                Marshal.AddRef(nextPtr);
-                using var nextContent = new ID3D11ShaderResourceView(nextPtr);
-                ctx.PSSetShaderResource(2, nextContent);
+                Array.Sort(orderKeys, order, 0, screens.Length);
 
-                ctx.Draw(3, 0);
-                drew = true;
+                for (var oi = screens.Length - 1; oi >= 0; oi--)
+                {
+                    var panel = screens[order[oi]];
+                    if (panel.ContentSrv == 0 && panel.FixtureMode <= 0) continue;
+
+                    var modeGradeW = panel.FixtureMode > 0
+                        ? 4f
+                        : (panel.Screensaver ? 3f : (panel.ClipOutside ? (panel.BlackBacking ? 2f : 1f) : 0f));
+                    var p = new Params
+                    {
+                        ViewProj = cam.ViewProjection,
+                        InvViewProj = cam.InverseViewProjection,
+                        CamPos = new Vector4(cam.Position, 0f),
+                        Center = new Vector4(panel.Center, Math.Clamp(panel.Opacity, 0f, 1f)),
+                        AxisX = new Vector4(panel.AxisX, 0f),
+                        AxisY = new Vector4(panel.AxisY, 0f),
+                        Flags = new Vector4(
+                            reverseDepth ? 1f : 0f,
+                            disableOcclusion ? 1f : 0f,
+                            game.RenderWidth > 0 ? game.RenderWidth : width,
+                            game.RenderHeight > 0 ? game.RenderHeight : height),
+                        Flags2 = new Vector4(uiRectCount, MathF.Max(panel.Brightness, 0f), panel.UvOffset.X, panel.UvOffset.Y),
+                        Grade = new Vector4(
+                            MathF.Max(panel.Contrast, 0f),
+                            MathF.Max(panel.Saturation, 0f),
+                            Math.Clamp(panel.EdgeSoftness, 0f, 0.5f),
+                            modeGradeW),
+                        Tint = new Vector4(panel.Tint, panel.ReceiveLighting ? 1f : 0f),
+                        Uv = new Vector4(panel.UvScale, MathF.Max(panel.Thickness, 0f) * 0.5f, panel.FixtureLevel),
+                        Edge = new Vector4(panel.EdgeColour, panel.PowerAnim),
+                        Change = new Vector4(
+                            panel.NextSrv != 0 ? Math.Clamp(panel.ChangeProgress, 0f, 1f) : 0f,
+                            panel.ChangeMode,
+                            panel.NextUvScale.X,
+                            panel.NextUvScale.Y),
+                        Osd = panel.Osd,
+                        LoadBar = panel.LoadBar,
+                    };
+
+                    if (!TryGetScissor(panel, cam, width, height, out var sx, out var sy, out var sw, out var sh))
+                        (sx, sy, sw, sh) = (0, 0, width, height);
+                    ctx.RSSetScissorRect(sx, sy, sw, sh);
+
+                    var mapped = ctx.Map(cb!, MapMode.WriteDiscard);
+                    unsafe
+                    {
+                        var dst = (byte*)mapped.DataPointer;
+                        *(Params*)dst = p;
+
+                        var rectDst = (Vector4*)(dst + Marshal.SizeOf<Params>());
+                        for (var r = 0; r < uiRectCount; r++) rectDst[r] = uiRects[r];
+                    }
+                    ctx.Unmap(cb!, 0);
+
+                    if (panel.ContentSrv != 0)
+                    {
+                        Marshal.AddRef(panel.ContentSrv);
+                        using var content = new ID3D11ShaderResourceView(panel.ContentSrv);
+                        ctx.PSSetShaderResource(0, content);
+
+                        var nextPtr = panel.NextSrv != 0 ? panel.NextSrv : panel.ContentSrv;
+                        Marshal.AddRef(nextPtr);
+                        using var nextContent = new ID3D11ShaderResourceView(nextPtr);
+                        ctx.PSSetShaderResource(2, nextContent);
+
+                        ctx.Draw(3, 0);
+                    }
+                    else
+                    {
+                        ctx.PSSetShaderResource(0, null!);
+                        ctx.PSSetShaderResource(2, null!);
+                        ctx.Draw(3, 0);
+                    }
+                    drew = true;
+                }
+            }
+
+            if (beams.Length > 0)
+            {
+                ctx.PSSetShaderResource(0, null!);
+                ctx.PSSetShaderResource(2, null!);
+                ctx.OMSetBlendState(additiveBlend, new Color4(0f, 0f, 0f, 0f), uint.MaxValue);
+                ctx.PSSetShader(psBeam);
+                ctx.PSSetConstantBuffer(2, beamCb);
+
+                for (var bi = 0; bi < beams.Length; bi++)
+                {
+                    var b = beams[bi];
+                    if (b.Level <= 0.002f || b.Density <= 0.002f) continue;
+
+                    var dir = b.Direction.LengthSquared() > 1e-6f
+                        ? Vector3.Normalize(b.Direction)
+                        : -Vector3.UnitY;
+                    var halfRad = Math.Clamp(b.HalfAngleRad, 0.02f, 1.48f);
+                    var bp = new BeamParams
+                    {
+                        ViewProj = cam.ViewProjection,
+                        InvViewProj = cam.InverseViewProjection,
+                        CamPos = new Vector4(cam.Position, timeSeconds),
+                        ApexRange = new Vector4(b.Position, Math.Clamp(b.Range, 0.5f, 35f)),
+                        DirTan = new Vector4(dir, MathF.Tan(halfRad)),
+                        ColorDens = new Vector4(Vector3.Clamp(b.Color, Vector3.Zero, Vector3.One), b.Density * Math.Clamp(b.Level, 0f, 1f)),
+                        Flags = new Vector4(
+                            reverseDepth ? 1f : 0f,
+                            disableOcclusion ? 1f : 0f,
+                            game.RenderWidth > 0 ? game.RenderWidth : width,
+                            game.RenderHeight > 0 ? game.RenderHeight : height),
+                        Flags2 = new Vector4(uiRectCount, MathF.Cos(halfRad), Math.Clamp(b.Level, 0f, 1f), 0f),
+                    };
+
+                    if (!TryGetBeamScissor(b.Position, dir, bp.ApexRange.W, bp.DirTan.W, cam, width, height,
+                            out var bx, out var by, out var bw, out var bh))
+                        (bx, by, bw, bh) = (0, 0, width, height);
+                    ctx.RSSetScissorRect(bx, by, bw, bh);
+
+                    var bMapped = ctx.Map(beamCb!, MapMode.WriteDiscard);
+                    unsafe
+                    {
+                        var dst = (byte*)bMapped.DataPointer;
+                        *(BeamParams*)dst = bp;
+                        var rectDst = (Vector4*)(dst + Marshal.SizeOf<BeamParams>());
+                        for (var r = 0; r < uiRectCount; r++) rectDst[r] = uiRects[r];
+                    }
+                    ctx.Unmap(beamCb!, 0);
+
+                    ctx.Draw(3, 0);
+                    drew = true;
+                }
             }
 
             return drew;
@@ -818,9 +1327,10 @@ float4 PSMain(VSOut i) : SV_Target
         finally
         {
 
-            ctx.PSSetShaderResource(0, null);
-            ctx.PSSetShaderResource(1, null);
-            ctx.PSSetShaderResource(2, null);
+            ctx.PSSetShaderResource(0, null!);
+            ctx.PSSetShaderResource(1, null!);
+            ctx.PSSetShaderResource(2, null!);
+            ctx.PSSetShaderResource(3, null!);
             ctx.OMSetRenderTargets(savedRtvs, savedDsv);
             foreach (var r in savedRtvs) r?.Dispose();
             savedRtvs[0] = null!;
@@ -876,6 +1386,47 @@ float4 PSMain(VSOut i) : SV_Target
         return true;
     }
 
+    private static bool TryGetBeamScissor(
+        Vector3 apex, Vector3 dir, float range, float tanHalfAngle,
+        GameView.CameraState cam, int width, int height,
+        out int x, out int y, out int w, out int h)
+    {
+        x = y = w = h = 0;
+        var up = MathF.Abs(Vector3.Dot(dir, Vector3.UnitY)) < 0.99f ? Vector3.UnitY : Vector3.UnitX;
+        var rx = Vector3.Normalize(Vector3.Cross(up, dir));
+        var ry = Vector3.Normalize(Vector3.Cross(dir, rx));
+        var farCenter = apex + dir * range;
+        var rad = range * tanHalfAngle;
+
+        Span<Vector3> pts = stackalloc Vector3[5];
+        pts[0] = apex;
+        pts[1] = farCenter - rx * rad - ry * rad;
+        pts[2] = farCenter + rx * rad - ry * rad;
+        pts[3] = farCenter + rx * rad + ry * rad;
+        pts[4] = farCenter - rx * rad + ry * rad;
+
+        float minX = float.MaxValue, minY = float.MaxValue;
+        float maxX = float.MinValue, maxY = float.MinValue;
+        foreach (var world in pts)
+        {
+            var clip = Vector4.Transform(new Vector4(world, 1f), cam.ViewProjection);
+            if (clip.W <= 0.0001f) return false;
+            var px = (clip.X / clip.W * 0.5f + 0.5f) * width;
+            var py = (0.5f - clip.Y / clip.W * 0.5f) * height;
+            minX = MathF.Min(minX, px); maxX = MathF.Max(maxX, px);
+            minY = MathF.Min(minY, py); maxY = MathF.Max(maxY, py);
+        }
+
+        var l = Math.Clamp((int)MathF.Floor(minX) - 2, 0, width);
+        var t = Math.Clamp((int)MathF.Floor(minY) - 2, 0, height);
+        var r = Math.Clamp((int)MathF.Ceiling(maxX) + 2, 0, width);
+        var b = Math.Clamp((int)MathF.Ceiling(maxY) + 2, 0, height);
+        if (r <= l || b <= t) return false;
+
+        x = l; y = t; w = r - l; h = b - t;
+        return true;
+    }
+
     public void Dispose()
     {
         targetSrv?.Dispose();
@@ -883,9 +1434,13 @@ float4 PSMain(VSOut i) : SV_Target
         target?.Dispose();
         noDepth?.Dispose();
         raster?.Dispose();
+        additiveBlend?.Dispose();
         blend?.Dispose();
         sampler?.Dispose();
+        beamCb?.Dispose();
+        lightCb?.Dispose();
         cb?.Dispose();
+        psBeam?.Dispose();
         ps?.Dispose();
         vs?.Dispose();
         Initialised = false;

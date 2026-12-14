@@ -22,9 +22,17 @@ public sealed unsafe class GameView : IDisposable
     private Format depthFormat = Format.Unknown;
     private uint sampleCount, sampleQuality;
 
+    private ID3D11Texture2D? sceneColorCopy;
+    private ID3D11ShaderResourceView? sceneColorSrv;
+    private uint sceneColorWidth, sceneColorHeight;
+    private Format sceneColorFormat = Format.Unknown;
+
     public ID3D11Device? Device => device;
     public ID3D11DeviceContext? Context => context;
     public ID3D11ShaderResourceView? DepthSrv => depthSrv;
+    public ID3D11ShaderResourceView? SceneColorSrv => sceneColorSrv;
+    public uint SceneColorWidth => sceneColorWidth;
+    public uint SceneColorHeight => sceneColorHeight;
 
     public float RenderWidth { get; private set; }
     public float RenderHeight { get; private set; }
@@ -148,6 +156,91 @@ public sealed unsafe class GameView : IDisposable
                 : ShaderResourceViewDimension.Texture2D,
             Texture2D = new Texture2DShaderResourceView { MipLevels = 1u, MostDetailedMip = 0u },
         });
+    }
+
+    private readonly ID3D11RenderTargetView[] colorCaptureRtvs = new ID3D11RenderTargetView[1];
+
+    public void CaptureSceneColor()
+    {
+        if (!Ready) return;
+        colorCaptureRtvs[0] = null!;
+        ID3D11DepthStencilView? dsv = null;
+        try
+        {
+            context!.OMGetRenderTargets(1u, colorCaptureRtvs, out dsv);
+            var rtv = colorCaptureRtvs[0];
+            if (rtv == null) return;
+
+            using var res = rtv.Resource;
+            if (res == null) return;
+            using var src = res.QueryInterfaceOrNull<ID3D11Texture2D>();
+            if (src == null) return;
+
+            var desc = src.Description;
+            if (desc.SampleDescription.Count > 1 || desc.Width == 0 || desc.Height == 0)
+            {
+                sceneColorSrv?.Dispose();
+                sceneColorCopy?.Dispose();
+                sceneColorSrv = null;
+                sceneColorCopy = null;
+                return;
+            }
+
+            if (sceneColorCopy == null
+                || sceneColorWidth != desc.Width
+                || sceneColorHeight != desc.Height
+                || sceneColorFormat != desc.Format)
+            {
+                sceneColorSrv?.Dispose();
+                sceneColorCopy?.Dispose();
+                sceneColorSrv = null;
+                sceneColorCopy = null;
+
+                sceneColorWidth = desc.Width;
+                sceneColorHeight = desc.Height;
+                sceneColorFormat = desc.Format;
+
+                sceneColorCopy = device!.CreateTexture2D(new Texture2DDescription
+                {
+                    Width = desc.Width,
+                    Height = desc.Height,
+                    MipLevels = 1u,
+                    ArraySize = 1u,
+                    Format = desc.Format,
+                    SampleDescription = new SampleDescription(1, 0),
+                    Usage = ResourceUsage.Default,
+                    BindFlags = BindFlags.ShaderResource,
+                    CPUAccessFlags = CpuAccessFlags.None,
+                });
+
+                var srvFormat = desc.Format switch
+                {
+                    Format.R8G8B8A8_Typeless => Format.R8G8B8A8_UNorm,
+                    Format.B8G8R8A8_Typeless => Format.B8G8R8A8_UNorm,
+                    Format.R10G10B10A2_Typeless => Format.R10G10B10A2_UNorm,
+                    Format.R16G16B16A16_Typeless => Format.R16G16B16A16_Float,
+                    _ => desc.Format,
+                };
+
+                sceneColorSrv = device.CreateShaderResourceView(sceneColorCopy, new ShaderResourceViewDescription
+                {
+                    Format = srvFormat,
+                    ViewDimension = ShaderResourceViewDimension.Texture2D,
+                    Texture2D = new Texture2DShaderResourceView { MipLevels = 1u, MostDetailedMip = 0u },
+                });
+            }
+
+            context.CopyResource(sceneColorCopy!, src);
+        }
+        catch
+        {
+        }
+        finally
+        {
+            colorCaptureRtvs[0]?.Dispose();
+            colorCaptureRtvs[0] = null!;
+            dsv?.Dispose();
+        }
     }
 
     public readonly record struct CameraState(
@@ -337,10 +430,14 @@ public sealed unsafe class GameView : IDisposable
 
     public void Dispose()
     {
+        sceneColorSrv?.Dispose();
+        sceneColorCopy?.Dispose();
         depthSrv?.Dispose();
         depthCopy?.Dispose();
 
         context?.Dispose();
+        sceneColorSrv = null;
+        sceneColorCopy = null;
         depthSrv = null;
         depthCopy = null;
         context = null;

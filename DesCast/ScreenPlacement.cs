@@ -33,6 +33,12 @@ public class ScreenPlacement
         Point = 2,
     }
 
+    public enum HouseLightFixture
+    {
+        None = 0,
+        SquareCeilingLamp = 1,
+    }
+
     public EmitterKind Kind { get; set; } = EmitterKind.Video;
 
     public IdleScreenMode IdleMode { get; set; } = IdleScreenMode.NoSource;
@@ -140,6 +146,14 @@ public class ScreenPlacement
     public float LightOffset { get; set; } = 0.5f;
 
     public float LightFadeSeconds { get; set; } = 2.5f;
+
+    public HouseLightFixture LightFixture { get; set; } = HouseLightFixture.None;
+
+    public float LightFixtureSize { get; set; } = 0.70f;
+
+    public bool LightVolumetric { get; set; } = false;
+
+    public float LightBeamDensity { get; set; } = 0.45f;
 
     [NonSerialized] internal float LastFade = 1f;
     [NonSerialized] internal bool LightDimmed;
