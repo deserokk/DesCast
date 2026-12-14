@@ -653,6 +653,13 @@ public sealed class BuildWindow : Window
             {
                 s.FitToImage = false;
                 s.Fit = ScreenPlacement.Fitting.Letterbox;
+                s.AmbientLight = MatchSurface(s) == 0 || s.Brightness >= 0.95f;
+                if (s.Kind == ScreenPlacement.EmitterKind.Video)
+                {
+                    if (MathF.Abs(s.LightIntensity - 1.6f) < 0.05f) s.LightIntensity = 1.0f;
+                    if (MathF.Abs(s.LightRange - 8.0f) < 0.1f) s.LightRange = 5.0f;
+                    if (MathF.Abs(s.LightOffset - 0.5f) < 0.05f) s.LightOffset = 0.35f;
+                }
             }
             s.Kind = nextKind;
             dirty = true;
@@ -1405,14 +1412,16 @@ public sealed class BuildWindow : Window
         Chrome.EndCard();
         }
 
-        if (s.Kind == ScreenPlacement.EmitterKind.Video)
+        if (s.Kind is ScreenPlacement.EmitterKind.Video or ScreenPlacement.EmitterKind.Info)
         {
             Chrome.BeginCard();
             var amb = s.AmbientLight;
             var ambY = ImGui.GetCursorPosY();
             if (Chrome.Toggle("##amb_tog", ref amb)) { s.AmbientLight = amb; dirty = true; }
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Cast a real-time point light in front of this screen matched to the video's colors");
+                ImGui.SetTooltip(s.Kind == ScreenPlacement.EmitterKind.Info
+                    ? "Cast a soft forward glow sampled once from the displayed image (best for backlit panels)"
+                    : "Cast a real-time light in front of this screen matched to the video's colors");
             ImGui.SameLine(0f, 6f * scale);
             ImGui.SetCursorPosY(ambY + textOffsetY);
             ImGui.TextUnformatted("Ambient Bounce");
@@ -1475,6 +1484,8 @@ public sealed class BuildWindow : Window
                     s.Contrast = preset.Contrast;
                     s.Saturation = preset.Saturation;
                     s.Tint = preset.Tint;
+                    if (s.Kind == ScreenPlacement.EmitterKind.Info)
+                        s.AmbientLight = i == 0;
                     dirty = true;
                 }
                 ImGui.EndCombo();

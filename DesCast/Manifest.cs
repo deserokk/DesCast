@@ -145,6 +145,7 @@ public sealed class ManifestScreen
             "video" => ScreenPlacement.EmitterKind.Video,
             _ => AllMusicSources(srcs) ? ScreenPlacement.EmitterKind.Music : ScreenPlacement.EmitterKind.Video,
         };
+        var isInfo = parsedKind == ScreenPlacement.EmitterKind.Info;
         var isLegacyVideoFit = parsedKind == ScreenPlacement.EmitterKind.Video && SmartSize is null && Fit;
 
         return new ScreenPlacement
@@ -164,13 +165,13 @@ public sealed class ManifestScreen
             DampenerAggression = DampenerAggression is { } da ? Math.Clamp(da, 0f, 100f) : 50f,
             PriorityGroup = ScreenPlacement.NormaliseChannel(PriorityGroup),
             Priority = Priority ?? 0,
-            AmbientLight = AmbientLight ?? parsedKind == ScreenPlacement.EmitterKind.Video,
+            AmbientLight = AmbientLight ?? (parsedKind == ScreenPlacement.EmitterKind.Video || (isInfo && Brightness >= 0.95f)),
             LightColor = LightColor is { Length: >= 3 } lc
                 ? new Vector3(lc[0], lc[1], lc[2])
                 : new Vector3(1.0f, 0.88f, 0.72f),
-            LightIntensity = LightIntensity is > 0.01f ? LightIntensity.Value : 1.6f,
-            LightRange = LightRange is > 0.5f ? LightRange.Value : 8.0f,
-            LightOffset = LightOffset is > 0.05f ? LightOffset.Value : 0.5f,
+            LightIntensity = LightIntensity is > 0.01f ? LightIntensity.Value : (isInfo ? 1.0f : 1.6f),
+            LightRange = LightRange is > 0.5f ? LightRange.Value : (isInfo ? 5.0f : 8.0f),
+            LightOffset = LightOffset is > 0.05f ? LightOffset.Value : (isInfo ? 0.35f : 0.5f),
             LightFadeSeconds = LightFade is > 0.1f ? LightFade.Value : 2.5f,
             LightShape = LightShape?.ToLowerInvariant() switch
             {
@@ -239,8 +240,8 @@ public sealed class ManifestScreen
 
     public static ManifestScreen From(ScreenPlacement s, string whereLabel)
     {
-        var hasLight = s.Kind == ScreenPlacement.EmitterKind.HouseLight
-                       || (s.Kind == ScreenPlacement.EmitterKind.Video && s.AmbientLight);
+        var hasAmbient = s.Kind is ScreenPlacement.EmitterKind.Video or ScreenPlacement.EmitterKind.Info && s.AmbientLight;
+        var hasLight = s.Kind == ScreenPlacement.EmitterKind.HouseLight || hasAmbient;
         return new()
         {
             Id = Guid.NewGuid().ToString("N")[..8],
@@ -279,13 +280,15 @@ public sealed class ManifestScreen
             DampenerAggression = s.Kind == ScreenPlacement.EmitterKind.Dampener ? s.DampenerAggression : null,
             PriorityGroup = s.PriorityGroup.Length > 0 ? s.PriorityGroup : null,
             Priority = s.Priority != 0 ? s.Priority : null,
-            AmbientLight = s.Kind == ScreenPlacement.EmitterKind.Video && s.AmbientLight ? true : null,
+            AmbientLight = s.Kind is ScreenPlacement.EmitterKind.Video or ScreenPlacement.EmitterKind.Info
+                ? s.AmbientLight
+                : null,
             LightColor = s.Kind == ScreenPlacement.EmitterKind.HouseLight
                 ? new[] { s.LightColor.X, s.LightColor.Y, s.LightColor.Z }
                 : null,
             LightIntensity = hasLight ? s.LightIntensity : null,
             LightRange = hasLight ? s.LightRange : null,
-            LightOffset = s.Kind == ScreenPlacement.EmitterKind.Video && s.AmbientLight ? s.LightOffset : null,
+            LightOffset = hasAmbient ? s.LightOffset : null,
             LightFade = s.Kind == ScreenPlacement.EmitterKind.HouseLight ? s.LightFadeSeconds : null,
             LightShape = s.Kind == ScreenPlacement.EmitterKind.HouseLight ? s.LightShape.ToString().ToLowerInvariant() : null,
             LightAngle = s.Kind == ScreenPlacement.EmitterKind.HouseLight ? s.LightAngle : null,

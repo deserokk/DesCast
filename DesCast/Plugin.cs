@@ -131,6 +131,8 @@ public sealed class Plugin : IDalamudPlugin
 
         public AnimatedImage? Animation;
 
+        public Vector3? AmbientRgb;
+
         public VlcVideo? Video;
 
         public void ReleaseContent()
@@ -1279,8 +1281,9 @@ public sealed class Plugin : IDalamudPlugin
                 var s = screens[i];
                 if (!s.Enabled) continue;
 
-                if (s.Kind == ScreenPlacement.EmitterKind.Video && s.AmbientLight)
+                if (s.Kind is ScreenPlacement.EmitterKind.Video or ScreenPlacement.EmitterKind.Info && s.AmbientLight)
                 {
+                    var isInfo = s.Kind == ScreenPlacement.EmitterKind.Info;
                     Vector3 rgb = Vector3.Zero;
                     var hasRgb = false;
                     if (s.Powered)
@@ -1289,7 +1292,23 @@ public sealed class Plugin : IDalamudPlugin
                         if (slides.Count > 0)
                         {
                             var active = SlideAt(slides, s, RelayNow(), 0);
-                            if (active.Length > 0
+                            if (isInfo)
+                            {
+                                if (IsTextSource(active))
+                                {
+                                    rgb = new Vector3(0.86f, 0.90f, 0.96f);
+                                    hasRgb = true;
+                                }
+                                else if (active.Length > 0
+                                    && content.TryGetValue(NormalisePath(active), out var ice)
+                                    && !ice.Loading
+                                    && (ice.Wrap is not null || ice.Animation is not null))
+                                {
+                                    rgb = ice.AmbientRgb ?? new Vector3(0.86f, 0.90f, 0.96f);
+                                    hasRgb = true;
+                                }
+                            }
+                            else if (active.Length > 0
                                 && content.TryGetValue(NormalisePath(active), out var ce)
                                 && ce.Video is { Running: true, AudioOnly: false } vid
                                 && vid.TryGetAmbientRgb(out var sampledRgb))
@@ -1300,8 +1319,16 @@ public sealed class Plugin : IDalamudPlugin
                         }
                     }
 
+                    if (hasRgb && isInfo)
+                        rgb = Vector3.Clamp(rgb * Vector3.Clamp(s.Tint, Vector3.Zero, Vector3.One), Vector3.Zero, Vector3.One);
+
                     var rot = Quaternion.CreateFromRotationMatrix(s.RotationMatrix);
-                    var level = s.Powered && hasRgb ? Math.Clamp(s.LastFade, 0f, 1f) : 0f;
+                    var level = s.Powered && hasRgb
+                        ? (isInfo ? Math.Clamp(s.Opacity, 0f, 1f) : Math.Clamp(s.LastFade, 0f, 1f))
+                        : 0f;
+                    var baseIntensity = isInfo
+                        ? s.LightIntensity * Math.Clamp(s.Brightness, 0.05f, 1.5f)
+                        : s.LightIntensity;
                     lightRequestsStaging.Add(new WorldLightManager.LightRequest(
                         "amb:" + VolumeControl.KeyFor(s),
                         RenderLightShape.SpotLight,
@@ -1310,16 +1337,16 @@ public sealed class Plugin : IDalamudPlugin
                         Vector3.One,
                         rgb,
                         IsAmbientBounce: true,
-                        BaseIntensity: s.LightIntensity,
+                        BaseIntensity: baseIntensity,
                         TargetLevel: level,
                         Range: s.LightRange,
-                        SpotAngleDegrees: 140f,
-                        AngularFalloffDegrees: 80f,
-                        FalloffFactor: 1.5f,
+                        SpotAngleDegrees: isInfo ? 130f : 140f,
+                        AngularFalloffDegrees: 85f,
+                        FalloffFactor: isInfo ? 1.8f : 1.5f,
                         Specular: false,
                         CastShadows: false,
-                        FadeUpSeconds: 0.25f,
-                        FadeDownSeconds: 0.25f));
+                        FadeUpSeconds: isInfo ? 0.35f : 0.25f,
+                        FadeDownSeconds: isInfo ? 0.35f : 0.25f));
                 }
                 else if (s.Kind == ScreenPlacement.EmitterKind.HouseLight)
                 {
@@ -2249,6 +2276,7 @@ public sealed class Plugin : IDalamudPlugin
                     entry.Aspect = animation.Aspect;
                     entry.Bytes = animation.Bytes;
                     entry.Note = animation.Compromise;
+                    entry.AmbientRgb = ImageDecode.TrySampleAmbientRgb(bytes);
                     entry.Animation = animation;
                     entry.Loading = false;
                 }
@@ -2261,12 +2289,14 @@ public sealed class Plugin : IDalamudPlugin
                     IDalamudTextureWrap wrap;
                     if (scaled != null)
                     {
+                        entry.AmbientRgb = ImageDecode.SampleBgraAmbientRgb(scaled, sw, sh);
                         wrap = ImageDecode.Upload(scaled, sw, sh, $"DesCast {System.IO.Path.GetFileName(path)}");
                         entry.Note = $"Scaled from {ow}×{oh} to {sw}×{sh} — "
                                    + $"{(long)ow * oh * 4 / (1024 * 1024)} MB down to {(long)sw * sh * 4 / (1024 * 1024)} MB.";
                     }
                     else
                     {
+                        entry.AmbientRgb = ImageDecode.TrySampleAmbientRgb(bytes);
                         wrap = await Textures.CreateFromImageAsync(bytes).ConfigureAwait(false);
                     }
 

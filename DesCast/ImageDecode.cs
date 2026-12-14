@@ -3,6 +3,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using Dalamud.Interface.Textures;
 using Dalamud.Interface.Textures.TextureWraps;
@@ -76,4 +77,73 @@ internal static class ImageDecode
 
     public static IDalamudTextureWrap Upload(Bitmap bmp, int w, int h, string name)
         => Upload(ToBgra(bmp, w, h), w, h, name);
+
+    public static Vector3 SampleBgraAmbientRgb(byte[] bgra, int width, int height)
+    {
+        if (width <= 0 || height <= 0 || bgra.Length < width * height * 4)
+            return new Vector3(0.85f, 0.90f, 0.96f);
+
+        var x0 = Math.Clamp((int)(width * 0.15f), 0, width - 1);
+        var x1 = Math.Clamp((int)(width * 0.85f), x0 + 1, width);
+        var y0 = Math.Clamp((int)(height * 0.15f), 0, height - 1);
+        var y1 = Math.Clamp((int)(height * 0.85f), y0 + 1, height);
+
+        var stepX = Math.Max(1, (x1 - x0) / 16);
+        var stepY = Math.Max(1, (y1 - y0) / 16);
+
+        double sumR = 0, sumG = 0, sumB = 0;
+        var count = 0;
+        for (var y = y0; y < y1; y += stepY)
+        {
+            var rowBase = y * width * 4;
+            for (var x = x0; x < x1; x += stepX)
+            {
+                var idx = rowBase + x * 4;
+                var a = bgra[idx + 3];
+                if (a < 16) continue;
+                sumB += bgra[idx] / 255.0;
+                sumG += bgra[idx + 1] / 255.0;
+                sumR += bgra[idx + 2] / 255.0;
+                count++;
+            }
+        }
+
+        if (count == 0) return new Vector3(0.85f, 0.90f, 0.96f);
+        return new Vector3((float)(sumR / count), (float)(sumG / count), (float)(sumB / count));
+    }
+
+    public static Vector3? TrySampleAmbientRgb(byte[] bytes)
+    {
+        if (bytes.Length == 0) return null;
+        try
+        {
+            using var ms = new MemoryStream(bytes, writable: false);
+            using var image = Image.FromStream(ms, useEmbeddedColorManagement: false, validateImageData: false);
+            var w = image.Width;
+            var h = image.Height;
+            if (w <= 0 || h <= 0) return null;
+
+            var sx = (int)(w * 0.15f);
+            var sy = (int)(h * 0.15f);
+            var sw = Math.Max(1, (int)(w * 0.70f));
+            var sh = Math.Max(1, (int)(h * 0.70f));
+
+            const int grid = 16;
+            using var bmp = new Bitmap(grid, grid, PixelFormat.Format32bppArgb);
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.InterpolationMode = InterpolationMode.Bilinear;
+                g.CompositingMode = CompositingMode.SourceCopy;
+                g.Clear(Color.Transparent);
+                g.DrawImage(image, new Rectangle(0, 0, grid, grid), new Rectangle(sx, sy, sw, sh), GraphicsUnit.Pixel);
+            }
+
+            var bgra = ToBgra(bmp, grid, grid);
+            return SampleBgraAmbientRgb(bgra, grid, grid);
+        }
+        catch
+        {
+            return null;
+        }
+    }
 }
