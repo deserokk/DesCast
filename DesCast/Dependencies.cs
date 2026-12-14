@@ -6,6 +6,7 @@ using System.IO.Compression;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -157,11 +158,57 @@ internal sealed class Dependencies : IDisposable
     {
         AllowAutoRedirect = false,
         AutomaticDecompression = DecompressionMethods.None,
-        ConnectTimeout = TimeSpan.FromSeconds(20),
+        ConnectTimeout = TimeSpan.FromSeconds(30),
+        ConnectCallback = ConnectIpv4FirstAsync,
     })
     {
         Timeout = Timeout.InfiniteTimeSpan,
     };
+
+    private static async ValueTask<Stream> ConnectIpv4FirstAsync(
+        SocketsHttpConnectionContext context, CancellationToken token)
+    {
+        var addrs = await Dns.GetHostAddressesAsync(context.DnsEndPoint.Host, token).ConfigureAwait(false);
+        Array.Sort(addrs, (a, b) =>
+        {
+            var ka = a.AddressFamily == AddressFamily.InterNetwork ? 0 : 1;
+            var kb = b.AddressFamily == AddressFamily.InterNetwork ? 0 : 1;
+            return ka.CompareTo(kb);
+        });
+
+        Exception? last = null;
+        foreach (var addr in addrs)
+        {
+            var sock = new Socket(addr.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
+            {
+                NoDelay = true,
+            };
+            using var perAddr = CancellationTokenSource.CreateLinkedTokenSource(token);
+            perAddr.CancelAfter(TimeSpan.FromSeconds(10));
+            try
+            {
+                await sock.ConnectAsync(addr, context.DnsEndPoint.Port, perAddr.Token).ConfigureAwait(false);
+                return new NetworkStream(sock, ownsSocket: true);
+            }
+            catch (Exception ex) when (!token.IsCancellationRequested)
+            {
+                sock.Dispose();
+                last = ex;
+            }
+            catch
+            {
+                sock.Dispose();
+                throw;
+            }
+        }
+
+        throw last ?? new HttpRequestException($"Could not connect to {context.DnsEndPoint.Host}.");
+    }
+
+    private static string FormatException(Exception ex)
+        => ex.InnerException is { } inner
+            ? $"{ex.GetType().Name}: {ex.Message} ({inner.GetType().Name}: {inner.Message})"
+            : $"{ex.GetType().Name}: {ex.Message}";
 
     private const int MaxRedirects = 5;
 
@@ -424,7 +471,7 @@ internal sealed class Dependencies : IDisposable
         catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
-            Append("yt-dlp: " + ex.Message);
+            Append("yt-dlp: " + FormatException(ex));
             Fail(DependencyKind.YtDlp, Humanise(ex, "yt-dlp"));
         }
     }
@@ -479,7 +526,7 @@ internal sealed class Dependencies : IDisposable
         catch (Exception ex)
         {
             Fail(DependencyKind.JsRuntime, Humanise(ex, "Deno"));
-            Append("Deno: " + ex.Message);
+            Append("Deno: " + FormatException(ex));
         }
     }
 
@@ -527,7 +574,7 @@ internal sealed class Dependencies : IDisposable
         catch (Exception ex)
         {
             Fail(DependencyKind.FFmpeg, Humanise(ex, "ffmpeg"));
-            Append("ffmpeg: " + ex.Message);
+            Append("ffmpeg: " + FormatException(ex));
         }
     }
 
@@ -571,7 +618,7 @@ internal sealed class Dependencies : IDisposable
         catch (Exception ex)
         {
             Fail(DependencyKind.LibVlc, Humanise(ex, "LibVLC"));
-            Append("LibVLC: " + ex.Message);
+            Append("LibVLC: " + FormatException(ex));
         }
     }
 
@@ -1048,7 +1095,7 @@ internal sealed class Dependencies : IDisposable
     private static string Humanise(Exception ex, string what) => ex switch
     {
         HttpRequestException =>
-            $"{what} could not be downloaded — GitHub was unreachable. Check your internet "
+            $"{what} could not be downloaded — the download server was unreachable. Check your internet "
             + "connection and type /descast deps again.",
 
         TaskCanceledException or TimeoutException =>
