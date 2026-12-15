@@ -41,6 +41,22 @@ internal sealed class DownloadCache
     private string BodyPath(string key) => Path.Combine(root.FullName, key + ".bin");
     private string MetaPath(string key) => Path.Combine(root.FullName, key + ".json");
 
+    public bool IsFresh(string url)
+    {
+        try
+        {
+            var key = KeyFor(url);
+            var meta = ReadMeta(key);
+            if (meta == null) return false;
+            if (DateTimeOffset.UtcNow - meta.CheckedAt >= Freshness) return false;
+            return File.Exists(BodyPath(key));
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public async Task<byte[]> GetAsync(
         string url,
         Func<string?, string?, Task<(byte[]? Body, string? ETag, string? LastModified)>> fetch)
@@ -95,11 +111,17 @@ internal sealed class DownloadCache
 
     private void Store(string key, string url, byte[] bytes, string? etag, string? lastModified)
     {
+        string? tmpBody = null;
         try
         {
             if (!root.Exists) root.Create();
 
-            File.WriteAllBytes(BodyPath(key), bytes);
+            var bodyPath = BodyPath(key);
+            tmpBody = bodyPath + ".tmp." + Guid.NewGuid().ToString("N");
+            File.WriteAllBytes(tmpBody, bytes);
+            File.Move(tmpBody, bodyPath, overwrite: true);
+            tmpBody = null;
+
             WriteMeta(key, new Meta
             {
                 Url = MediaResolver.Redact(url),
@@ -112,6 +134,7 @@ internal sealed class DownloadCache
         }
         catch (Exception ex)
         {
+            if (tmpBody != null) { try { File.Delete(tmpBody); } catch { } }
 
             Plugin.Log.Warning(
                 LogScrub.Clean($"Could not cache '{url}': {ex.Message}"));
@@ -134,13 +157,19 @@ internal sealed class DownloadCache
 
     private void WriteMeta(string key, Meta meta)
     {
+        string? tmpMeta = null;
         try
         {
             if (!root.Exists) root.Create();
-            File.WriteAllText(MetaPath(key), Newtonsoft.Json.JsonConvert.SerializeObject(meta));
+            var metaPath = MetaPath(key);
+            tmpMeta = metaPath + ".tmp." + Guid.NewGuid().ToString("N");
+            File.WriteAllText(tmpMeta, Newtonsoft.Json.JsonConvert.SerializeObject(meta));
+            File.Move(tmpMeta, metaPath, overwrite: true);
+            tmpMeta = null;
         }
         catch (Exception ex)
         {
+            if (tmpMeta != null) { try { File.Delete(tmpMeta); } catch { } }
             Plugin.Log.Warning($"Could not write cache metadata: {ex.Message}");
         }
     }

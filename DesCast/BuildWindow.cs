@@ -1522,6 +1522,20 @@ public sealed class BuildWindow : Window
                     dirty = true;
                 }
             }
+
+            if (s.Kind == ScreenPlacement.EmitterKind.Info)
+            {
+                ImGui.Spacing();
+                var glowPct = Math.Clamp(s.NeonGlow * 100f, 0f, 100f);
+                ImGui.SetNextItemWidth(controlW);
+                if (ImGui.SliderFloat("Neon Glow##info_glow", ref glowPct, 0f, 100f, "%.0f%%"))
+                {
+                    s.NeonGlow = Math.Clamp(glowPct / 100f, 0f, 1f);
+                    dirty = true;
+                }
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Soft colored bloom halo around bright strokes (great for transparent neon PNGs). Works with or without Ambient Bounce.");
+            }
             Chrome.EndCard();
         }
 

@@ -155,6 +155,8 @@ public class ScreenPlacement
 
     public float LightBeamDensity { get; set; } = 0.45f;
 
+    public float NeonGlow { get; set; } = 0f;
+
     [NonSerialized] internal float LastFade = 1f;
     [NonSerialized] internal bool LightDimmed;
 

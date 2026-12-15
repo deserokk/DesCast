@@ -133,12 +133,19 @@ public sealed class Plugin : IDalamudPlugin
 
         public Vector3? AmbientRgb;
 
+        public IDalamudTextureWrap? GlowWrap;
+
+        public bool GlowRequested;
+
         public VlcVideo? Video;
 
         public void ReleaseContent()
         {
             Wrap?.Dispose();
             Wrap = null;
+            GlowWrap?.Dispose();
+            GlowWrap = null;
+            GlowRequested = false;
             Animation?.Dispose();
             Animation = null;
 
@@ -192,6 +199,15 @@ public sealed class Plugin : IDalamudPlugin
     private const int MaxConcurrentLoads = 1;
 
     private int loadsInFlight;
+
+    private static readonly long YardPollIntervalTicks = System.Diagnostics.Stopwatch.Frequency / 2;
+    private static readonly long YardDwellTicks = System.Diagnostics.Stopwatch.Frequency * 2;
+    private const int MaxYardPrefetchImages = 32;
+    private long nextYardPollTicks;
+    private GameView.OutdoorPlot? yardCandidatePlot;
+    private long yardCandidateSinceTicks;
+    private GameView.OutdoorPlot? yardPrefetchedPlot;
+    private System.Threading.CancellationTokenSource? yardPrefetchCts;
 
     internal IReadOnlyDictionary<string, string> ContentErrors
     {
@@ -1227,6 +1243,7 @@ public sealed class Plugin : IDalamudPlugin
         FrameCost.Mark(FrameCost.Slot.Keys);
 
         TickDynamicLights();
+        TickYardPrefetch();
 
         if (System.Threading.Volatile.Read(ref videosWithAudio) == 0) return;
 
@@ -1252,6 +1269,169 @@ public sealed class Plugin : IDalamudPlugin
         }
 
         FrameCost.Mark(FrameCost.Slot.Spatial);
+    }
+
+    private void CancelYardPrefetch()
+    {
+        var cts = yardPrefetchCts;
+        if (cts is null) return;
+        yardPrefetchCts = null;
+        try { cts.Cancel(); } catch { }
+        try { cts.Dispose(); } catch { }
+    }
+
+    private void TickYardPrefetch()
+    {
+        var now = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (now < nextYardPollTicks) return;
+        nextYardPollTicks = now + YardPollIntervalTicks;
+
+        if (!Dormancy.Awake || !Config.Enabled || !Config.PrefetchYardImages || !ClientState.IsLoggedIn)
+        {
+            CancelYardPrefetch();
+            yardCandidatePlot = null;
+            yardPrefetchedPlot = null;
+            return;
+        }
+
+        var plot = Game.GetOutdoorPlot();
+        if (plot is not { } p)
+        {
+            CancelYardPrefetch();
+            yardCandidatePlot = null;
+            yardPrefetchedPlot = null;
+            return;
+        }
+
+        if (yardPrefetchedPlot == p) return;
+
+        if (yardCandidatePlot != p)
+        {
+            CancelYardPrefetch();
+            yardCandidatePlot = p;
+            yardCandidateSinceTicks = now;
+            return;
+        }
+
+        if (now - yardCandidateSinceTicks < YardDwellTicks) return;
+
+        yardPrefetchedPlot = p;
+
+        List<string>? sources = null;
+        HashSet<string>? seen = null;
+        try
+        {
+            void CollectFrom(IReadOnlyList<ScreenPlacement> list, bool checkOwned)
+            {
+                for (var i = 0; i < list.Count; i++)
+                {
+                    var s = list[i];
+                    if (!s.Enabled || !s.Powered) continue;
+                    if (s.Kind is ScreenPlacement.EmitterKind.Music
+                        or ScreenPlacement.EmitterKind.Dampener
+                        or ScreenPlacement.EmitterKind.HouseLight) continue;
+                    if (!p.MatchesHouseId(s.HouseId)) continue;
+                    if (checkOwned && Rooms.HasOwnedRoomFor(s.HouseId.ToString())) continue;
+
+                    for (var j = 0; j < s.Sources.Count; j++)
+                    {
+                        var norm = NormalisePath(s.Sources[j]);
+                        if (norm.Length == 0 || !IsWebUrl(norm) || IsTextSource(norm) || IsPlayableMedia(norm))
+                            continue;
+                        seen ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        if (seen.Add(norm))
+                        {
+                            sources ??= new List<string>(16);
+                            sources.Add(norm);
+                        }
+                    }
+                }
+            }
+
+            CollectFrom(Rooms.Screens, checkOwned: false);
+            CollectFrom(Config.Screens, checkOwned: true);
+        }
+        catch (InvalidOperationException)
+        {
+            yardPrefetchedPlot = null;
+            return;
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            yardPrefetchedPlot = null;
+            return;
+        }
+
+        if (sources is not { Count: > 0 }) return;
+
+        CancelYardPrefetch();
+        var cts = new System.Threading.CancellationTokenSource();
+        yardPrefetchCts = cts;
+        var ct = cts.Token;
+
+        _ = System.Threading.Tasks.Task.Run(async () =>
+        {
+            try
+            {
+                var urls = new List<string>(Math.Min(MaxYardPrefetchImages, sources.Count * 4));
+                var urlSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                for (var i = 0; i < sources.Count && urls.Count < MaxYardPrefetchImages; i++)
+                {
+                    if (ct.IsCancellationRequested) return;
+                    var src = sources[i];
+
+                    if (Albums.IsAlbum(src))
+                    {
+                        try
+                        {
+                            var albumImages = await Albums.PrefetchAsync(src, ct).ConfigureAwait(false);
+                            for (var j = 0; j < albumImages.Count && urls.Count < MaxYardPrefetchImages; j++)
+                            {
+                                var img = NormalisePath(albumImages[j]);
+                                if (img.Length > 0 && IsWebUrl(img) && !IsTextSource(img) && !IsPlayableMedia(img) && urlSeen.Add(img))
+                                    urls.Add(img);
+                            }
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            return;
+                        }
+                        catch (Exception ex)
+                        {
+                            Log.Debug(LogScrub.Clean($"[prefetch] album skipped '{src}': {ex.Message}"));
+                        }
+                    }
+                    else if (urlSeen.Add(src))
+                    {
+                        urls.Add(src);
+                    }
+                }
+
+                for (var i = 0; i < urls.Count; i++)
+                {
+                    if (ct.IsCancellationRequested) return;
+                    var url = urls[i];
+                    if (Cache.IsFresh(url)) continue;
+
+                    try
+                    {
+                        await FetchImageAsync(url).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Debug(LogScrub.Clean($"[prefetch] skipped '{url}': {ex.Message}"));
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        });
     }
 
     internal readonly SpatialAudio Spatial = new();
@@ -1961,7 +2141,7 @@ public sealed class Plugin : IDalamudPlugin
 
             if (s.Kind == ScreenPlacement.EmitterKind.Dampener) continue;
 
-            var receiveLight = s.Kind == ScreenPlacement.EmitterKind.Info && !s.AmbientLight;
+            var receiveLight = s.Kind == ScreenPlacement.EmitterKind.Info && !s.AmbientLight && s.NeonGlow <= 0.001f;
 
             var powerAnimLevel = s.Powered ? 1f : 0f;
             if (s.Kind == ScreenPlacement.EmitterKind.Video && !buildWindow.IsOpen)
@@ -2187,6 +2367,16 @@ public sealed class Plugin : IDalamudPlugin
             s.LastFade = fade * (onPowerAnim < 0.999f ? onPowerAnim : 1f);
 
             if (receiveLight) anyReceiveLightingThisFrame = true;
+            nint glowSrv = 0;
+            var glowStrength = 0f;
+            var cardHandle = PlacementCardHandle();
+            if (s.Kind == ScreenPlacement.EmitterKind.Info && s.NeonGlow > 0.001f
+                && !receiveLight && activeSlide.Length > 0 && handle != cardHandle)
+            {
+                glowSrv = GetGlowHandle(activeSlide);
+                if (glowSrv != 0) glowStrength = Math.Clamp(s.NeonGlow, 0f, 1f);
+            }
+
             drawList.Add(new ScreenRenderer.Panel(
                 s.Position,
                 axisX,
@@ -2209,7 +2399,9 @@ public sealed class Plugin : IDalamudPlugin
                 VolumeControl.OsdFor(s, panelAspect),
                 BlackBacking: isVideo,
                 PowerAnim: onPowerAnim,
-                ReceiveLighting: receiveLight));
+                ReceiveLighting: receiveLight,
+                GlowSrv: glowSrv,
+                GlowStrength: glowStrength));
         }
 
         PublishLightRequests(location.Id, drawScreensScratch);
@@ -2323,6 +2515,47 @@ public sealed class Plugin : IDalamudPlugin
         if (DateTimeOffset.UtcNow - e.VideoRevivedAt < VideoRevivalFloor) return false;
 
         return e.Video is not { } v || v.Error is not null || !v.Running;
+    }
+
+    private nint GetGlowHandle(string rawPath)
+    {
+        var path = NormalisePath(rawPath);
+        if (string.IsNullOrWhiteSpace(path)) return 0;
+        if (IsTextSource(path) || IsVideoSource(path) || IsMusicSource(path)) return 0;
+        if (!content.TryGetValue(path, out var entry)) return 0;
+
+        if (entry.GlowWrap is { } ready) return (nint)ready.Handle.Handle;
+        if (entry.Wrap is null || entry.Animation is not null || entry.Video is not null || entry.GlowRequested)
+            return 0;
+
+        entry.GlowRequested = true;
+        _ = System.Threading.Tasks.Task.Run(async () =>
+        {
+            try
+            {
+                var bytes = IsWebUrl(path)
+                    ? await FetchImageAsync(path).ConfigureAwait(false)
+                    : await System.IO.File.ReadAllBytesAsync(path).ConfigureAwait(false);
+
+                var glowBgra = ImageDecode.TryBuildGlowMap(bytes, out var gw, out var gh);
+                if (glowBgra is null || gw <= 0 || gh <= 0) return;
+
+                var wrap = ImageDecode.Upload(glowBgra, gw, gh, $"DesCast glow {System.IO.Path.GetFileName(path)}");
+                if (entry.Dropped)
+                {
+                    wrap.Dispose();
+                    return;
+                }
+
+                entry.GlowWrap = wrap;
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(LogScrub.Clean($"Could not build glow map for '{path}': {ex.Message}"));
+            }
+        });
+
+        return 0;
     }
 
     private nint GetContentHandle(
@@ -3286,6 +3519,12 @@ public sealed class Plugin : IDalamudPlugin
 
         if (play)
         {
+            if (!target.Powered)
+            {
+                Chat.Print("DesCast: that device is off — turn it on first.");
+                return;
+            }
+
             Report(Cast.PlayQueue(target.Name, house), "starting the list from the top.");
             return;
         }
@@ -4822,6 +5061,7 @@ public sealed class Plugin : IDalamudPlugin
     {
 
         try { videoShutdown.Cancel(); } catch { }
+        CancelYardPrefetch();
 
         ClientState.TerritoryChanged -= OnTerritoryChanged;
         ClientState.Logout -= OnLogout;

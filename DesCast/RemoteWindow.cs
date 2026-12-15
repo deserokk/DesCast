@@ -448,9 +448,10 @@ public sealed class RemoteWindow : Window
 
         var hasQueue = ActiveCast.Queue.Items.Count > 0;
         var cannotCast = CannotCast(location, device);
+        var deviceOff = device is { Powered: false };
         var canStartQueue = !live && hasQueue && canDrive && cannotCast is null
                             && device is not null && location is not null;
-        var ppEnabled = (live && canDrive) || canStartQueue;
+        var ppEnabled = !deviceOff && ((live && canDrive) || canStartQueue);
         var showPlay = !live || paused;
         var glow = MathF.Round(11f * Chrome.Scale) * Neon.Flicker();
 
@@ -471,7 +472,8 @@ public sealed class RemoteWindow : Window
             }
         }
 
-        Tip(!live
+        Tip(deviceOff ? "Device is off"
+            : !live
             ? (!hasQueue ? "Nothing is playing"
                : !canDrive ? "Ask the house owner to pass the remote"
                : cannotCast ?? "Play the queue")
@@ -922,6 +924,13 @@ public sealed class RemoteWindow : Window
                             plugin.CommitLinkPreview(preview, start: true, target: queueDevice.Name, house: here.Id, channel: queueChannel);
                             ClearLinkInput();
                         }
+                        if (!playable && Hovered())
+                        {
+                            var whyPlay = queueDevice is { Powered: false }
+                                ? "Device is off"
+                                : (!canDrive ? "Ask the house owner to pass the remote" : cannotCast);
+                            if (whyPlay is { Length: > 0 }) ImGui.SetTooltip(whyPlay);
+                        }
 
                         if (ready && preview is not null)
                         {
@@ -1130,8 +1139,9 @@ public sealed class RemoteWindow : Window
 
         ImGui.Spacing();
 
-        var canPlayRow = canDrive && CannotCast(location, queueDevice) is null
-                         && queueDevice is not null && location is not null;
+        var cannotCastRow = CannotCast(location, queueDevice);
+        var showPlayRow = canDrive && queueDevice is not null && location is not null;
+        var canPlayRow = showPlayRow && cannotCastRow is null;
 
         var listH = MathF.Max(110f * Chrome.Scale, ImGui.GetContentRegionAvail().Y);
         ImGui.BeginChild("##queue-rows", new Vector2(0f, listH), false);
@@ -1155,12 +1165,14 @@ public sealed class RemoteWindow : Window
 
             BeginStyledRow(rowBtn, isPlayingRow, out var rowMin, out var rowMax, out var rowW, out var cx, out var cy, out var textY);
 
-            if (canPlayRow)
+            if (showPlayRow)
             {
                 ImGui.SetCursorScreenPos(new Vector2(cx, cy));
-                if (Chrome.IconPill("play", FontAwesomeIcon.Play, rowBtn, Neon.Green, lit: isPlayingRow, subtle: !isPlayingRow))
+                if (Chrome.IconPill("play", FontAwesomeIcon.Play, rowBtn, Neon.Green,
+                                    disabled: !canPlayRow, lit: isPlayingRow && canPlayRow, subtle: !isPlayingRow)
+                    && canPlayRow)
                     playIdx = i;
-                Tip("Play now");
+                Tip(cannotCastRow ?? "Play now");
                 cx += rowBtn + btnGap;
             }
 
@@ -1253,7 +1265,9 @@ public sealed class RemoteWindow : Window
         var isMusic = QueuePrefix();
         var cannotAdd = CannotAdd(location);
         var canAdd = cannotAdd is null;
-        var canPlay = canDrive && CannotCast(location, queueDevice) is null && queueDevice is not null && location is not null;
+        var cannotCastFav = CannotCast(location, queueDevice);
+        var showPlay = canDrive && queueDevice is not null && location is not null;
+        var canPlay = showPlay && cannotCastFav is null;
 
         var rowBtn = MathF.Round(24f * Chrome.Scale);
         var btnGap = MathF.Round(4f * Chrome.Scale);
@@ -1282,12 +1296,13 @@ public sealed class RemoteWindow : Window
 
             BeginStyledRow(rowBtn, active: false, out var rowMin, out var rowMax, out var rowW, out var cx, out var cy, out var textY);
 
-            if (canPlay)
+            if (showPlay)
             {
                 ImGui.SetCursorScreenPos(new Vector2(cx, cy));
-                if (Chrome.IconPill("play", FontAwesomeIcon.Play, rowBtn, Neon.Green, subtle: true))
+                if (Chrome.IconPill("play", FontAwesomeIcon.Play, rowBtn, Neon.Green, disabled: !canPlay, subtle: true)
+                    && canPlay)
                     playFav = i;
-                Tip("Play now (adds to #1 in queue)");
+                Tip(cannotCastFav ?? "Play now (adds to #1 in queue)");
                 cx += rowBtn + btnGap;
             }
 
@@ -1384,7 +1399,9 @@ public sealed class RemoteWindow : Window
         var isMusic = QueuePrefix();
         var cannotAdd = CannotAdd(location);
         var canAdd = cannotAdd is null;
-        var canPlay = canDrive && CannotCast(location, queueDevice) is null && queueDevice is not null && location is not null;
+        var cannotCastSq = CannotCast(location, queueDevice);
+        var showPlay = canDrive && queueDevice is not null && location is not null;
+        var canPlay = showPlay && cannotCastSq is null;
 
         var rowBtn = MathF.Round(24f * Chrome.Scale);
         var btnGap = MathF.Round(4f * Chrome.Scale);
@@ -1413,12 +1430,13 @@ public sealed class RemoteWindow : Window
 
             BeginStyledRow(rowBtn, active: false, out var rowMin, out var rowMax, out var rowW, out var cx, out var cy, out var textY);
 
-            if (canPlay && sq.Items.Count > 0)
+            if (showPlay && sq.Items.Count > 0)
             {
                 ImGui.SetCursorScreenPos(new Vector2(cx, cy));
-                if (Chrome.IconPill("play", FontAwesomeIcon.Play, rowBtn, Neon.Green, subtle: true))
+                if (Chrome.IconPill("play", FontAwesomeIcon.Play, rowBtn, Neon.Green, disabled: !canPlay, subtle: true)
+                    && canPlay)
                     playSq = i;
-                Tip("Replace queue and start from the top");
+                Tip(cannotCastSq ?? "Replace queue and start from the top");
                 cx += rowBtn + btnGap;
             }
 
@@ -1801,6 +1819,7 @@ public sealed class RemoteWindow : Window
 
         if (!plugin.Relay.Live) return "(not connected)";
         if (target is null) return "(select a device first)";
+        if (!target.Powered) return "Device is off";
         return null;
     }
 

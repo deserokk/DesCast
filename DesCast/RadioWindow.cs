@@ -257,9 +257,10 @@ public sealed class RadioWindow : Window
 
         var hasQueue = ActiveCast.Queue.Items.Count > 0;
         var cannotCast = CannotCast(location);
+        var deviceOff = device is { Powered: false };
         var canStartQueue = !isBoosting && !live && hasQueue && canDrive && cannotCast is null
                             && device is not null && location is not null;
-        var ppEnabled = !isBoosting && ((live && canDrive) || canStartQueue);
+        var ppEnabled = !isBoosting && !deviceOff && ((live && canDrive) || canStartQueue);
         var showPlay = !live || paused;
         var glow = MathF.Round(9f * s) * Neon.Flicker();
 
@@ -279,6 +280,7 @@ public sealed class RadioWindow : Window
             }
         }
         Tip(isBoosting ? "Boosting TV audio — use TV remote to pause/seek"
+            : deviceOff ? "Device is off"
             : !live ? (!hasQueue ? "Nothing queued" : !canDrive ? "Ask the house owner to pass the remote" : cannotCast ?? "Play radio queue")
             : (!canDrive ? "Ask the house owner to pass the remote" : paused ? "Play" : "Pause"));
         x += unit + gap;
@@ -596,6 +598,7 @@ public sealed class RadioWindow : Window
         if (plugin.RelayRoomForHere.Length == 0) return "Share this room first";
         if (!plugin.Relay.Live) return "Not connected";
         if (device is null) return "No radio selected";
+        if (!device.Powered) return "Device is off";
         return null;
     }
 

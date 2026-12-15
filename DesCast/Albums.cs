@@ -1,6 +1,8 @@
 ﻿using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
 
@@ -13,14 +15,14 @@ internal sealed class Albums
 
     private sealed class Entry
     {
-        public IReadOnlyList<string> Images = Array.Empty<string>();
+        public volatile IReadOnlyList<string> Images = Array.Empty<string>();
         public DateTimeOffset LastAttempt = DateTimeOffset.MinValue;
-        public bool Loaded;
-        public bool Fetching;
-        public string? Error;
+        public volatile bool Loaded;
+        public volatile bool Fetching;
+        public volatile string? Error;
     }
 
-    private readonly Dictionary<string, Entry> cache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, Entry> cache = new(StringComparer.OrdinalIgnoreCase);
 
     private static readonly Regex ImgurAlbum = new(
         @"^https?://(?:www\.|m\.)?imgur\.com/(?:a|gallery)/([A-Za-z0-9]+)",
@@ -36,19 +38,60 @@ internal sealed class Albums
     public IReadOnlyList<string> Images(string albumUrl)
     {
         var url = albumUrl.Trim();
-        if (!cache.TryGetValue(url, out var entry))
+        var entry = cache.GetOrAdd(url, _ => new Entry());
+
+        var launch = false;
+        lock (entry)
         {
-            entry = new Entry();
-            cache[url] = entry;
+            var due = DateTimeOffset.UtcNow - entry.LastAttempt
+                      > (entry.Loaded ? RefreshInterval : TimeSpan.FromSeconds(20));
+
+            if (!entry.Fetching && due)
+            {
+                entry.Fetching = true;
+                entry.LastAttempt = DateTimeOffset.UtcNow;
+                launch = true;
+            }
         }
 
-        var due = DateTimeOffset.UtcNow - entry.LastAttempt
-                  > (entry.Loaded ? RefreshInterval : TimeSpan.FromSeconds(20));
+        if (launch) _ = RefreshAsync(url, entry);
 
-        if (!entry.Fetching && due)
+        return entry.Images;
+    }
+
+    public async Task<IReadOnlyList<string>> PrefetchAsync(string albumUrl, CancellationToken ct)
+    {
+        if (ct.IsCancellationRequested) return Array.Empty<string>();
+
+        var url = albumUrl.Trim();
+        var entry = cache.GetOrAdd(url, _ => new Entry());
+
+        var shouldFetch = false;
+        lock (entry)
         {
-            entry.LastAttempt = DateTimeOffset.UtcNow;
-            _ = RefreshAsync(url, entry);
+            if (entry.Loaded && DateTimeOffset.UtcNow - entry.LastAttempt <= RefreshInterval)
+                return entry.Images;
+
+            if (!entry.Fetching)
+            {
+                entry.Fetching = true;
+                entry.LastAttempt = DateTimeOffset.UtcNow;
+                shouldFetch = true;
+            }
+        }
+
+        if (shouldFetch)
+        {
+            await RefreshAsync(url, entry).ConfigureAwait(false);
+        }
+        else
+        {
+            var waited = 0;
+            while (entry.Fetching && !ct.IsCancellationRequested && waited < 40)
+            {
+                await Task.Delay(50, ct).ConfigureAwait(false);
+                waited++;
+            }
         }
 
         return entry.Images;
@@ -56,7 +99,8 @@ internal sealed class Albums
 
     public void RefreshNow()
     {
-        foreach (var entry in cache.Values) entry.LastAttempt = DateTimeOffset.MinValue;
+        foreach (var entry in cache.Values)
+            lock (entry) entry.LastAttempt = DateTimeOffset.MinValue;
     }
 
     public string? ErrorFor(string albumUrl)

@@ -34,6 +34,8 @@ public class Configuration : IPluginConfiguration
 
     public bool EnableDynamicLights { get; set; } = true;
 
+    public bool PrefetchYardImages { get; set; } = true;
+
     public int MaxImageEdge { get; set; } = ImageDecode.DefaultMaxEdge;
 
     public int VolumePercent { get; set; } = 25;

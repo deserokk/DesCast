@@ -416,6 +416,41 @@ public sealed unsafe class GameView : IDisposable
             id.WardIndex, id.PlotIndex, id.RoomNumber);
     }
 
+    public readonly record struct OutdoorPlot(
+        ushort WorldId, ushort TerritoryTypeId, byte WardIndex, byte PlotIndex)
+    {
+        public bool MatchesHouseId(ulong houseId)
+        {
+            if (houseId == 0) return false;
+            HouseId hid = houseId;
+            return !hid.IsApartment && !hid.IsWorkshop && hid.RoomNumber == 0
+                && hid.WorldId == WorldId
+                && hid.TerritoryTypeId == TerritoryTypeId
+                && hid.WardIndex == WardIndex
+                && hid.PlotIndex == PlotIndex;
+        }
+    }
+
+    public OutdoorPlot? GetOutdoorPlot()
+    {
+        var hm = Housing();
+        if (hm == null || hm->IsInside() || !hm->IsOutside()) return null;
+
+        var ward = hm->GetCurrentWard();
+        var plot = hm->GetCurrentPlot();
+        if (ward < 0 || plot < 0) return null;
+
+        var terr = (ushort)Plugin.ClientState.TerritoryType;
+        if (terr == 0) return null;
+
+        var worldId = hm->GetCurrentHouseId().WorldId;
+        if (worldId == 0)
+            worldId = (ushort)(Plugin.Objects.LocalPlayer?.CurrentWorld.RowId ?? 0);
+        if (worldId == 0) return null;
+
+        return new OutdoorPlot(worldId, terr, (byte)ward, (byte)plot);
+    }
+
     public bool CanPlaceHere()
     {
         var hm = Housing();

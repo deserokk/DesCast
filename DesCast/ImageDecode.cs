@@ -15,6 +15,180 @@ internal static class ImageDecode
 
     public const int DefaultMaxEdge = 1536;
 
+    public const float GlowPadFraction = 0.22f;
+
+    public static byte[]? TryBuildGlowMap(byte[] imageBytes, out int width, out int height)
+    {
+        width = height = 0;
+        if (imageBytes.Length == 0) return null;
+
+        try
+        {
+            using var ms = new MemoryStream(imageBytes, writable: false);
+            using var image = Image.FromStream(ms, useEmbeddedColorManagement: false, validateImageData: false);
+
+            var srcW = image.Width;
+            var srcH = image.Height;
+            var longest = Math.Max(srcW, srcH);
+            if (srcW <= 0 || srcH <= 0 || longest <= 0) return null;
+
+            var scale = longest > 224 ? 224f / longest : 1f;
+            var innerW = Math.Max(1, (int)MathF.Round(srcW * scale));
+            var innerH = Math.Max(1, (int)MathF.Round(srcH * scale));
+            var padX = Math.Max(6, (int)MathF.Round(innerW * GlowPadFraction));
+            var padY = Math.Max(6, (int)MathF.Round(innerH * GlowPadFraction));
+
+            width = innerW + 2 * padX;
+            height = innerH + 2 * padY;
+
+            byte[] bgra;
+            using (var bmp = new Bitmap(width, height, PixelFormat.Format32bppArgb))
+            {
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.CompositingMode = CompositingMode.SourceCopy;
+                    g.Clear(Color.Transparent);
+                    g.DrawImage(image, new Rectangle(padX, padY, innerW, innerH));
+                }
+
+                bgra = ToBgra(bmp, width, height);
+            }
+
+            var count = width * height;
+            var srcR = new float[count];
+            var srcG = new float[count];
+            var srcB = new float[count];
+
+            for (var p = 0; p < count; p++)
+            {
+                var idx = p * 4;
+                var a = bgra[idx + 3] / 255f;
+                if (a <= 0.002f) continue;
+
+                var b = bgra[idx] / 255f;
+                var g = bgra[idx + 1] / 255f;
+                var r = bgra[idx + 2] / 255f;
+                var mx = MathF.Max(r, MathF.Max(g, b));
+                var wEmit = a * MathF.Pow(mx, 0.75f);
+                srcR[p] = r * wEmit;
+                srcG[p] = g * wEmit;
+                srcB[p] = b * wEmit;
+            }
+
+            var innerMax = Math.Max(innerW, innerH);
+            var sigmaInner = MathF.Max(1.6f, innerMax * 0.018f);
+            var sigmaOuter = MathF.Max(4.5f, innerMax * 0.072f);
+
+            GaussianBlur(srcR, srcG, srcB, width, height, sigmaInner, out var inR, out var inG, out var inB);
+            GaussianBlur(srcR, srcG, srcB, width, height, sigmaOuter, out var outR, out var outG, out var outB);
+
+            var outBgra = new byte[count * 4];
+            for (var p = 0; p < count; p++)
+            {
+                var rr = inR[p] * 2.2f + outR[p] * 3.4f;
+                var gg = inG[p] * 2.2f + outG[p] * 3.4f;
+                var bb = inB[p] * 2.2f + outB[p] * 3.4f;
+                var rawPeak = MathF.Max(rr, MathF.Max(gg, bb));
+                var mapped = rawPeak > 0f ? Math.Clamp(rawPeak / (1f + 0.65f * rawPeak), 0f, 1f) : 0f;
+                var scaleCol = rawPeak > 1e-6f ? mapped / rawPeak : 0f;
+                var gr = Math.Clamp(rr * scaleCol, 0f, 1f);
+                var gg2 = Math.Clamp(gg * scaleCol, 0f, 1f);
+                var gb = Math.Clamp(bb * scaleCol, 0f, 1f);
+                var idx = p * 4;
+                outBgra[idx] = (byte)MathF.Round(gb * 255f);
+                outBgra[idx + 1] = (byte)MathF.Round(gg2 * 255f);
+                outBgra[idx + 2] = (byte)MathF.Round(gr * 255f);
+                outBgra[idx + 3] = (byte)MathF.Round(mapped * 255f);
+            }
+
+            return outBgra;
+        }
+        catch
+        {
+            width = height = 0;
+            return null;
+        }
+    }
+
+    private static void GaussianBlur(
+        float[] sr, float[] sg, float[] sb, int w, int h, float sigma,
+        out float[] dr, out float[] dg, out float[] db)
+    {
+        var radius = Math.Clamp((int)MathF.Ceiling(sigma * 2.6f), 1, 48);
+        var kLen = radius * 2 + 1;
+        var kernel = new float[kLen];
+        var invTwoSig2 = 1f / (2f * sigma * sigma);
+        var kSum = 0f;
+        for (var i = -radius; i <= radius; i++)
+        {
+            var val = MathF.Exp(-(i * i) * invTwoSig2);
+            kernel[i + radius] = val;
+            kSum += val;
+        }
+        for (var i = 0; i < kLen; i++) kernel[i] /= kSum;
+
+        var count = w * h;
+        var tr = new float[count];
+        var tg = new float[count];
+        var tb = new float[count];
+
+        for (var y = 0; y < h; y++)
+        {
+            var row = y * w;
+            for (var x = 0; x < w; x++)
+            {
+                var ar = 0f;
+                var ag = 0f;
+                var ab = 0f;
+                for (var k = -radius; k <= radius; k++)
+                {
+                    var sx = x + k;
+                    if ((uint)sx >= (uint)w) continue;
+                    var kw = kernel[k + radius];
+                    var sIdx = row + sx;
+                    ar += sr[sIdx] * kw;
+                    ag += sg[sIdx] * kw;
+                    ab += sb[sIdx] * kw;
+                }
+                var dIdx = row + x;
+                tr[dIdx] = ar;
+                tg[dIdx] = ag;
+                tb[dIdx] = ab;
+            }
+        }
+
+        dr = new float[count];
+        dg = new float[count];
+        db = new float[count];
+
+        for (var y = 0; y < h; y++)
+        {
+            var row = y * w;
+            for (var x = 0; x < w; x++)
+            {
+                var ar = 0f;
+                var ag = 0f;
+                var ab = 0f;
+                for (var k = -radius; k <= radius; k++)
+                {
+                    var sy = y + k;
+                    if ((uint)sy >= (uint)h) continue;
+                    var kw = kernel[k + radius];
+                    var sIdx = sy * w + x;
+                    ar += tr[sIdx] * kw;
+                    ag += tg[sIdx] * kw;
+                    ab += tb[sIdx] * kw;
+                }
+                var dIdx = row + x;
+                dr[dIdx] = ar;
+                dg[dIdx] = ag;
+                db[dIdx] = ab;
+            }
+        }
+    }
+
     public static byte[]? TryDownscale(byte[] bytes, int maxEdge, out int width, out int height,
                                        out int sourceWidth, out int sourceHeight)
     {

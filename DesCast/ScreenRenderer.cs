@@ -18,12 +18,14 @@ public sealed class ScreenRenderer : IDisposable
     private ID3D11VertexShader? vs;
     private ID3D11PixelShader? ps;
     private ID3D11PixelShader? psBeam;
+    private ID3D11PixelShader? psGlow;
     private ID3D11Buffer? cb;
     private ID3D11Buffer? lightCb;
     private ID3D11Buffer? beamCb;
     private ID3D11SamplerState? sampler;
     private ID3D11BlendState? blend;
     private ID3D11BlendState? additiveBlend;
+    private ID3D11BlendState? glowBlend;
     private ID3D11RasterizerState? raster;
     private ID3D11DepthStencilState? noDepth;
 
@@ -38,7 +40,7 @@ public sealed class ScreenRenderer : IDisposable
 
     public bool Initialised { get; private set; }
 
-    private System.Threading.Tasks.Task<(ReadOnlyMemory<byte> Vs, ReadOnlyMemory<byte> Ps, ReadOnlyMemory<byte> PsBeam)>? compileTask;
+    private System.Threading.Tasks.Task<(ReadOnlyMemory<byte> Vs, ReadOnlyMemory<byte> Ps, ReadOnlyMemory<byte> PsBeam, ReadOnlyMemory<byte> PsGlow)>? compileTask;
 
     public string? Error { get; private set; }
 
@@ -194,7 +196,10 @@ Texture2D<float4> Content     : register(t0);
 Texture2D<float4> NextContent : register(t2);
 Texture2D<float>  SceneDepth  : register(t1);
 Texture2D<float4> SceneColor  : register(t3);
+Texture2D<float4> GlowTex     : register(t4);
 SamplerState      LinearClamp : register(s0);
+
+static const float GlowPad = 0.22;
 
 float3 EvaluateDynamicLighting(float3 worldPos, float3 surfNormal, float2 screenUv)
 {
@@ -330,8 +335,8 @@ float4 PSMain(VSOut i) : SV_Target
             else if (-e - h > 0.0 || -e + h < 0.0) discard;
         }
 
+        if (tmin <= 0.0) discard;
         t = tmin;
-        if (t <= 0.0) discard;
 
         float3 local = (CamPos.xyz + dir * t) - c;
 
@@ -415,7 +420,6 @@ float4 PSMain(VSOut i) : SV_Target
 
     float2 baseUv = float2(u * 0.5 + 0.5, 0.5 - v * 0.5);
     float4 c;
-    bool hasPicture = true;
 
     if (Grade.w >= 2.5)
     {
@@ -427,7 +431,6 @@ float4 PSMain(VSOut i) : SV_Target
         bool insideLogo = (luv.x >= 0.0 && luv.x <= 1.0 && luv.y >= 0.0 && luv.y <= 1.0);
         float logoA = insideLogo ? Content.SampleLevel(LinearClamp, luv, 0).a : 0.0;
         c = float4(lerp(bg, Tint.rgb, logoA) * Flags2.y, 1.0);
-        hasPicture = false;
     }
     else
     {
@@ -444,8 +447,6 @@ float4 PSMain(VSOut i) : SV_Target
         c = (Grade.w >= 1.5 && outside)
             ? float4(0.0, 0.0, 0.0, 1.0)
             : Content.SampleLevel(LinearClamp, uv, 0);
-
-        hasPicture = !(Grade.w >= 1.5 && outside);
 
         // Blend into the next slide. Both are resident already so it costs one extra lookup.
         // Progress comes off the wall clock, so everyone in the room crosses over together.
@@ -477,12 +478,8 @@ float4 PSMain(VSOut i) : SV_Target
             }
 
             c = lerp(c, nx, saturate(mix));
-            hasPicture = hasPicture || !(Grade.w >= 1.5 && nOutside);
         }
-    }
 
-    if (hasPicture)
-    {
         // Colour only. Scaling alpha too would make dimming and fading the same control.
         c.rgb *= Flags2.y;
         c.rgb *= Tint.rgb;
@@ -493,11 +490,11 @@ float4 PSMain(VSOut i) : SV_Target
         c.rgb = lerp(luma.xxx, c.rgb, Grade.y);
 
         c.rgb = saturate(c.rgb);
-    }
 
-    if (Tint.w > 0.5)
-    {
-        c.rgb = saturate(c.rgb * EvaluateDynamicLighting(hit, n, i.uv));
+        if (Tint.w > 0.5)
+        {
+            c.rgb = saturate(c.rgb * EvaluateDynamicLighting(hit, n, i.uv));
+        }
     }
 
     // In-world loading bar below the centered status label.
@@ -695,6 +692,71 @@ float4 PSMain(VSOut i) : SV_Target
 
     c.a *= Center.w;
     return c;
+}
+
+float4 PSGlow(VSOut i) : SV_Target
+{
+    float glowStrength = CamPos.w;
+    if (glowStrength <= 0.001) discard;
+
+    float2 ndc = float2(i.uv.x * 2.0 - 1.0, 1.0 - i.uv.y * 2.0);
+    float4 p = mul(float4(ndc, 0.5, 1.0), InvViewProj);
+    p /= p.w;
+    float3 dir = normalize(p.xyz - CamPos.xyz);
+
+    float3 ax = AxisX.xyz;
+    float3 ay = AxisY.xyz;
+    float3 n  = normalize(cross(ax, ay));
+
+    float denom = dot(dir, n);
+    if (abs(denom) < 1e-6) discard;
+
+    float t = dot(Center.xyz - CamPos.xyz, n) / denom;
+    if (t <= 0.0) discard;
+
+    float3 hit = CamPos.xyz + dir * t;
+    float3 local = hit - Center.xyz;
+    float u = dot(local, ax) / dot(ax, ax);
+    float v = dot(local, ay) / dot(ay, ay);
+    float uvLimit = 1.0 + 2.0 * GlowPad;
+    if (abs(u) > uvLimit || abs(v) > uvLimit) discard;
+
+    if (Flags.y < 0.5)
+    {
+        float4 clip = mul(float4(hit, 1.0), ViewProj);
+        float ndcZ = clip.z / clip.w;
+
+        int2 dcoord = int2(i.uv * float2(Flags.z, Flags.w));
+        float scene = SceneDepth.Load(int3(dcoord, 0));
+
+        bool occluded = (Flags.x > 0.5) ? (ndcZ < scene) : (ndcZ > scene);
+        if (occluded) discard;
+    }
+
+    int rectCount = (int)Flags2.x;
+    for (int r = 0; r < rectCount; r++)
+    {
+        float4 box = UiRects[r];
+        if (i.pos.x >= box.x && i.pos.x <= box.z && i.pos.y >= box.y && i.pos.y <= box.w)
+            discard;
+    }
+
+    float2 baseUv = float2(u * 0.5 + 0.5, 0.5 - v * 0.5);
+    float2 fitUv = (baseUv - 0.5) * Uv.xy + 0.5;
+    float2 glowUv = (fitUv + GlowPad) / (1.0 + 2.0 * GlowPad);
+    if (glowUv.x < 0.0 || glowUv.x > 1.0 || glowUv.y < 0.0 || glowUv.y > 1.0) discard;
+
+    float4 g = GlowTex.SampleLevel(LinearClamp, glowUv, 0);
+    float gPeak = g.a;
+    if (gPeak < 0.001) discard;
+
+    float gEdge = min(min(glowUv.x, 1.0 - glowUv.x), min(glowUv.y, 1.0 - glowUv.y));
+    float gMask = smoothstep(0.0, 0.08, gEdge);
+
+    float3 gRgb = saturate((g.rgb / max(gPeak, 0.0005)) * Tint.rgb * Flags2.y);
+    float gAlpha = saturate(pow(saturate(gPeak), 0.78) * glowStrength * 0.92 * gMask * Center.w);
+    if (gAlpha < 0.002) discard;
+    return float4(gRgb, gAlpha);
 }
 
 float Hash31(float3 p)
@@ -898,7 +960,8 @@ float4 PSBeam(VSOut i) : SV_Target
             if (!TryCompile("VSMain", "vs_5_0", out var v)) throw new InvalidOperationException(Error ?? "vertex shader");
             if (!TryCompile("PSMain", "ps_5_0", out var p)) throw new InvalidOperationException(Error ?? "pixel shader");
             if (!TryCompile("PSBeam", "ps_5_0", out var pb)) throw new InvalidOperationException(Error ?? "beam shader");
-            return (v, p, pb);
+            if (!TryCompile("PSGlow", "ps_5_0", out var pg)) throw new InvalidOperationException(Error ?? "glow shader");
+            return (v, p, pb, pg);
         });
 
         if (!compileTask.IsCompleted) return false;
@@ -912,11 +975,12 @@ float4 PSBeam(VSOut i) : SV_Target
         try
         {
             var dev = game.Device!;
-            var (vsCode, psCode, psBeamCode) = compileTask.Result;
+            var (vsCode, psCode, psBeamCode, psGlowCode) = compileTask.Result;
 
             vs = dev.CreateVertexShader(vsCode.Span);
             ps = dev.CreatePixelShader(psCode.Span);
             psBeam = dev.CreatePixelShader(psBeamCode.Span);
+            psGlow = dev.CreatePixelShader(psGlowCode.Span);
 
             cb = dev.CreateBuffer(
                 (uint)Marshal.SizeOf<ParamsBlock>(),
@@ -973,6 +1037,20 @@ float4 PSBeam(VSOut i) : SV_Target
                 RenderTargetWriteMask = ColorWriteEnable.All,
             };
             additiveBlend = dev.CreateBlendState(abd);
+
+            var gbd = new BlendDescription();
+            gbd.RenderTarget[0] = new RenderTargetBlendDescription
+            {
+                BlendEnable = true,
+                SourceBlend = Blend.SourceAlpha,
+                DestinationBlend = Blend.One,
+                BlendOperation = BlendOperation.Add,
+                SourceBlendAlpha = Blend.One,
+                DestinationBlendAlpha = Blend.InverseSourceAlpha,
+                BlendOperationAlpha = BlendOperation.Add,
+                RenderTargetWriteMask = ColorWriteEnable.All,
+            };
+            glowBlend = dev.CreateBlendState(gbd);
 
             raster = dev.CreateRasterizerState(new RasterizerDescription
             {
@@ -1102,7 +1180,9 @@ float4 PSBeam(VSOut i) : SV_Target
         float PowerAnim = 1f,
         bool ReceiveLighting = false,
         int FixtureMode = 0,
-        float FixtureLevel = 1f);
+        float FixtureLevel = 1f,
+        nint GlowSrv = 0,
+        float GlowStrength = 0f);
 
     public bool Render(
         int width, int height,
@@ -1171,6 +1251,7 @@ float4 PSBeam(VSOut i) : SV_Target
             ctx.Unmap(lightCb!, 0);
 
             var drew = false;
+            var anyGlow = false;
             if (screens.Length > 0)
             {
                 if (order.Length < screens.Length)
@@ -1192,6 +1273,7 @@ float4 PSBeam(VSOut i) : SV_Target
                     var panel = screens[order[oi]];
                     if (panel.ContentSrv == 0 && panel.FixtureMode <= 0) continue;
 
+                    if (panel.GlowSrv != 0 && panel.GlowStrength > 0.001f) anyGlow = true;
                     var modeGradeW = panel.FixtureMode > 0
                         ? 4f
                         : (panel.Screensaver ? 3f : (panel.ClipOutside ? (panel.BlackBacking ? 2f : 1f) : 0f));
@@ -1226,7 +1308,7 @@ float4 PSBeam(VSOut i) : SV_Target
                         LoadBar = panel.LoadBar,
                     };
 
-                    if (!TryGetScissor(panel, cam, width, height, out var sx, out var sy, out var sw, out var sh))
+                    if (!TryGetScissor(panel, cam, width, height, expandForGlow: false, out var sx, out var sy, out var sw, out var sh))
                         (sx, sy, sw, sh) = (0, 0, width, height);
                     ctx.RSSetScissorRect(sx, sy, sw, sh);
 
@@ -1262,12 +1344,68 @@ float4 PSBeam(VSOut i) : SV_Target
                     }
                     drew = true;
                 }
+
+                if (anyGlow && psGlow is not null)
+                {
+                    ctx.PSSetShaderResource(0, null!);
+                    ctx.PSSetShaderResource(2, null!);
+                    ctx.OMSetBlendState(glowBlend, new Color4(0f, 0f, 0f, 0f), uint.MaxValue);
+                    ctx.PSSetShader(psGlow);
+
+                    for (var i = 0; i < screens.Length; i++)
+                    {
+                        var panel = screens[i];
+                        if (panel.GlowSrv == 0 || panel.GlowStrength <= 0.001f) continue;
+
+                        var gp = new Params
+                        {
+                            ViewProj = cam.ViewProjection,
+                            InvViewProj = cam.InverseViewProjection,
+                            CamPos = new Vector4(cam.Position, Math.Clamp(panel.GlowStrength, 0f, 1f)),
+                            Center = new Vector4(panel.Center, Math.Clamp(panel.Opacity, 0f, 1f)),
+                            AxisX = new Vector4(panel.AxisX, 0f),
+                            AxisY = new Vector4(panel.AxisY, 0f),
+                            Flags = new Vector4(
+                                reverseDepth ? 1f : 0f,
+                                disableOcclusion ? 1f : 0f,
+                                game.RenderWidth > 0 ? game.RenderWidth : width,
+                                game.RenderHeight > 0 ? game.RenderHeight : height),
+                            Flags2 = new Vector4(uiRectCount, MathF.Max(panel.Brightness, 0f), 0f, 0f),
+                            Tint = new Vector4(panel.Tint, 0f),
+                            Uv = new Vector4(panel.UvScale, 0f, 0f),
+                        };
+
+                        if (!TryGetScissor(panel, cam, width, height, expandForGlow: true, out var sx, out var sy, out var sw, out var sh))
+                            (sx, sy, sw, sh) = (0, 0, width, height);
+                        ctx.RSSetScissorRect(sx, sy, sw, sh);
+
+                        var mapped = ctx.Map(cb!, MapMode.WriteDiscard);
+                        unsafe
+                        {
+                            var dst = (byte*)mapped.DataPointer;
+                            *(Params*)dst = gp;
+
+                            var rectDst = (Vector4*)(dst + Marshal.SizeOf<Params>());
+                            for (var r = 0; r < uiRectCount; r++) rectDst[r] = uiRects[r];
+                        }
+                        ctx.Unmap(cb!, 0);
+
+                        Marshal.AddRef(panel.GlowSrv);
+                        using var glowContent = new ID3D11ShaderResourceView(panel.GlowSrv);
+                        ctx.PSSetShaderResource(4, glowContent);
+                        ctx.Draw(3, 0);
+                        drew = true;
+                    }
+
+                    ctx.PSSetShaderResource(4, null!);
+                }
             }
 
             if (beams.Length > 0)
             {
                 ctx.PSSetShaderResource(0, null!);
                 ctx.PSSetShaderResource(2, null!);
+                ctx.PSSetShaderResource(4, null!);
                 ctx.OMSetBlendState(additiveBlend, new Color4(0f, 0f, 0f, 0f), uint.MaxValue);
                 ctx.PSSetShader(psBeam);
                 ctx.PSSetConstantBuffer(2, beamCb);
@@ -1331,6 +1469,7 @@ float4 PSBeam(VSOut i) : SV_Target
             ctx.PSSetShaderResource(1, null!);
             ctx.PSSetShaderResource(2, null!);
             ctx.PSSetShaderResource(3, null!);
+            ctx.PSSetShaderResource(4, null!);
             ctx.OMSetRenderTargets(savedRtvs, savedDsv);
             foreach (var r in savedRtvs) r?.Dispose();
             savedRtvs[0] = null!;
@@ -1340,6 +1479,7 @@ float4 PSBeam(VSOut i) : SV_Target
 
     private static bool TryGetScissor(
         Panel panel, GameView.CameraState cam, int width, int height,
+        bool expandForGlow,
         out int x, out int y, out int w, out int h)
     {
         x = y = w = h = 0;
@@ -1347,6 +1487,12 @@ float4 PSBeam(VSOut i) : SV_Target
         var c = panel.Center;
         var ax = panel.AxisX;
         var ay = panel.AxisY;
+        if (expandForGlow)
+        {
+            var expand = 1f + 2f * ImageDecode.GlowPadFraction;
+            ax *= expand;
+            ay *= expand;
+        }
 
         var back = Vector3.Normalize(Vector3.Cross(ax, ay)) * MathF.Max(panel.Thickness, 0f);
 
@@ -1434,12 +1580,14 @@ float4 PSBeam(VSOut i) : SV_Target
         target?.Dispose();
         noDepth?.Dispose();
         raster?.Dispose();
+        glowBlend?.Dispose();
         additiveBlend?.Dispose();
         blend?.Dispose();
         sampler?.Dispose();
         beamCb?.Dispose();
         lightCb?.Dispose();
         cb?.Dispose();
+        psGlow?.Dispose();
         psBeam?.Dispose();
         ps?.Dispose();
         vs?.Dispose();

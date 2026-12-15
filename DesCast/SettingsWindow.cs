@@ -233,6 +233,14 @@ public sealed class SettingsWindow : Window
             if (!dynLights) plugin.Lights.ClearAll();
         }
 
+        var prefetchYard = cfg.PrefetchYardImages;
+        if (ToggleRow("##prefetch-yard", "Prefetch Interior Images in Yard", ref prefetchYard,
+                      "Silently warms static images and albums for the house while standing in its yard to cut pop-in when entering. Uses no VRAM outdoors."))
+        {
+            cfg.PrefetchYardImages = prefetchYard;
+            cfg.Save();
+        }
+
         if (plugin.Lights.Error is { } lightErr)
             Ui.ErrorText($"Dynamic lights paused: {lightErr}");
 

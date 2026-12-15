@@ -134,6 +134,9 @@ public sealed class ManifestScreen
     [JsonProperty("lightBeamDensity", NullValueHandling = NullValueHandling.Ignore)]
     public float? LightBeamDensity { get; set; }
 
+    [JsonProperty("neonGlow", NullValueHandling = NullValueHandling.Ignore)]
+    public float? NeonGlow { get; set; }
+
     [JsonProperty("idleMode", NullValueHandling = NullValueHandling.Ignore)]
     public string? IdleMode { get; set; }
 
@@ -207,6 +210,7 @@ public sealed class ManifestScreen
             LightFixtureSize = LightFixtureSize is > 0.05f ? Math.Clamp(LightFixtureSize.Value, 0.15f, 2.5f) : 0.70f,
             LightVolumetric = LightVolumetric ?? false,
             LightBeamDensity = LightBeamDensity is > 0.01f ? Math.Clamp(LightBeamDensity.Value, 0.05f, 1.5f) : 0.45f,
+            NeonGlow = NeonGlow is { } ng ? Math.Clamp(ng, 0f, 1f) : 0f,
             HouseId = houseId,
             Position = new Vector3(At(Pos, 0), At(Pos, 1), At(Pos, 2)),
             RotationDegrees = new Vector3(At(Rot, 0), At(Rot, 1), At(Rot, 2)),
@@ -326,6 +330,7 @@ public sealed class ManifestScreen
                 : null,
             LightVolumetric = s.Kind == ScreenPlacement.EmitterKind.HouseLight && s.LightVolumetric ? true : null,
             LightBeamDensity = s.Kind == ScreenPlacement.EmitterKind.HouseLight && s.LightVolumetric ? s.LightBeamDensity : null,
+            NeonGlow = s.Kind == ScreenPlacement.EmitterKind.Info && s.NeonGlow > 0.001f ? Math.Clamp(s.NeonGlow, 0f, 1f) : null,
             Sources = new List<string>(s.Sources),
         };
     }
