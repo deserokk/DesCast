@@ -2049,7 +2049,7 @@ public sealed class Plugin : IDalamudPlugin
                 var key = VolumeControl.KeyFor(s);
                 var currentFade = screenFade.TryGetValue(key, out var existing) ? existing : 1f;
                 var dt = Math.Clamp(ImGui.GetIO().DeltaTime, 0f, 0.25f);
-                currentFade = MathF.Min(1f, currentFade + dt / 0.45f);
+                currentFade = MathF.Min(1f, currentFade + dt / 0.90f);
                 screenFade[key] = currentFade;
                 s.LastFade = onPowerAnim < 0.999f ? onPowerAnim : 0f;
 
@@ -2157,13 +2157,16 @@ public sealed class Plugin : IDalamudPlugin
             var fade = 1f;
             if (csDriven && activeCast is not null)
             {
+                var lastInQueue = activeCast.IsLastInQueue;
+                var endWindowMs = lastInQueue ? 900 : 450;
                 var ending = activeCast.RemainingMs >= 0
-                          && activeCast.RemainingMs <= 450;
+                          && activeCast.RemainingMs <= endWindowMs;
                 var targetFade = ending ? 0f : 1f;
                 var key = VolumeControl.KeyFor(s);
                 var currentFade = screenFade.TryGetValue(key, out var existing) ? existing : targetFade;
                 var dt = Math.Clamp(ImGui.GetIO().DeltaTime, 0f, 0.25f);
-                var step = dt / 0.35f;
+                var fadeDur = (ending && lastInQueue) ? 0.70f : 0.35f;
+                var step = dt / fadeDur;
                 currentFade = currentFade < targetFade
                     ? MathF.Min(targetFade, currentFade + step)
                     : MathF.Max(targetFade, currentFade - step);
@@ -2176,7 +2179,7 @@ public sealed class Plugin : IDalamudPlugin
                 if (screenFade.TryGetValue(key, out var existing) && existing < 0.999f)
                 {
                     var dt = Math.Clamp(ImGui.GetIO().DeltaTime, 0f, 0.25f);
-                    existing = MathF.Min(1f, existing + dt / 0.45f);
+                    existing = MathF.Min(1f, existing + dt / 0.90f);
                     screenFade[key] = existing;
                     fade = existing;
                 }

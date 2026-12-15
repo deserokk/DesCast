@@ -161,6 +161,13 @@ public sealed class CastSync
     public string? PrefetchSource { get; private set; }
     public long RemainingMs { get; private set; } = -1;
 
+    public bool IsLastInQueue
+        => state is { } s
+           && !Queue.Repeat
+           && !Queue.Autoplay
+           && Queue.NextAfter(s.Source) is null
+           && (Queue.IndexOf(s.Source) >= 0 || Queue.First is null);
+
     public bool RemotePassed { get; private set; }
 
     private long remoteStampMs;
@@ -1170,7 +1177,8 @@ public sealed class CastSync
             }
 
             lastAdvanceMs = now;
-            log("cast: finished the last item — stopping playback (repeat is off)");
+            log("cast: finished the last item — clearing queue and stopping playback (repeat is off)");
+            Queue.Clear();
             StopCast();
             return;
         }
