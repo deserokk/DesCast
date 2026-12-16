@@ -653,7 +653,7 @@ public sealed class PlacementWindow : Window
         var viewerOnly = plugin.Rooms.InviteOnlyCreate && !plugin.Rooms.CanCreateRooms && editableHere is null;
         var canEditDevices = canPlace && !viewerOnly;
         if (Chrome.NeonButton("Edit Devices", Neon.Accent, disabled: !canEditDevices))
-            plugin.BuildWindowOpen = true;
+            plugin.OpenBuild();
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
         {
             ImGui.SetTooltip(viewerOnly

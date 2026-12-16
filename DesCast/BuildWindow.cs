@@ -78,6 +78,18 @@ public sealed class BuildWindow : Window
         "House Light",
     };
 
+    private static readonly string[] KindGroupLabels =
+    {
+        "Video Screens",
+        "Information Screens",
+        "Music Players",
+        "Sound Dampeners",
+        "House Lights",
+    };
+
+    private readonly bool[] kindExpanded = new bool[5];
+    private readonly List<int> groupIndicesScratch = new();
+
     private static readonly string[] PriorityLabels = { "Low", "Normal", "High", "Top" };
     private static readonly string[] IdleModeLabels = { "No Source", "Bouncing DVD" };
     private static readonly string[] LightShapeLabels = { "Spot (Cone)", "Flat (Area Beam)", "Point (Sphere)" };
@@ -148,7 +160,7 @@ public sealed class BuildWindow : Window
 
     internal void DrawGizmo()
     {
-        if (!IsOpen || SelectedScreen is not { } s) { gizmo.Reset(); return; }
+        if (!IsOpen || Minimized || SelectedScreen is not { } s) { gizmo.Reset(); return; }
         if (plugin.Game.GetLocation() is not { } loc || !loc.Matches(s) || !plugin.Game.CanPlaceHere())
         {
             gizmo.Reset();
@@ -355,20 +367,7 @@ public sealed class BuildWindow : Window
             }
             else
             {
-                for (var i = 0; i < draftScreens.Count; i++)
-                {
-                    var item = draftScreens[i];
-                    ImGui.PushID(10000 + i);
-                    if (ImGui.Selectable($"{item.Name}##shared_sel", editingShared && draftSelected == i)
-                        && (!editingShared || draftSelected != i))
-                    {
-                        editingShared = true;
-                        draftSelected = i;
-                        selected = -1;
-                        gizmo.Reset();
-                    }
-                    ImGui.PopID();
-                }
+                DrawGroupedDeviceList(draftScreens, filterLoc: null, isShared: true);
             }
 
             ImGui.Spacing();
@@ -420,26 +419,7 @@ public sealed class BuildWindow : Window
             Chrome.BeginCard();
             Chrome.SectionLabel("Devices");
 
-            var anyLocal = false;
-            for (var i = 0; i < cfg.Screens.Count; i++)
-            {
-                var item = cfg.Screens[i];
-                if (!loc.Matches(item)) continue;
-                anyLocal = true;
-
-                ImGui.PushID(i);
-                if (ImGui.Selectable($"{item.Name}##sel", !editingShared && selected == i)
-                    && (editingShared || selected != i))
-                {
-                    editingShared = false;
-                    selected = i;
-                    draftSelected = -1;
-                    gizmo.Reset();
-                }
-                ImGui.PopID();
-            }
-
-            if (!anyLocal)
+            if (!DrawGroupedDeviceList(cfg.Screens, loc, isShared: false))
                 ImGui.TextColored(Neon.Dim, "No local devices in this room.");
 
             DrawReadOnlyOthers(loc, "Shared (read-only):");
@@ -464,6 +444,100 @@ public sealed class BuildWindow : Window
             if (!canPlace)
                 ImGui.EndDisabled();
         }
+    }
+
+    private bool DrawGroupedDeviceList(
+        IReadOnlyList<ScreenPlacement> list, GameView.HouseLocation? filterLoc, bool isShared)
+    {
+        var any = false;
+        var scale = Chrome.Scale;
+        var availW = MathF.Max(60f, ImGui.GetContentRegionAvail().X);
+        var lineH = ImGui.GetTextLineHeight();
+        var rowH = lineH + 6f * scale;
+        var draw = ImGui.GetWindowDrawList();
+        var idOffset = isShared ? 10000 : 0;
+
+        for (var kindIdx = 0; kindIdx < KindGroupLabels.Length; kindIdx++)
+        {
+            groupIndicesScratch.Clear();
+            for (var i = 0; i < list.Count; i++)
+            {
+                var item = list[i];
+                if (filterLoc is { } loc && !loc.Matches(item)) continue;
+                if ((int)item.Kind == kindIdx) groupIndicesScratch.Add(i);
+            }
+
+            if (groupIndicesScratch.Count == 0) continue;
+            any = true;
+
+            var expanded = kindExpanded[kindIdx];
+            var origin = ImGui.GetCursorScreenPos();
+            ImGui.PushID(idOffset + 5000 + kindIdx);
+            ImGui.InvisibleButton("##grp", new Vector2(availW, rowH));
+            var hovered = ImGui.IsItemHovered();
+            if (ImGui.IsItemClicked())
+            {
+                expanded = !expanded;
+                kindExpanded[kindIdx] = expanded;
+            }
+            ImGui.PopID();
+
+            if (hovered)
+                draw.AddRectFilled(origin, origin + new Vector2(availW, rowH), Neon.U(Neon.WellHover), 4f * scale);
+
+            var caret = expanded ? FontAwesomeIcon.CaretDown : FontAwesomeIcon.CaretRight;
+            var caretSz = Chrome.IconSize(caret);
+            var padX = 4f * scale;
+            Chrome.Icon(
+                new Vector2(origin.X + padX, origin.Y + (rowH - caretSz.Y) * 0.5f),
+                caret,
+                (hovered || expanded) ? Neon.Accent : Neon.Dim);
+
+            var textX = origin.X + padX + MathF.Max(caretSz.X, 12f * scale) + 6f * scale;
+            var textY = origin.Y + (rowH - lineH) * 0.5f;
+            var label = KindGroupLabels[kindIdx];
+            draw.AddText(new Vector2(textX, textY), Neon.U(Neon.Body), label);
+
+            var labelW = ImGui.CalcTextSize(label).X;
+            draw.AddText(
+                new Vector2(textX + labelW + 6f * scale, textY),
+                Neon.U(Neon.Dim),
+                $"({groupIndicesScratch.Count})");
+
+            if (expanded)
+            {
+                ImGui.Indent(16f * scale);
+                for (var gi = 0; gi < groupIndicesScratch.Count; gi++)
+                {
+                    var idx = groupIndicesScratch[gi];
+                    var item = list[idx];
+                    var isSel = isShared
+                        ? (editingShared && draftSelected == idx)
+                        : (!editingShared && selected == idx);
+                    ImGui.PushID(idOffset + idx);
+                    if (ImGui.Selectable($"{item.Name}##sel", isSel) && !isSel)
+                    {
+                        if (isShared)
+                        {
+                            editingShared = true;
+                            draftSelected = idx;
+                            selected = -1;
+                        }
+                        else
+                        {
+                            editingShared = false;
+                            selected = idx;
+                            draftSelected = -1;
+                        }
+                        gizmo.Reset();
+                    }
+                    ImGui.PopID();
+                }
+                ImGui.Unindent(16f * scale);
+            }
+        }
+
+        return any;
     }
 
     private void DrawReadOnlyOthers(GameView.HouseLocation loc, string heading)
@@ -686,6 +760,7 @@ public sealed class BuildWindow : Window
                 }
             }
             s.Kind = nextKind;
+            kindExpanded[kindIdx] = true;
             dirty = true;
         }
         if (ImGui.IsItemHovered())
@@ -1756,6 +1831,7 @@ public sealed class BuildWindow : Window
             plugin.Config.Save();
         }
         gizmo.Reset();
+        kindExpanded[(int)screen.Kind] = true;
     }
 
     private void LoadSharedDraft(ServerRoom room, ulong houseId)

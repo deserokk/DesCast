@@ -318,7 +318,7 @@ public sealed class Plugin : IDalamudPlugin
     private void OpenRemoteFor(ScreenPlacement? target) => remoteWindow.OpenFor(target);
     private void OpenRadioFor(ScreenPlacement? target) => radioWindow.OpenFor(target);
     internal void OpenQueueFor(ScreenPlacement? target) => remoteWindow.OpenQueueFor(target);
-    private void OpenBuild() { buildWindow.IsOpen = true; buildWindow.Minimized = false; }
+    internal void OpenBuild() { buildWindow.IsOpen = true; buildWindow.Minimized = false; }
     private void OpenMain() { placementWindow.IsOpen = true; placementWindow.Minimized = false; }
     private void OpenSettings() { settingsWindow.IsOpen = true; settingsWindow.Minimized = false; }
 
@@ -2971,9 +2971,9 @@ public sealed class Plugin : IDalamudPlugin
             if (!BuildWindowOpen)
             {
                 BuildWindowOpen = true;
+                buildWindow.Minimized = true;
                 buildOpenedByLayout = true;
             }
-            buildWindow.Minimized = false;
         }
         else if (!inLayout && wasInLayout && buildOpenedByLayout)
         {
@@ -4675,7 +4675,7 @@ public sealed class Plugin : IDalamudPlugin
     }
 
     private nint PlacementCardHandle()
-        => BuildWindowOpen && !GameGui.GameUiHidden
+        => BuildWindowOpen && !buildWindow.Minimized && !GameGui.GameUiHidden
             ? (nint)(EnsureTestCard()?.Handle.Handle ?? 0)
             : 0;
 
