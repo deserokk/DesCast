@@ -339,6 +339,12 @@ public sealed class Plugin : IDalamudPlugin
         VolumeControl.Initialise(Config, openRemote);
 
         var migratedAtLoad = false;
+        if (string.IsNullOrWhiteSpace(Config.RelayUrl)
+            || Config.RelayUrl.Contains("nuvok-hearth.duckdns.org", StringComparison.OrdinalIgnoreCase))
+        {
+            Config.RelayUrl = Configuration.DefaultRelayUrl;
+            migratedAtLoad = true;
+        }
         foreach (var s in Config.Screens) migratedAtLoad |= s.MigrateSources();
         if (Config.DvdIdleScreen)
         {

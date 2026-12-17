@@ -70,7 +70,9 @@ public class Configuration : IPluginConfiguration
 
     public bool RelayEnabled { get; set; } = true;
 
-    public string RelayUrl { get; set; } = string.Empty;
+    public const string DefaultRelayUrl = "https://sbj.ryr.mybluehost.me";
+
+    public string RelayUrl { get; set; } = DefaultRelayUrl;
 
     public string RelayToken { get; set; } = string.Empty;
 
