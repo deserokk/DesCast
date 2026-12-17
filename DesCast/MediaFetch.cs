@@ -444,7 +444,8 @@ internal static class MediaFetch
     {
 
         var audioTrack = Path.Combine(directory, $"{cacheKey}.part.audio");
-        var hasAudioTrack = audioUrl is { Length: > 0 };
+        var hasAudioTrack = audioUrl is { Length: > 0 }
+            && !string.Equals(audioUrl, videoUrl, StringComparison.Ordinal);
         var handedOutPart = false;
 
         try
@@ -460,6 +461,7 @@ internal static class MediaFetch
             }
 
             MarkIncomplete(final);
+            try { if (File.Exists(final)) File.Delete(final); } catch { }
 
             var clock = Stopwatch.StartNew();
             var fetched = 0L;
@@ -523,7 +525,7 @@ internal static class MediaFetch
             args.Add("-map");
             args.Add("0:v:0");
             args.Add("-map");
-            args.Add(hasAudioTrack ? "1:a:0" : "0:a:0?");
+            args.Add(hasAudioTrack ? "1:a:0" : "0:a?");
 
             args.Add("-c");
             args.Add("copy");
@@ -557,11 +559,14 @@ internal static class MediaFetch
                 var errTask = proc.StandardError.ReadToEndAsync();
                 var outTask = proc.StandardOutput.ReadToEndAsync();
 
+                long videoBytes = 0;
                 var feed = DownloadTrackToStreamAsync(
                     videoUrl, headers, proc.StandardInput.BaseStream,
-                    Bump, pacer, stillWanted, log, cancel);
+                    n => { Interlocked.Add(ref videoBytes, n); Bump(n); },
+                    pacer, stillWanted, log, cancel);
 
-                var announce = AnnouncePlayableAsync(final, playable, feed, log, cancel);
+                var announce = AnnouncePlayableAsync(
+                    final, playable, feed, () => Volatile.Read(ref videoBytes), log, cancel);
 
                 bool pumped;
 
@@ -655,14 +660,14 @@ internal static class MediaFetch
 
     private static async Task AnnouncePlayableAsync(
         string media, TaskCompletionSource<string?> playable, Task feed,
-        Action<string> log, CancellationToken cancel)
+        Func<long> videoBytesWritten, Action<string> log, CancellationToken cancel)
     {
         while (!playable.Task.IsCompleted)
         {
             long size = 0;
             try { size = new FileInfo(media).Length; } catch { }
 
-            if (size >= PlayableBytes)
+            if (videoBytesWritten() >= PlayableBytes && size >= PlayableBytes)
             {
                 if (playable.TrySetResult(media))
                     log($"fetch: {size / (1024 * 1024)} MB muxed and playable — starting now, "

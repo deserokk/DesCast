@@ -569,11 +569,23 @@ internal sealed class MediaResolver
         if (live) shape = MediaShape.Live;
         else if (wasLive && seconds is not null) shape = MediaShape.Timelined;
 
+        var webpageUrl = o.Value<string>("webpage_url");
+        var originalUrl = !string.IsNullOrEmpty(fallbackPageUrl)
+            ? fallbackPageUrl
+            : o.Value<string>("original_url");
+        var pageUrl = webpageUrl;
+        if (!string.IsNullOrEmpty(originalUrl)
+            && (string.IsNullOrEmpty(webpageUrl)
+                || originalUrl.StartsWith(webpageUrl.TrimEnd('/') + "/", StringComparison.OrdinalIgnoreCase)))
+        {
+            pageUrl = originalUrl;
+        }
+
         return new MediaItem
         {
             Id = id,
-            PageUrl = o.Value<string>("webpage_url")
-                      ?? (!string.IsNullOrEmpty(fallbackPageUrl) ? fallbackPageUrl : o.Value<string>("url"))
+            PageUrl = pageUrl
+                      ?? o.Value<string>("url")
                       ?? (id.Length > 0 ? "https://www.youtube.com/watch?v=" + id : string.Empty),
             Title = o.Value<string>("title") ?? "(untitled)",
             DurationSeconds = shape == MediaShape.Live ? null : seconds,
@@ -618,16 +630,26 @@ internal sealed class MediaResolver
             var url = root.Value<string>("url");
             var vcodec = root.Value<string>("vcodec");
             var acodec = root.Value<string>("acodec");
+            var videoExt = root.Value<string>("video_ext");
+            var w = root.Value<int?>("width") ?? 0;
+            var h = root.Value<int?>("height") ?? 0;
 
-            if (vcodec is not null && vcodec != "none")
+            var hasVideo = (vcodec is not null && vcodec != "none")
+                || (vcodec is null && ((videoExt is not null && videoExt != "none")
+                                       || w > 0 || h > 0
+                                       || (wantVideo && acodec is null)));
+
+            if (hasVideo && !string.IsNullOrEmpty(url))
             {
                 video = url;
-                width = root.Value<int?>("width") ?? 0;
-                height = root.Value<int?>("height") ?? 0;
+                width = w;
+                height = h;
                 fps = root.Value<double?>("fps") ?? 0;
             }
 
-            if (acodec is not null && acodec != "none") audio = url;
+            if ((acodec is not null && acodec != "none")
+                || (acodec is null && video is not null))
+                audio = url;
 
             if (video is null && audio is null) audio = url;
 
@@ -742,12 +764,33 @@ internal sealed class MediaResolver
 
     private static bool LooksLikeDirectMedia(string url)
     {
-        if (!url.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
-            && !url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) return false;
+        if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri)) return false;
+        if (!string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            return false;
 
-        var path = url;
-        var cut = path.IndexOfAny(new[] { '?', '#' });
-        if (cut >= 0) path = path[..cut];
+        var host = uri.Host.ToLowerInvariant();
+        var path = uri.AbsolutePath;
+
+        if ((host is "archive.org" or "www.archive.org")
+            && (path.StartsWith("/details/", StringComparison.OrdinalIgnoreCase)
+                || path.StartsWith("/embed/", StringComparison.OrdinalIgnoreCase)
+                || path.StartsWith("/stream/", StringComparison.OrdinalIgnoreCase)))
+            return false;
+
+        if ((host.EndsWith(".wikimedia.org", StringComparison.OrdinalIgnoreCase)
+             || host.EndsWith(".wikipedia.org", StringComparison.OrdinalIgnoreCase))
+            && path.StartsWith("/wiki/", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        if (host is "github.com" or "www.github.com"
+            && path.Contains("/blob/", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        if (host is "dropbox.com" or "www.dropbox.com"
+            && !uri.Query.Contains("dl=1", StringComparison.OrdinalIgnoreCase)
+            && !uri.Query.Contains("raw=1", StringComparison.OrdinalIgnoreCase))
+            return false;
 
         foreach (var ext in new[]
                  {

@@ -4154,7 +4154,9 @@ public sealed class Plugin : IDalamudPlugin
                             : "streaming the resolved URLs, audio attached as a slave input");
 
                         mediaPath = stream!.VideoUrl!;
-                        slave = stream.AudioUrl;
+                        slave = string.Equals(stream.AudioUrl, stream.VideoUrl, StringComparison.Ordinal)
+                            ? null
+                            : stream.AudioUrl;
                     }
                     else
                     {

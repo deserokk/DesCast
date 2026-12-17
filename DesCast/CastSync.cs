@@ -28,6 +28,8 @@ public interface ICastPlayer
 
     bool Finished { get; }
 
+    bool EverPlayed => true;
+
     bool SeekSeconds(double seconds);
 }
 
@@ -1141,7 +1143,7 @@ public sealed class CastSync
 
         if (State != Phase.Running) return;
 
-        if (endedSeq != s.Seq && heldPlayer is { Finished: true })
+        if (endedSeq != s.Seq && heldPlayer is { Finished: true, EverPlayed: true })
         {
             endedSeq = s.Seq;
             endedAtMs = now;
