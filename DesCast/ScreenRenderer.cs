@@ -77,7 +77,7 @@ public sealed class ScreenRenderer : IDisposable
         public Vector4 Extra;
     }
 
-    [StructLayout(LayoutKind.Sequential, Size = 16 * 64)]
+    [StructLayout(LayoutKind.Sequential, Size = 64 * 64)]
     private struct LightGpuArray { }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -149,7 +149,7 @@ struct SceneLightGpu
 cbuffer SceneLights : register(b1)
 {
     float4 LightMeta; // x = count, y = hasSceneColor, z = sceneW, w = sceneH
-    SceneLightGpu Lights[16];
+    SceneLightGpu Lights[64];
 };
 
 cbuffer BeamParams : register(b2)
@@ -1225,7 +1225,7 @@ float4 PSBeam(VSOut i) : SV_Target
             if (game.SceneColorSrv != null)
                 ctx.PSSetShaderResource(3, game.SceneColorSrv);
 
-            var lightCount = Math.Min(sceneLights.Length, 16);
+            var lightCount = Math.Min(sceneLights.Length, 64);
             var mappedLights = ctx.Map(lightCb!, MapMode.WriteDiscard);
             unsafe
             {

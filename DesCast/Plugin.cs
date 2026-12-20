@@ -286,9 +286,9 @@ public sealed class Plugin : IDalamudPlugin
     }
 
     private readonly List<ScreenRenderer.Panel> drawList = new();
-    private readonly List<WorldLightManager.ActiveLightSnapshot> activeLightsScratch = new(16);
-    private readonly List<ScreenRenderer.SceneLightData> sceneLightsScratch = new(16);
-    private readonly List<ScreenRenderer.VolumetricBeam> beamList = new(16);
+    private readonly List<WorldLightManager.ActiveLightSnapshot> activeLightsScratch = new(WorldLightManager.MaxLights);
+    private readonly List<ScreenRenderer.SceneLightData> sceneLightsScratch = new(WorldLightManager.MaxLights);
+    private readonly List<ScreenRenderer.VolumetricBeam> beamList = new(WorldLightManager.MaxLights);
     private bool anyReceiveLightingThisFrame;
 
     private bool TryFindLightSnapshot(string key, out WorldLightManager.ActiveLightSnapshot snap)
@@ -1444,8 +1444,8 @@ public sealed class Plugin : IDalamudPlugin
     internal readonly WorldLightManager Lights = new();
 
     private readonly object lightRequestsLock = new();
-    private readonly List<WorldLightManager.LightRequest> lightRequestsStaging = new(16);
-    private readonly List<WorldLightManager.LightRequest> lightRequestsSnapshot = new(16);
+    private readonly List<WorldLightManager.LightRequest> lightRequestsStaging = new(WorldLightManager.MaxLights);
+    private readonly List<WorldLightManager.LightRequest> lightRequestsSnapshot = new(WorldLightManager.MaxLights);
     private ulong lightRequestsHouseId;
     private long lastLightTickStamp;
 
@@ -1507,147 +1507,150 @@ public sealed class Plugin : IDalamudPlugin
             lightRequestsHouseId = houseId;
             lightRequestsStaging.Clear();
 
-            for (var i = 0; i < screens.Count; i++)
+            for (var pass = 0; pass < 2; pass++)
             {
-                var s = screens[i];
-                if (!s.Enabled) continue;
-
-                if (s.Kind is ScreenPlacement.EmitterKind.Video or ScreenPlacement.EmitterKind.Info && s.AmbientLight)
+                for (var i = 0; i < screens.Count; i++)
                 {
-                    var isInfo = s.Kind == ScreenPlacement.EmitterKind.Info;
-                    Vector3 rgb = Vector3.Zero;
-                    var hasRgb = false;
-                    if (s.Powered)
+                    var s = screens[i];
+                    if (!s.Enabled) continue;
+
+                    if (pass == 0 && s.Kind == ScreenPlacement.EmitterKind.HouseLight)
                     {
-                        var slides = ExpandSources(s);
-                        if (slides.Count > 0)
+                        var linkedCh = ScreenPlacement.NormaliseChannel(s.Channel);
+                        var linkedPlaying = false;
+                        for (var j = 0; j < screens.Count; j++)
                         {
-                            var active = SlideAt(slides, s, RelayNow(), 0);
-                            if (isInfo)
-                            {
-                                if (IsTextSource(active))
-                                {
-                                    rgb = new Vector3(0.86f, 0.90f, 0.96f);
-                                    hasRgb = true;
-                                }
-                                else if (active.Length > 0
-                                    && content.TryGetValue(NormalisePath(active), out var ice)
-                                    && !ice.Loading
-                                    && (ice.Wrap is not null || ice.Animation is not null))
-                                {
-                                    rgb = ice.AmbientRgb ?? new Vector3(0.86f, 0.90f, 0.96f);
-                                    hasRgb = true;
-                                }
-                            }
-                            else if (active.Length > 0
-                                && content.TryGetValue(NormalisePath(active), out var ce)
-                                && ce.Video is { Running: true, AudioOnly: false } vid
-                                && vid.TryGetAmbientRgb(out var sampledRgb))
-                            {
-                                rgb = sampledRgb;
-                                hasRgb = true;
-                            }
-                        }
-                    }
+                            var v = screens[j];
+                            if (!v.Enabled || !v.Powered || v.Kind != ScreenPlacement.EmitterKind.Video) continue;
+                            if (!string.Equals(ScreenPlacement.NormaliseChannel(v.Channel), linkedCh, StringComparison.Ordinal))
+                                continue;
 
-                    if (hasRgb && isInfo)
-                        rgb = Vector3.Clamp(rgb * Vector3.Clamp(s.Tint, Vector3.Zero, Vector3.One), Vector3.Zero, Vector3.One);
-
-                    var rot = Quaternion.CreateFromRotationMatrix(s.RotationMatrix);
-                    var level = s.Powered && hasRgb
-                        ? (isInfo ? Math.Clamp(s.Opacity, 0f, 1f) : Math.Clamp(s.LastFade, 0f, 1f))
-                        : 0f;
-                    var baseIntensity = isInfo
-                        ? s.LightIntensity * Math.Clamp(s.Brightness, 0.05f, 1.5f)
-                        : s.LightIntensity;
-                    lightRequestsStaging.Add(new WorldLightManager.LightRequest(
-                        "amb:" + VolumeControl.KeyFor(s),
-                        RenderLightShape.SpotLight,
-                        s.Position + s.Normal * s.LightOffset,
-                        rot,
-                        Vector3.One,
-                        rgb,
-                        IsAmbientBounce: true,
-                        BaseIntensity: baseIntensity,
-                        TargetLevel: level,
-                        Range: s.LightRange,
-                        SpotAngleDegrees: isInfo ? 130f : 140f,
-                        AngularFalloffDegrees: 85f,
-                        FalloffFactor: isInfo ? 1.8f : 1.5f,
-                        Specular: false,
-                        CastShadows: false,
-                        FadeUpSeconds: isInfo ? 0.35f : 0.25f,
-                        FadeDownSeconds: isInfo ? 0.35f : 0.25f));
-                }
-                else if (s.Kind == ScreenPlacement.EmitterKind.HouseLight)
-                {
-                    var linkedCh = ScreenPlacement.NormaliseChannel(s.Channel);
-                    var linkedPlaying = false;
-                    for (var j = 0; j < screens.Count; j++)
-                    {
-                        var v = screens[j];
-                        if (!v.Enabled || !v.Powered || v.Kind != ScreenPlacement.EmitterKind.Video) continue;
-                        if (!string.Equals(ScreenPlacement.NormaliseChannel(v.Channel), linkedCh, StringComparison.Ordinal))
-                            continue;
-
-                        var cs = Casts.ForChannel(linkedCh);
-                        if (cs.SourcesForChannel(v.HouseId, v.Name, linkedCh) is not null)
-                        {
-                            if (cs.Current is { HeldAtMs: null }
-                                && (cs.State is CastSync.Phase.Loading or CastSync.Phase.Waiting or CastSync.Phase.Running
-                                    || (content.TryGetValue(NormalisePath(cs.Current.Source), out var lce)
-                                        && lce.Video is { Running: true, Finished: false, AudioOnly: false })))
+                            var cs = Casts.ForChannel(linkedCh);
+                            if (cs.SourcesForChannel(v.HouseId, v.Name, linkedCh) is not null)
                             {
-                                linkedPlaying = true;
-                                break;
-                            }
-                        }
-                        else
-                        {
-                            var vSlides = ExpandSources(v);
-                            for (var k = 0; k < vSlides.Count; k++)
-                            {
-                                if (content.TryGetValue(NormalisePath(vSlides[k]), out var vce)
-                                    && vce.Video is { Running: true, Finished: false, AudioOnly: false })
+                                if (cs.Current is { HeldAtMs: null }
+                                    && (cs.State is CastSync.Phase.Loading or CastSync.Phase.Waiting or CastSync.Phase.Running
+                                        || (content.TryGetValue(NormalisePath(cs.Current.Source), out var lce)
+                                            && lce.Video is { Running: true, Finished: false, AudioOnly: false })))
                                 {
                                     linkedPlaying = true;
                                     break;
                                 }
                             }
-                            if (linkedPlaying) break;
+                            else
+                            {
+                                var vSlides = ExpandSources(v);
+                                for (var k = 0; k < vSlides.Count; k++)
+                                {
+                                    if (content.TryGetValue(NormalisePath(vSlides[k]), out var vce)
+                                        && vce.Video is { Running: true, Finished: false, AudioOnly: false })
+                                    {
+                                        linkedPlaying = true;
+                                        break;
+                                    }
+                                }
+                                if (linkedPlaying) break;
+                            }
                         }
-                    }
 
-                    s.LightDimmed = linkedPlaying;
-                    var shape = s.LightShape switch
+                        s.LightDimmed = linkedPlaying;
+                        var shape = s.LightShape switch
+                        {
+                            ScreenPlacement.HouseLightShape.Flat => RenderLightShape.FlatLight,
+                            ScreenPlacement.HouseLightShape.Point => RenderLightShape.PointLight,
+                            _ => RenderLightShape.SpotLight,
+                        };
+                        var rot = Quaternion.CreateFromRotationMatrix(s.RotationMatrix);
+                        var scale = s.LightShape == ScreenPlacement.HouseLightShape.Flat
+                            ? new Vector3(Math.Clamp(s.LightWidth, 0.2f, 20f), Math.Clamp(s.LightHeight, 0.2f, 20f), 1f)
+                            : Vector3.One;
+                        var targetLevel = (!s.Powered || linkedPlaying) ? 0f : 1f;
+                        lightRequestsStaging.Add(new WorldLightManager.LightRequest(
+                            "hl:" + VolumeControl.KeyFor(s),
+                            shape,
+                            s.Position,
+                            rot,
+                            scale,
+                            s.LightColor,
+                            IsAmbientBounce: false,
+                            BaseIntensity: s.LightIntensity,
+                            TargetLevel: targetLevel,
+                            Range: s.LightRange,
+                            SpotAngleDegrees: s.LightAngle,
+                            AngularFalloffDegrees: s.LightSoftness,
+                            FalloffFactor: s.LightFalloff,
+                            Specular: s.LightSpecular,
+                            CastShadows: s.LightShadows,
+                            FadeUpSeconds: s.LightFadeSeconds,
+                            FadeDownSeconds: MathF.Min(1.5f, s.LightFadeSeconds)));
+                    }
+                    else if (pass == 1 && s.Kind is ScreenPlacement.EmitterKind.Video or ScreenPlacement.EmitterKind.Info && s.AmbientLight)
                     {
-                        ScreenPlacement.HouseLightShape.Flat => RenderLightShape.FlatLight,
-                        ScreenPlacement.HouseLightShape.Point => RenderLightShape.PointLight,
-                        _ => RenderLightShape.SpotLight,
-                    };
-                    var rot = Quaternion.CreateFromRotationMatrix(s.RotationMatrix);
-                    var scale = s.LightShape == ScreenPlacement.HouseLightShape.Flat
-                        ? new Vector3(Math.Clamp(s.LightWidth, 0.2f, 20f), Math.Clamp(s.LightHeight, 0.2f, 20f), 1f)
-                        : Vector3.One;
-                    var targetLevel = (!s.Powered || linkedPlaying) ? 0f : 1f;
-                    lightRequestsStaging.Add(new WorldLightManager.LightRequest(
-                        "hl:" + VolumeControl.KeyFor(s),
-                        shape,
-                        s.Position,
-                        rot,
-                        scale,
-                        s.LightColor,
-                        IsAmbientBounce: false,
-                        BaseIntensity: s.LightIntensity,
-                        TargetLevel: targetLevel,
-                        Range: s.LightRange,
-                        SpotAngleDegrees: s.LightAngle,
-                        AngularFalloffDegrees: s.LightSoftness,
-                        FalloffFactor: s.LightFalloff,
-                        Specular: s.LightSpecular,
-                        CastShadows: s.LightShadows,
-                        FadeUpSeconds: s.LightFadeSeconds,
-                        FadeDownSeconds: MathF.Min(1.5f, s.LightFadeSeconds)));
+                        var isInfo = s.Kind == ScreenPlacement.EmitterKind.Info;
+                        Vector3 rgb = Vector3.Zero;
+                        var hasRgb = false;
+                        if (s.Powered)
+                        {
+                            var slides = ExpandSources(s);
+                            if (slides.Count > 0)
+                            {
+                                var active = SlideAt(slides, s, RelayNow(), 0);
+                                if (isInfo)
+                                {
+                                    if (IsTextSource(active))
+                                    {
+                                        rgb = new Vector3(0.86f, 0.90f, 0.96f);
+                                        hasRgb = true;
+                                    }
+                                    else if (active.Length > 0
+                                        && content.TryGetValue(NormalisePath(active), out var ice)
+                                        && !ice.Loading
+                                        && (ice.Wrap is not null || ice.Animation is not null))
+                                    {
+                                        rgb = ice.AmbientRgb ?? new Vector3(0.86f, 0.90f, 0.96f);
+                                        hasRgb = true;
+                                    }
+                                }
+                                else if (active.Length > 0
+                                    && content.TryGetValue(NormalisePath(active), out var ce)
+                                    && ce.Video is { Running: true, AudioOnly: false } vid
+                                    && vid.TryGetAmbientRgb(out var sampledRgb))
+                                {
+                                    rgb = sampledRgb;
+                                    hasRgb = true;
+                                }
+                            }
+                        }
+
+                        if (hasRgb && isInfo)
+                            rgb = Vector3.Clamp(rgb * Vector3.Clamp(s.Tint, Vector3.Zero, Vector3.One), Vector3.Zero, Vector3.One);
+
+                        var rot = Quaternion.CreateFromRotationMatrix(s.RotationMatrix);
+                        var level = s.Powered && hasRgb
+                            ? (isInfo ? Math.Clamp(s.Opacity, 0f, 1f) : Math.Clamp(s.LastFade, 0f, 1f))
+                            : 0f;
+                        var baseIntensity = isInfo
+                            ? s.LightIntensity * Math.Clamp(s.Brightness, 0.05f, 1.5f)
+                            : s.LightIntensity;
+                        lightRequestsStaging.Add(new WorldLightManager.LightRequest(
+                            "amb:" + VolumeControl.KeyFor(s),
+                            RenderLightShape.SpotLight,
+                            s.Position + s.Normal * s.LightOffset,
+                            rot,
+                            Vector3.One,
+                            rgb,
+                            IsAmbientBounce: true,
+                            BaseIntensity: baseIntensity,
+                            TargetLevel: level,
+                            Range: s.LightRange,
+                            SpotAngleDegrees: isInfo ? 130f : 140f,
+                            AngularFalloffDegrees: 85f,
+                            FalloffFactor: isInfo ? 1.8f : 1.5f,
+                            Specular: false,
+                            CastShadows: false,
+                            FadeUpSeconds: isInfo ? 0.35f : 0.25f,
+                            FadeDownSeconds: isInfo ? 0.35f : 0.25f));
+                    }
                 }
             }
         }

@@ -11,7 +11,7 @@ namespace DesCast;
 
 internal sealed unsafe class WorldLightManager : IDisposable
 {
-    private const int MaxLights = 16;
+    internal const int MaxLights = 64;
 
     internal readonly record struct LightRequest(
         string Key,
@@ -57,7 +57,7 @@ internal sealed unsafe class WorldLightManager : IDisposable
     }
 
     private readonly Dictionary<string, ManagedLight> lights = new(StringComparer.Ordinal);
-    private readonly List<string> staleKeysScratch = new(16);
+    private readonly List<string> staleKeysScratch = new(MaxLights);
     private readonly object snapshotLock = new();
     private readonly List<ActiveLightSnapshot> activeSnapshot = new(MaxLights);
     private readonly List<ActiveLightSnapshot> stagingSnapshot = new(MaxLights);
@@ -126,6 +126,7 @@ internal sealed unsafe class WorldLightManager : IDisposable
 
                 if (!lights.TryGetValue(req.Key, out var ml) || ml.Native == null)
                 {
+                    if (ml is null && req.TargetLevel <= 0.001f) continue;
                     if (ml is null && lights.Count >= MaxLights) continue;
 
                     var native = SceneLight.Create(req.Shape, "DesCastLight", null);

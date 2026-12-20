@@ -66,6 +66,9 @@ public sealed class BuildWindow : Window
             ClearSharedDraft();
     }
 
+    private const int RecommendedMaxLights = 16;
+    private const int RecommendedMaxShadowLights = 4;
+
     private const string NoticeTooltip =
         "Add a text sign (type after text:, use \\n for new lines, or text:" + Plugin.BoardToken + ").";
 
@@ -368,6 +371,7 @@ public sealed class BuildWindow : Window
             else
             {
                 DrawGroupedDeviceList(draftScreens, filterLoc: null, isShared: true);
+                DrawLightBudgetWarnings(draftScreens, filterLoc: null);
             }
 
             ImGui.Spacing();
@@ -421,6 +425,7 @@ public sealed class BuildWindow : Window
 
             if (!DrawGroupedDeviceList(cfg.Screens, loc, isShared: false))
                 ImGui.TextColored(Neon.Dim, "No local devices in this room.");
+            DrawLightBudgetWarnings(cfg.Screens, loc);
 
             DrawReadOnlyOthers(loc, "Shared (read-only):");
 
@@ -538,6 +543,50 @@ public sealed class BuildWindow : Window
         }
 
         return any;
+    }
+
+    private static void DrawLightBudgetWarnings(
+        IReadOnlyList<ScreenPlacement> list, GameView.HouseLocation? filterLoc)
+    {
+        var lightSources = 0;
+        var shadowLights = 0;
+        for (var i = 0; i < list.Count; i++)
+        {
+            var item = list[i];
+            if (!item.Enabled) continue;
+            if (filterLoc is { } loc && !loc.Matches(item)) continue;
+
+            if (item.Kind == ScreenPlacement.EmitterKind.HouseLight)
+            {
+                lightSources++;
+                if (item.LightShadows) shadowLights++;
+            }
+            else if (item.Kind is ScreenPlacement.EmitterKind.Video or ScreenPlacement.EmitterKind.Info
+                     && item.AmbientLight)
+            {
+                lightSources++;
+            }
+        }
+
+        if (lightSources > RecommendedMaxLights)
+        {
+            ImGui.Spacing();
+            ImGui.PushTextWrapPos(0f);
+            ImGui.TextColored(
+                Neon.Amber,
+                $"{lightSources} light sources in this room ({RecommendedMaxLights} recommended) — heavy overlap may clip or flicker in FFXIV's lighting engine.");
+            ImGui.PopTextWrapPos();
+        }
+
+        if (shadowLights > RecommendedMaxShadowLights)
+        {
+            if (lightSources <= RecommendedMaxLights) ImGui.Spacing();
+            ImGui.PushTextWrapPos(0f);
+            ImGui.TextColored(
+                Neon.Amber,
+                $"{shadowLights} shadow-casting lights ({RecommendedMaxShadowLights} recommended) — extra shadow lights hurt FPS and may drop shadows.");
+            ImGui.PopTextWrapPos();
+        }
     }
 
     private void DrawReadOnlyOthers(GameView.HouseLocation loc, string heading)
@@ -704,7 +753,21 @@ public sealed class BuildWindow : Window
         var controlW = MathF.Min(180f * scale, innerW * 0.55f);
 
         Chrome.BeginCard();
+        var hdrStartX = ImGui.GetCursorPosX();
+        var hdrStartY = ImGui.GetCursorPosY();
         Chrome.SectionLabel("Transform");
+        const string copyLabel = "Copy Device";
+        var copyW = ImGui.CalcTextSize(copyLabel).X + 24f * scale;
+        var copyX = hdrStartX + MathF.Max(110f * scale, innerW - copyW);
+        var roomAtCap = isSharedDraft && draftScreens.Count >= RoomService.MaxScreensPerRoom;
+        ImGui.SetCursorPos(new Vector2(copyX, hdrStartY - 3f * scale));
+        if (Chrome.NeonButton(copyLabel + "##copy_dev", Neon.Accent, disabled: roomAtCap))
+            DuplicateDevice(s, isSharedDraft);
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip(roomAtCap
+                ? $"Room limit reached ({RoomService.MaxScreensPerRoom} devices)"
+                : "Create a new device copying all settings from this one");
+        ImGui.SetCursorPosY(MathF.Max(ImGui.GetCursorPosY(), hdrStartY + ImGui.GetFrameHeight() + 2f * scale));
 
         var name = s.Name;
         ImGui.SetNextItemWidth(controlW);
@@ -1832,6 +1895,87 @@ public sealed class BuildWindow : Window
         }
         gizmo.Reset();
         kindExpanded[(int)screen.Kind] = true;
+    }
+
+    private void DuplicateDevice(ScreenPlacement source, bool isSharedDraft)
+    {
+        var list = isSharedDraft ? draftScreens : plugin.Config.Screens;
+        if (isSharedDraft && list.Count >= RoomService.MaxScreensPerRoom) return;
+
+        var clone = ManifestScreen.From(source, string.Empty).ToPlacement();
+        if (clone is null) return;
+
+        clone.Enabled = source.Enabled;
+        clone.Powered = source.Powered;
+        clone.HouseId = source.HouseId;
+        clone.Name = NextCopyName(source.Name, list, source.HouseId);
+
+        var offset = new Vector3(0.5f, 0f, 0f);
+        if (Plugin.Objects.LocalPlayer is { } player)
+        {
+            var yaw = player.Rotation;
+            offset = new Vector3(MathF.Cos(yaw), 0f, -MathF.Sin(yaw)) * 0.5f;
+        }
+        clone.Position = source.Position + offset;
+
+        if (isSharedDraft)
+        {
+            draftScreens.Add(clone);
+            PublishDraftSnapshot();
+            editingShared = true;
+            draftSelected = draftScreens.Count - 1;
+            selected = -1;
+            draftDirty = true;
+        }
+        else
+        {
+            plugin.Config.Screens.Add(clone);
+            editingShared = false;
+            selected = plugin.Config.Screens.Count - 1;
+            draftSelected = -1;
+            plugin.Config.Save();
+        }
+        gizmo.Reset();
+        kindExpanded[(int)clone.Kind] = true;
+    }
+
+    private static string NextCopyName(string baseName, IReadOnlyList<ScreenPlacement> existing, ulong houseId)
+    {
+        var trimmed = string.IsNullOrWhiteSpace(baseName) ? "Device" : baseName.Trim();
+        var end = trimmed.Length;
+        while (end > 0 && char.IsDigit(trimmed[end - 1])) end--;
+
+        string stem;
+        var nextNum = 2;
+        if (end < trimmed.Length && end > 0 && trimmed[end - 1] == ' '
+            && int.TryParse(trimmed[end..], out var parsed) && parsed >= 1 && parsed < 9999)
+        {
+            stem = trimmed[..end].TrimEnd();
+            nextNum = parsed + 1;
+        }
+        else
+        {
+            stem = trimmed;
+        }
+
+        while (true)
+        {
+            var suffix = $" {nextNum}";
+            var maxStem = Math.Max(1, 64 - suffix.Length);
+            var candidate = (stem.Length > maxStem ? stem[..maxStem].TrimEnd() : stem) + suffix;
+            var taken = false;
+            for (var i = 0; i < existing.Count; i++)
+            {
+                if (existing[i].HouseId == houseId
+                    && string.Equals(existing[i].Name, candidate, StringComparison.OrdinalIgnoreCase))
+                {
+                    taken = true;
+                    break;
+                }
+            }
+            if (!taken) return candidate;
+            nextNum++;
+        }
     }
 
     private void LoadSharedDraft(ServerRoom room, ulong houseId)
