@@ -28,6 +28,7 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService] internal static IGameGui GameGui { get; private set; } = null!;
     [PluginService] internal static IChatGui Chat { get; private set; } = null!;
     [PluginService] internal static ICondition Condition { get; private set; } = null!;
+    [PluginService] internal static IGameInteropProvider GameInterop { get; private set; } = null!;
 
     [PluginService] internal static IKeyState Keys { get; private set; } = null!;
 
@@ -287,6 +288,7 @@ public sealed class Plugin : IDalamudPlugin
 
     private readonly List<ScreenRenderer.Panel> drawList = new();
     private readonly List<WorldLightManager.ActiveLightSnapshot> activeLightsScratch = new(WorldLightManager.MaxLights);
+    private readonly PreUiComposite preUi;
     private readonly List<ScreenRenderer.SceneLightData> sceneLightsScratch = new(WorldLightManager.MaxLights);
     private readonly List<ScreenRenderer.VolumetricBeam> beamList = new(WorldLightManager.MaxLights);
     private bool anyReceiveLightingThisFrame;
@@ -373,6 +375,7 @@ public sealed class Plugin : IDalamudPlugin
 
         Casts = new CastManager(Relay, LogVideo, DropCastContent);
         Probe = new VideoProbe(Game, PluginInterface.ConfigDirectory.FullName);
+        preUi = new PreUiComposite(GameInterop, Game, Renderer);
 
         try { MediaFetch.TidyAtStartup(VideoCacheDirectory, LogVideo); } catch { }
         Deps = new Dependencies(PluginInterface.ConfigDirectory);
@@ -534,6 +537,18 @@ public sealed class Plugin : IDalamudPlugin
         if (args.Trim().Equals("audio", StringComparison.OrdinalIgnoreCase))
         {
             foreach (var line in DescribeSpatialAudio()) Chat.Print(line);
+            return;
+        }
+
+        if (args.Trim().Equals("uipass", StringComparison.OrdinalIgnoreCase))
+        {
+            var path = System.IO.Path.Combine(PluginInterface.ConfigDirectory.FullName, "uipass.log");
+            if (preUi.ArmProbe(path, msg => Chat.Print("DesCast: " + msg)))
+                Chat.Print("DesCast: UI pass boundary probe armed — capturing one frame to uipass.log.");
+            else if (preUi.Error is { } err)
+                Chat.Print($"DesCast: UI pass probe unavailable ({err}).");
+            else
+                Chat.Print("DesCast: UI pass probe is already running.");
             return;
         }
 
@@ -1221,6 +1236,8 @@ public sealed class Plugin : IDalamudPlugin
 
     private void OnUpdate(IFramework framework)
     {
+        preUi.Tick();
+
         if (!FrameCost.Armed)
         {
             UpdateFrame();
@@ -1253,8 +1270,8 @@ public sealed class Plugin : IDalamudPlugin
 
         if (System.Threading.Volatile.Read(ref videosWithAudio) == 0) return;
 
-        if (!Config.Enabled) return;
-        if (!ClientState.IsLoggedIn) return;
+        if (!Config.Enabled) { preUi.ClearFrameAndDeactivate(); return; }
+        if (!ClientState.IsLoggedIn) { preUi.ClearFrameAndDeactivate(); return; }
 
         var location = Game.GetLocation();
         if (location is null) return;
@@ -1719,8 +1736,8 @@ public sealed class Plugin : IDalamudPlugin
         FollowLayoutMode();
         FrameCost.Mark(FrameCost.Slot.Layout);
 
-        if (!Config.Enabled) return;
-        if (!ClientState.IsLoggedIn) return;
+        if (!Config.Enabled) { preUi.ClearFrameAndDeactivate(); return; }
+        if (!ClientState.IsLoggedIn) { preUi.ClearFrameAndDeactivate(); return; }
 
         if (Dormancy.Awake)
         {
@@ -1739,6 +1756,7 @@ public sealed class Plugin : IDalamudPlugin
         buildWindow.SyncDraftHouse(location?.Id ?? 0);
         if (location is null)
         {
+            preUi.ClearFrameAndDeactivate();
             priorityActiveSources.Clear();
             priorityPausedSources.Clear();
             lock (lightRequestsLock)
@@ -1754,6 +1772,7 @@ public sealed class Plugin : IDalamudPlugin
         FrameCost.Mark(FrameCost.Slot.Location);
         if (!screensHere)
         {
+            preUi.ClearFrameAndDeactivate();
             priorityActiveSources.Clear();
             priorityPausedSources.Clear();
             lock (lightRequestsLock)
@@ -1772,6 +1791,10 @@ public sealed class Plugin : IDalamudPlugin
             var composed = FrameCost.Open();
             Composite();
             FrameCost.Span(FrameCost.Slot.Render, composed.Ticks, composed.Bytes);
+        }
+        else
+        {
+            preUi.ClearFrameAndDeactivate();
         }
 
         if (!GameGui.GameUiHidden)
@@ -2420,6 +2443,25 @@ public sealed class Plugin : IDalamudPlugin
 
     private void Composite()
     {
+        var timeSec = (float)(RelayNow().ToUnixTimeMilliseconds() % 3_600_000L) / 1000f;
+        var wantPreUi = Config.AvoidGameUi && preUi.Available && preUi.Error is null;
+        if (wantPreUi)
+        {
+            var nextCam = Game.GetCamera();
+            if (nextCam is not null)
+            {
+                preUi.PublishFrame(
+                    drawList, beamList, sceneLightsScratch,
+                    nextCam.Value, anyReceiveLightingThisFrame,
+                    Config.DisableOcclusion, timeSec);
+            }
+            if (preUi.ConsumeDidCompositeThisFrame())
+                return;
+        }
+        else
+        {
+            preUi.ClearFrameAndDeactivate();
+        }
 
         Game.CaptureDepth();
         if (anyReceiveLightingThisFrame)
@@ -2430,7 +2472,6 @@ public sealed class Plugin : IDalamudPlugin
 
         var viewport = ImGui.GetMainViewport();
         var size = viewport.Size;
-        var timeSec = (float)(RelayNow().ToUnixTimeMilliseconds() % 3_600_000L) / 1000f;
 
         if (!Renderer.Render(
                 (int)size.X, (int)size.Y,
@@ -3215,6 +3256,7 @@ public sealed class Plugin : IDalamudPlugin
 
     internal void ForgetAllContent()
     {
+        preUi.ClearFrameAndDeactivate();
         foreach (var e in content.Values)
         {
             e.Dropped = true;
@@ -5077,6 +5119,8 @@ public sealed class Plugin : IDalamudPlugin
         ClientState.TerritoryChanged -= OnTerritoryChanged;
         ClientState.Logout -= OnLogout;
         try { Lights.ClearAll(); } catch { }
+        preUi.ClearFrameAndDeactivate();
+        preUi.Dispose();
 
         PluginInterface.UiBuilder.Draw -= OnDraw;
         Framework.Update -= OnUpdate;

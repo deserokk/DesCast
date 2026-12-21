@@ -1191,11 +1191,12 @@ float4 PSBeam(VSOut i) : SV_Target
         bool reverseDepth, bool disableOcclusion, bool avoidGameUi,
         ReadOnlySpan<VolumetricBeam> beams = default,
         ReadOnlySpan<SceneLightData> sceneLights = default,
-        float timeSeconds = 0f)
+        float timeSeconds = 0f,
+        ID3D11RenderTargetView? directTargetRtv = null)
     {
         if (!Initialised || (screens.Length == 0 && beams.Length == 0)) return false;
         if (game.DepthSrv == null && !disableOcclusion) return false;
-        if (!EnsureTarget(width, height)) return false;
+        if (directTargetRtv == null && !EnsureTarget(width, height)) return false;
 
         var ctx = game.Context!;
 
@@ -1207,8 +1208,15 @@ float4 PSBeam(VSOut i) : SV_Target
 
         try
         {
-            ctx.ClearRenderTargetView(targetRtv!, new Color4(0f, 0f, 0f, 0f));
-            ctx.OMSetRenderTargets(targetRtv!);
+            if (directTargetRtv != null)
+            {
+                ctx.OMSetRenderTargets(directTargetRtv);
+            }
+            else
+            {
+                ctx.ClearRenderTargetView(targetRtv!, new Color4(0f, 0f, 0f, 0f));
+                ctx.OMSetRenderTargets(targetRtv!);
+            }
             ctx.RSSetViewport(0, 0, width, height);
             ctx.RSSetState(raster);
             ctx.OMSetBlendState(blend, new Color4(0f, 0f, 0f, 0f), uint.MaxValue);
