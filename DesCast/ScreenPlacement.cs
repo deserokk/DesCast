@@ -362,6 +362,16 @@ public class ScreenPlacement
         RotationDegrees = new Vector3(0f, MathF.Atan2(d.X, d.Z) * 180f / MathF.PI, 0f);
     }
 
+    public void SnapYawTo90()
+    {
+        var snapped = MathF.Round(RotationDegrees.Y / 90f) * 90f;
+        snapped %= 360f;
+        if (snapped > 180f) snapped -= 360f;
+        else if (snapped <= -180f) snapped += 360f;
+        if (MathF.Abs(snapped) < 0.001f) snapped = 0f;
+        RotationDegrees = RotationDegrees with { Y = snapped };
+    }
+
     public void AimToward(Vector3 target)
     {
         var d = target - Position;
