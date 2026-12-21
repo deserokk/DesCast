@@ -160,15 +160,19 @@ public sealed unsafe class GameView : IDisposable
 
     private readonly ID3D11RenderTargetView[] colorCaptureRtvs = new ID3D11RenderTargetView[1];
 
-    public void CaptureSceneColor()
+    public void CaptureSceneColor(ID3D11RenderTargetView? rtvOverride = null)
     {
         if (!Ready) return;
         colorCaptureRtvs[0] = null!;
         ID3D11DepthStencilView? dsv = null;
         try
         {
-            context!.OMGetRenderTargets(1u, colorCaptureRtvs, out dsv);
-            var rtv = colorCaptureRtvs[0];
+            var rtv = rtvOverride;
+            if (rtv == null)
+            {
+                context!.OMGetRenderTargets(1u, colorCaptureRtvs, out dsv);
+                rtv = colorCaptureRtvs[0];
+            }
             if (rtv == null) return;
 
             using var res = rtv.Resource;
@@ -230,7 +234,7 @@ public sealed unsafe class GameView : IDisposable
                 });
             }
 
-            context.CopyResource(sceneColorCopy!, src);
+            context!.CopyResource(sceneColorCopy!, src);
         }
         catch
         {
@@ -284,13 +288,14 @@ public sealed unsafe class GameView : IDisposable
 
     public CameraState? GetCamera() => ReadRenderCamera();
 
-    public CameraState? GetRenderCameraForComposite()
+    public CameraState? StepCompositeCamera(CameraState? cur)
     {
-        var cur = ReadRenderCamera();
         var outCam = prevRenderCam ?? cur;
         if (cur is not null) prevRenderCam = cur;
         return outCam;
     }
+
+    public CameraState? GetRenderCameraForComposite() => StepCompositeCamera(ReadRenderCamera());
 
     private CameraState? ReadRenderCamera()
     {

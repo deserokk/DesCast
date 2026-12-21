@@ -553,6 +553,16 @@ public sealed class Plugin : IDalamudPlugin
             return;
         }
 
+        if (args.Trim().Equals("preui", StringComparison.OrdinalIgnoreCase)
+            || args.Trim().Equals("preui reset", StringComparison.OrdinalIgnoreCase))
+        {
+            var reset = args.Trim().EndsWith("reset", StringComparison.OrdinalIgnoreCase);
+            var stats = preUi.FormatStats(reset);
+            Log.Information("[pre-ui] " + stats);
+            Chat.Print("DesCast: " + stats);
+            return;
+        }
+
         if (args.Trim().Equals("ui", StringComparison.OrdinalIgnoreCase))
         {
             var size = ImGui.GetMainViewport().Size;
@@ -2490,14 +2500,15 @@ public sealed class Plugin : IDalamudPlugin
     {
         var timeSec = (float)(RelayNow().ToUnixTimeMilliseconds() % 3_600_000L) / 1000f;
         var wantPreUi = Config.AvoidGameUi && preUi.Available && preUi.Error is null;
+        var curCam = Game.GetCamera();
+        var fallbackCam = Game.StepCompositeCamera(curCam);
         if (wantPreUi)
         {
-            var nextCam = Game.GetCamera();
-            if (nextCam is not null)
+            if (curCam is not null)
             {
                 preUi.PublishFrame(
                     drawList, beamList, sceneLightsScratch,
-                    nextCam.Value, anyReceiveLightingThisFrame,
+                    curCam.Value, anyReceiveLightingThisFrame,
                     Config.DisableOcclusion, timeSec);
             }
             if (preUi.ConsumeDidCompositeThisFrame())
@@ -2512,7 +2523,7 @@ public sealed class Plugin : IDalamudPlugin
         if (anyReceiveLightingThisFrame)
             Game.CaptureSceneColor();
 
-        var cam = Game.GetRenderCameraForComposite();
+        var cam = fallbackCam;
         if (cam is null) return;
 
         var viewport = ImGui.GetMainViewport();

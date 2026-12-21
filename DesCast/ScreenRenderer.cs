@@ -26,6 +26,7 @@ public sealed class ScreenRenderer : IDisposable
     private ID3D11BlendState? blend;
     private ID3D11BlendState? additiveBlend;
     private ID3D11BlendState? glowBlend;
+    private ID3D11BlendState? glowBlendOffscreen;
     private ID3D11RasterizerState? raster;
     private ID3D11DepthStencilState? noDepth;
 
@@ -1052,6 +1053,20 @@ float4 PSBeam(VSOut i) : SV_Target
             };
             glowBlend = dev.CreateBlendState(gbd);
 
+            var gbo = new BlendDescription();
+            gbo.RenderTarget[0] = new RenderTargetBlendDescription
+            {
+                BlendEnable = true,
+                SourceBlend = Blend.InverseDestinationAlpha,
+                DestinationBlend = Blend.One,
+                BlendOperation = BlendOperation.Add,
+                SourceBlendAlpha = Blend.One,
+                DestinationBlendAlpha = Blend.InverseSourceAlpha,
+                BlendOperationAlpha = BlendOperation.Add,
+                RenderTargetWriteMask = ColorWriteEnable.All,
+            };
+            glowBlendOffscreen = dev.CreateBlendState(gbo);
+
             raster = dev.CreateRasterizerState(new RasterizerDescription
             {
                 CullMode = CullMode.None,
@@ -1357,7 +1372,10 @@ float4 PSBeam(VSOut i) : SV_Target
                 {
                     ctx.PSSetShaderResource(0, null!);
                     ctx.PSSetShaderResource(2, null!);
-                    ctx.OMSetBlendState(glowBlend, new Color4(0f, 0f, 0f, 0f), uint.MaxValue);
+                    ctx.OMSetBlendState(
+                        directTargetRtv != null ? glowBlend : (glowBlendOffscreen ?? glowBlend),
+                        new Color4(0f, 0f, 0f, 0f),
+                        uint.MaxValue);
                     ctx.PSSetShader(psGlow);
 
                     for (var i = 0; i < screens.Length; i++)
@@ -1588,6 +1606,7 @@ float4 PSBeam(VSOut i) : SV_Target
         target?.Dispose();
         noDepth?.Dispose();
         raster?.Dispose();
+        glowBlendOffscreen?.Dispose();
         glowBlend?.Dispose();
         additiveBlend?.Dispose();
         blend?.Dispose();

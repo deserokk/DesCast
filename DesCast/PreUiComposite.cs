@@ -13,6 +13,7 @@ using FFXIVClientStructs.FFXIV.Component.GUI;
 using Vortice;
 using Vortice.Direct3D;
 using Vortice.Direct3D11;
+using Vortice.DXGI;
 using Vortice.Mathematics;
 
 namespace DesCast;
@@ -28,6 +29,24 @@ internal sealed unsafe class PreUiComposite : IDisposable
     private volatile bool sawTonemapToSwapBb;
     private volatile bool compositedInCurrentProcess;
     private int compositedSinceLastPresent;
+
+    private long statProcCmd;
+    private long statSwapBbSeen;
+    private long statComposites;
+    private long statCompOnExit;
+    private long statPresentHit;
+    private long statPresentFallback;
+    private long statMultiPerPresent;
+    private long statSkipNotReady;
+    private long statSkipNoWork;
+    private long statSkipStale;
+    private long statSkipNullRtv;
+    private long statUsedCachedRtv;
+    private long statRtvMismatch;
+    private long statRenderFalse;
+
+    private nint cachedSwapBbTexPtr;
+    private ID3D11RenderTargetView? cachedSwapBbRtv;
 
     private delegate void AtkServerDrawDelegate(AtkServer* self, byte a2);
     private delegate void DoSetTargetDelegate(ImmediateContext* self, RenderCommandSetTarget* cmd);
@@ -155,13 +174,71 @@ internal sealed unsafe class PreUiComposite : IDisposable
             execPanels.Clear();
             execBeams.Clear();
             execLights.Clear();
+            ReleaseCachedSwapBbRtv();
         }
 
         Interlocked.Exchange(ref compositedSinceLastPresent, 0);
     }
 
     internal bool ConsumeDidCompositeThisFrame()
-        => Interlocked.Exchange(ref compositedSinceLastPresent, 0) != 0;
+    {
+        var count = Interlocked.Exchange(ref compositedSinceLastPresent, 0);
+        if (count > 0)
+        {
+            Interlocked.Increment(ref statPresentHit);
+            if (count > 1)
+                Interlocked.Increment(ref statMultiPerPresent);
+            return true;
+        }
+        Interlocked.Increment(ref statPresentFallback);
+        return false;
+    }
+
+    internal string FormatStats(bool reset = false)
+    {
+        long proc, swapBb, comp, compExit, hit, fb, multi, notReady, noWork, stale, nullRtv, cachedRtv, mismatch, renderFalse;
+        if (reset)
+        {
+            proc = Interlocked.Exchange(ref statProcCmd, 0);
+            swapBb = Interlocked.Exchange(ref statSwapBbSeen, 0);
+            comp = Interlocked.Exchange(ref statComposites, 0);
+            compExit = Interlocked.Exchange(ref statCompOnExit, 0);
+            hit = Interlocked.Exchange(ref statPresentHit, 0);
+            fb = Interlocked.Exchange(ref statPresentFallback, 0);
+            multi = Interlocked.Exchange(ref statMultiPerPresent, 0);
+            notReady = Interlocked.Exchange(ref statSkipNotReady, 0);
+            noWork = Interlocked.Exchange(ref statSkipNoWork, 0);
+            stale = Interlocked.Exchange(ref statSkipStale, 0);
+            nullRtv = Interlocked.Exchange(ref statSkipNullRtv, 0);
+            cachedRtv = Interlocked.Exchange(ref statUsedCachedRtv, 0);
+            mismatch = Interlocked.Exchange(ref statRtvMismatch, 0);
+            renderFalse = Interlocked.Exchange(ref statRenderFalse, 0);
+        }
+        else
+        {
+            proc = Interlocked.Read(ref statProcCmd);
+            swapBb = Interlocked.Read(ref statSwapBbSeen);
+            comp = Interlocked.Read(ref statComposites);
+            compExit = Interlocked.Read(ref statCompOnExit);
+            hit = Interlocked.Read(ref statPresentHit);
+            fb = Interlocked.Read(ref statPresentFallback);
+            multi = Interlocked.Read(ref statMultiPerPresent);
+            notReady = Interlocked.Read(ref statSkipNotReady);
+            noWork = Interlocked.Read(ref statSkipNoWork);
+            stale = Interlocked.Read(ref statSkipStale);
+            nullRtv = Interlocked.Read(ref statSkipNullRtv);
+            cachedRtv = Interlocked.Read(ref statUsedCachedRtv);
+            mismatch = Interlocked.Read(ref statRtvMismatch);
+            renderFalse = Interlocked.Read(ref statRenderFalse);
+        }
+
+        var prefix = reset ? "pre-ui stats (reset): " : "pre-ui stats: ";
+        return prefix
+             + $"avail={Available} active={renderActive} err={(Error ?? "none")} | "
+             + $"presentHit={hit} fallback={fb} multi={multi} | "
+             + $"proc={proc} swapBb={swapBb} comp={comp} compExit={compExit} cachedRtv={cachedRtv} | "
+             + $"skip[notReady={notReady} noWork={noWork} stale={stale} nullRtv={nullRtv} rtvMismatch={mismatch} renderFalse={renderFalse}]";
+    }
 
     internal bool ArmProbe(string outputPath, Action<string> onComplete)
     {
@@ -284,6 +361,57 @@ internal sealed unsafe class PreUiComposite : IDisposable
             execPanels.Clear();
             execBeams.Clear();
             execLights.Clear();
+            ReleaseCachedSwapBbRtv();
+        }
+    }
+
+    private void ReleaseCachedSwapBbRtv()
+    {
+        cachedSwapBbRtv?.Dispose();
+        cachedSwapBbRtv = null;
+        cachedSwapBbTexPtr = 0;
+    }
+
+    private ID3D11RenderTargetView? EnsureSwapBbRtv(Texture* swapBb)
+    {
+        var dev = game.Device;
+        if (dev == null || swapBb == null || swapBb->D3D11Texture2D == null)
+            return null;
+
+        var texPtr = (nint)swapBb->D3D11Texture2D;
+        if (cachedSwapBbRtv != null && cachedSwapBbTexPtr == texPtr)
+            return cachedSwapBbRtv;
+
+        ReleaseCachedSwapBbRtv();
+        try
+        {
+            Marshal.AddRef(texPtr);
+            using var tex = new ID3D11Texture2D(texPtr);
+            var desc = tex.Description;
+            if ((desc.BindFlags & BindFlags.RenderTarget) == 0)
+                return null;
+
+            var fmt = desc.Format switch
+            {
+                Format.B8G8R8A8_Typeless => Format.B8G8R8A8_UNorm,
+                Format.R8G8B8A8_Typeless => Format.R8G8B8A8_UNorm,
+                Format.R16G16B16A16_Typeless => Format.R16G16B16A16_Float,
+                _ => desc.Format,
+            };
+
+            cachedSwapBbRtv = dev.CreateRenderTargetView(tex, new RenderTargetViewDescription
+            {
+                Format = fmt,
+                ViewDimension = RenderTargetViewDimension.Texture2D,
+                Texture2D = new Texture2DRenderTargetView { MipSlice = 0u },
+            });
+            cachedSwapBbTexPtr = texPtr;
+            return cachedSwapBbRtv;
+        }
+        catch
+        {
+            ReleaseCachedSwapBbRtv();
+            return null;
         }
     }
 
@@ -380,6 +508,8 @@ internal sealed unsafe class PreUiComposite : IDisposable
         {
             sawTonemapToSwapBb = false;
             compositedInCurrentProcess = false;
+            if (renderActive)
+                Interlocked.Increment(ref statProcCmd);
         }
         Interlocked.Exchange(ref inProcessCommands, 1);
 
@@ -389,6 +519,14 @@ internal sealed unsafe class PreUiComposite : IDisposable
         try
         {
             processCommandsHook!.Original(self, group, count);
+
+            if (depth == 1 && renderActive && sawTonemapToSwapBb && !compositedInCurrentProcess)
+            {
+                var rtm = SafeRtm();
+                var swapBb = rtm != null ? rtm->SwapChainBackBuffer : null;
+                if (swapBb != null && TryCompositeNow(swapBb, fromProcessExit: true))
+                    compositedInCurrentProcess = true;
+            }
         }
         finally
         {
@@ -436,24 +574,34 @@ internal sealed unsafe class PreUiComposite : IDisposable
             if (!sawTonemapToSwapBb)
             {
                 if (rt0 == swapBb && cmd->DepthBuffer == null)
+                {
                     sawTonemapToSwapBb = true;
+                    Interlocked.Increment(ref statSwapBbSeen);
+                }
             }
-            else
+            else if (TryCompositeNow(swapBb, fromProcessExit: false))
             {
                 compositedInCurrentProcess = true;
-                TryCompositeNow(swapBb);
             }
         }
 
         doSetTargetHook!.Original(self, cmd);
     }
 
-    private void TryCompositeNow(Texture* swapBb)
+    private bool TryCompositeNow(Texture* swapBb, bool fromProcessExit)
     {
-        if (Error is not null || !game.Ready || !renderer.Initialised || swapBb == null) return;
+        if (Error is not null || !game.Ready || !renderer.Initialised || swapBb == null)
+        {
+            Interlocked.Increment(ref statSkipNotReady);
+            return false;
+        }
 
         var ctx = game.Context;
-        if (ctx == null) return;
+        if (ctx == null)
+        {
+            Interlocked.Increment(ref statSkipNotReady);
+            return false;
+        }
 
         lock (execLock)
         {
@@ -464,8 +612,16 @@ internal sealed unsafe class PreUiComposite : IDisposable
 
             lock (frameLock)
             {
-                if (!hasWork) return;
-                if (Stopwatch.GetTimestamp() - publishedAtTicks > MaxFrameAgeTicks) return;
+                if (!hasWork)
+                {
+                    Interlocked.Increment(ref statSkipNoWork);
+                    return false;
+                }
+                if (Stopwatch.GetTimestamp() - publishedAtTicks > MaxFrameAgeTicks)
+                {
+                    Interlocked.Increment(ref statSkipStale);
+                    return false;
+                }
 
                 execPanels.Clear();
                 execBeams.Clear();
@@ -479,21 +635,56 @@ internal sealed unsafe class PreUiComposite : IDisposable
                 timeSec = pendingTimeSec;
             }
 
-            if (execPanels.Count == 0 && execBeams.Count == 0) return;
+            if (execPanels.Count == 0 && execBeams.Count == 0)
+            {
+                Interlocked.Increment(ref statSkipNoWork);
+                return false;
+            }
 
             var width = (int)swapBb->ActualWidth;
             var height = (int)swapBb->ActualHeight;
-            if (width <= 0 || height <= 0) return;
+            if (width <= 0 || height <= 0) return false;
 
+            var composited = false;
             d3dSnapshot.Capture(ctx);
             try
             {
                 var targetRtv = d3dSnapshot.PrimaryRtv;
-                if (targetRtv == null) return;
+                if (targetRtv != null)
+                {
+                    try
+                    {
+                        using var res = targetRtv.Resource;
+                        using var src = res?.QueryInterfaceOrNull<ID3D11Texture2D>();
+                        if (src != null && src.NativePointer != (nint)swapBb->D3D11Texture2D)
+                        {
+                            Interlocked.Increment(ref statRtvMismatch);
+                            targetRtv = null;
+                        }
+                    }
+                    catch
+                    {
+                        targetRtv = null;
+                    }
+                }
+
+                if (targetRtv == null)
+                {
+                    targetRtv = EnsureSwapBbRtv(swapBb);
+                    if (targetRtv != null)
+                    {
+                        Interlocked.Increment(ref statUsedCachedRtv);
+                    }
+                    else
+                    {
+                        Interlocked.Increment(ref statSkipNullRtv);
+                        return false;
+                    }
+                }
 
                 game.CaptureDepth();
                 if (anyReceiveLighting)
-                    game.CaptureSceneColor();
+                    game.CaptureSceneColor(targetRtv);
 
                 if (d3dSnapshot.HasGeometryShader) ctx.GSSetShader(null);
                 if (d3dSnapshot.HasHullShader) ctx.HSSetShader(null);
@@ -512,10 +703,20 @@ internal sealed unsafe class PreUiComposite : IDisposable
                     directTargetRtv: targetRtv);
 
                 if (drew)
-                    Interlocked.Exchange(ref compositedSinceLastPresent, 1);
+                {
+                    composited = true;
+                    Interlocked.Increment(ref statComposites);
+                    if (fromProcessExit)
+                        Interlocked.Increment(ref statCompOnExit);
+                    Interlocked.Increment(ref compositedSinceLastPresent);
+                }
+                else
+                {
+                    Interlocked.Increment(ref statRenderFalse);
+                }
 
                 if (probeState == 2)
-                    Record($"PRE_UI_COMPOSITE drew={drew} {width}x{height} panels={execPanels.Count} beams={execBeams.Count}");
+                    Record($"PRE_UI_COMPOSITE drew={drew} exit={fromProcessExit} {width}x{height} panels={execPanels.Count} beams={execBeams.Count}");
             }
             catch (Exception ex)
             {
@@ -532,6 +733,8 @@ internal sealed unsafe class PreUiComposite : IDisposable
             {
                 d3dSnapshot.Restore(ctx);
             }
+
+            return composited;
         }
     }
 
