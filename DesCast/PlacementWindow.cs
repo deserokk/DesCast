@@ -108,7 +108,7 @@ public sealed class PlacementWindow : Window
         if (ImGui.BeginChild("##rooms-body", new Vector2(size.X - pad * 2f, bodyH), false))
         {
             var deps = plugin.Deps;
-            if (!deps.AllReady || deps.Busy)
+            if (!deps.AllReady || deps.UpdateAvailable || deps.Busy)
                 DrawDepsOnboarding();
 
             var cfg = plugin.Config;
@@ -187,7 +187,16 @@ public sealed class PlacementWindow : Window
 
         if (!deps.Busy && !deps.AllReady)
         {
-            ImGui.TextWrapped("One-time download (~270 MB) needed for video and audio.");
+            ImGui.TextWrapped("One-time download (~340 MB) needed for video and audio.");
+            ImGui.Spacing();
+        }
+        else if (!deps.Busy && deps.UpdateAvailable)
+        {
+            var msg = deps.InstalledYtDlpVersion is { Length: > 0 } cur
+                   && deps.LatestYtDlpVersion is { Length: > 0 } lat
+                ? $"yt-dlp update available ({cur} -> {lat})."
+                : "A media tool update is available.";
+            ImGui.TextColored(Neon.Amber, msg);
             ImGui.Spacing();
         }
 
@@ -227,6 +236,12 @@ public sealed class PlacementWindow : Window
             ImGui.Spacing();
             if (Chrome.NeonButton(anyFailed ? "Retry Install" : "Install Media Tools",
                                   Neon.Green, primary: true))
+                deps.Begin();
+        }
+        else if (!deps.Busy && deps.UpdateAvailable)
+        {
+            ImGui.Spacing();
+            if (Chrome.NeonButton("Update Media Tools", Neon.Accent, primary: true))
                 deps.Begin();
         }
 

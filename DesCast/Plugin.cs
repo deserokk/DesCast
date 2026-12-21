@@ -95,6 +95,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly SettingsWindow settingsWindow;
     private readonly RemoteWindow remoteWindow;
     private readonly RadioWindow radioWindow;
+    private bool onboardingDismissed;
 
     internal bool SettingsWindowOpen
     {
@@ -1722,8 +1723,29 @@ public sealed class Plugin : IDalamudPlugin
 
         if (!GameGui.GameUiHidden)
         {
+            if (Config.Enabled && ClientState.IsLoggedIn && Dormancy.Awake)
+                Deps.EnsureBackgroundCheck();
+
+            var inCutscene = Condition[ConditionFlag.OccupiedInCutSceneEvent]
+                          || Condition[ConditionFlag.WatchingCutscene]
+                          || Condition[ConditionFlag.BetweenAreas]
+                          || Condition[ConditionFlag.BetweenAreas51];
+            var showOnboardingPill = Config.Enabled
+                                  && ClientState.IsLoggedIn
+                                  && Dormancy.Awake
+                                  && !inCutscene
+                                  && !(placementWindow.IsOpen && !placementWindow.Minimized)
+                                  && (Deps.NeedsAttention || Deps.Busy);
+            OnboardingPill.Draw(Deps, showOnboardingPill, ref onboardingDismissed, () =>
+            {
+                OpenMain();
+                if (!Deps.Busy)
+                    Deps.Begin();
+            });
+
             windows.Draw();
             remoteWindow.DrawQueueManager();
+            settingsWindow.DrawOverlays();
         }
         FrameCost.Mark(FrameCost.Slot.Windows);
 

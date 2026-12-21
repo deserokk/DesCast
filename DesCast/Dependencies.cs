@@ -106,6 +106,9 @@ internal sealed class Dependencies : IDisposable
     private const string YtDlpSumsUrl =
         "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
 
+    private const string YtDlpLatestPageUrl =
+        "https://github.com/yt-dlp/yt-dlp/releases/latest";
+
     private const string YtDlpVersionFloor = "2026.11.23";
 
     private const string DenoZipUrl =
@@ -151,6 +154,22 @@ internal sealed class Dependencies : IDisposable
     private int gate;
 
     public bool Busy => Volatile.Read(ref gate) != 0;
+
+    private int backgroundCheckStarted;
+    private volatile bool probeCompleted;
+    private volatile bool cachedAllReady;
+    private volatile bool updateAvailable;
+    private volatile bool hasFailed;
+    private volatile string? installedYtDlpVersion;
+    private volatile string? latestYtDlpVersion;
+
+    public bool ProbeCompleted => probeCompleted;
+    public bool CachedAllReady => cachedAllReady;
+    public bool UpdateAvailable => updateAvailable;
+    public bool HasFailed => hasFailed;
+    public string? InstalledYtDlpVersion => installedYtDlpVersion;
+    public string? LatestYtDlpVersion => latestYtDlpVersion;
+    public bool NeedsAttention => probeCompleted && (!cachedAllReady || updateAvailable || hasFailed);
 
     private readonly CancellationTokenSource cts = new();
 
@@ -311,6 +330,142 @@ internal sealed class Dependencies : IDisposable
         return lines;
     }
 
+    public void EnsureBackgroundCheck()
+    {
+        if (Interlocked.CompareExchange(ref backgroundCheckStarted, 1, 0) != 0) return;
+        _ = Task.Run(BackgroundProbeAsync);
+    }
+
+    private async Task BackgroundProbeAsync()
+    {
+        var token = cts.Token;
+        try
+        {
+            if (Busy) return;
+
+            var hasYt = File.Exists(ytDlpExe);
+            var hasDeno = File.Exists(denoExe);
+            var hasFfmpeg = File.Exists(ffmpegExe);
+            var hasVlc = File.Exists(libVlcDll);
+
+            string? localVersion = null;
+            if (hasYt)
+            {
+                localVersion = await ReadVersionAsync(ytDlpExe, "--version", token).ConfigureAwait(false);
+                if (localVersion is null)
+                    hasYt = false;
+            }
+
+            if (!Busy)
+            {
+                if (hasYt && Find(DependencyKind.YtDlp)?.State == DependencyState.Missing)
+                    Set(DependencyKind.YtDlp, DependencyState.Ready, path: ytDlpExe, version: localVersion);
+                if (hasDeno && Find(DependencyKind.JsRuntime)?.State == DependencyState.Missing)
+                    Set(DependencyKind.JsRuntime, DependencyState.Ready, path: denoExe);
+                if (hasFfmpeg && Find(DependencyKind.FFmpeg)?.State == DependencyState.Missing)
+                    Set(DependencyKind.FFmpeg, DependencyState.Ready, path: ffmpegExe);
+                if (hasVlc && Find(DependencyKind.LibVlc)?.State == DependencyState.Missing)
+                    Set(DependencyKind.LibVlc, DependencyState.Ready, path: libVlcDir);
+
+                installedYtDlpVersion = localVersion;
+                if (localVersion is not null)
+                    RecomputeUpdateAvailable(localVersion, latestYtDlpVersion);
+                cachedAllReady = hasYt && hasDeno && hasFfmpeg && hasVlc;
+                probeCompleted = true;
+            }
+
+            if (hasYt && localVersion is not null && !Busy)
+            {
+                var latest = await FetchLatestYtDlpTagAsync(token).ConfigureAwait(false);
+                if (latest is { Length: > 0 })
+                {
+                    latestYtDlpVersion = latest;
+                    RecomputeUpdateAvailable(installedYtDlpVersion ?? localVersion, latest);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.Debug($"DesCast: background dependency check skipped: {ex.Message}");
+        }
+    }
+
+    private static async Task<string?> FetchLatestYtDlpTagAsync(CancellationToken token)
+    {
+        var uri = new Uri(YtDlpLatestPageUrl);
+        if (!AllowedHost(uri)) return null;
+
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+        budget.CancelAfter(TimeSpan.FromSeconds(10));
+
+        using var request = new HttpRequestMessage(HttpMethod.Head, uri);
+        request.Headers.UserAgent.Add(new ProductInfoHeaderValue("DesCast", "1"));
+
+        using var response = await Http
+            .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, budget.Token)
+            .ConfigureAwait(false);
+
+        var code = (int)response.StatusCode;
+        if (code is >= 300 and < 400 && response.Headers.Location is { } loc)
+        {
+            var target = loc.IsAbsoluteUri ? loc : new Uri(uri, loc);
+            const string marker = "/releases/tag/";
+            var path = target.AbsolutePath;
+            var idx = path.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+            if (idx >= 0)
+            {
+                var rest = path[(idx + marker.Length)..];
+                var slash = rest.IndexOf('/');
+                var tag = (slash >= 0 ? rest[..slash] : rest).Trim();
+                if (LooksLikeYtDlpDateVersion(tag))
+                    return tag;
+            }
+        }
+
+        return null;
+    }
+
+    private void RecomputeUpdateAvailable(string? local, string? latest)
+    {
+        if (string.IsNullOrWhiteSpace(local))
+        {
+            updateAvailable = false;
+            return;
+        }
+
+        var trimmedLocal = local.Trim();
+        if (BelowFloor(trimmedLocal))
+        {
+            updateAvailable = true;
+            return;
+        }
+
+        if (latest is { Length: > 0 }
+            && LooksLikeYtDlpDateVersion(latest)
+            && LooksLikeYtDlpDateVersion(trimmedLocal))
+        {
+            updateAvailable = string.CompareOrdinal(latest.Trim(), trimmedLocal) > 0;
+            return;
+        }
+
+        updateAvailable = false;
+    }
+
+    private static bool LooksLikeYtDlpDateVersion(string s)
+    {
+        var t = s.Trim();
+        return t.Length >= 10
+            && char.IsDigit(t[0]) && char.IsDigit(t[1]) && char.IsDigit(t[2]) && char.IsDigit(t[3])
+            && t[4] == '.'
+            && char.IsDigit(t[5]) && char.IsDigit(t[6])
+            && t[7] == '.'
+            && char.IsDigit(t[8]) && char.IsDigit(t[9]);
+    }
+
     private async Task SelfUpdateAsync()
     {
         var token = cts.Token;
@@ -346,6 +501,8 @@ internal sealed class Dependencies : IDisposable
         }
 
         Set(DependencyKind.YtDlp, DependencyState.Ready, path: ytDlpExe, version: version);
+        installedYtDlpVersion = version;
+        RecomputeUpdateAvailable(version, latestYtDlpVersion);
     }
 
     private void Start(Func<Task> work)
@@ -390,6 +547,7 @@ internal sealed class Dependencies : IDisposable
             Plugin.Log.Error(ex, "DesCast: dependency acquisition failed.");
         }
 
+        probeCompleted = true;
         WriteReport();
         await AnnounceAsync().ConfigureAwait(false);
     }
@@ -411,6 +569,8 @@ internal sealed class Dependencies : IDisposable
                 else
                 {
                     Set(DependencyKind.YtDlp, DependencyState.Ready, path: ytDlpExe, version: ours);
+                    installedYtDlpVersion = ours;
+                    RecomputeUpdateAvailable(ours, latestYtDlpVersion);
                     Append($"yt-dlp.exe: ours, {ours} at {ytDlpExe}");
                 }
                 return;
@@ -466,6 +626,8 @@ internal sealed class Dependencies : IDisposable
             }
 
             Set(DependencyKind.YtDlp, DependencyState.Ready, path: ytDlpExe, version: version);
+            installedYtDlpVersion = version;
+            RecomputeUpdateAvailable(version, latestYtDlpVersion);
             Append($"yt-dlp installed: {version} at {ytDlpExe}");
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
@@ -1059,6 +1221,16 @@ internal sealed class Dependencies : IDisposable
         }
 
         Volatile.Write(ref statuses, next);
+
+        var allReady = true;
+        var anyFailed = false;
+        for (var i = 0; i < next.Length; i++)
+        {
+            if (next[i].State != DependencyState.Ready) allReady = false;
+            if (next[i].State == DependencyState.Failed) anyFailed = true;
+        }
+        cachedAllReady = allReady;
+        hasFailed = anyFailed;
     }
 
     private void Fail(DependencyKind kind, string reason)

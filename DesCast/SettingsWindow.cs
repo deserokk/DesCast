@@ -4,6 +4,7 @@ using System.Numerics;
 using System.Threading.Tasks;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
+using Dalamud.Interface.ImGuiFileDialog;
 using Dalamud.Interface.Windowing;
 using DesCast.UI;
 
@@ -25,14 +26,17 @@ public sealed class SettingsWindow : Window
     private bool ytAuthTesting;
     private string ytAuthStatus = string.Empty;
     private bool ytAuthOk;
+    private readonly FileDialogManager fileDialogs = new();
+    private string ytImportNotice = string.Empty;
+    private bool ytImportError;
 
     private static readonly string[] YouTubeAuthLabels =
     {
         "Off (Anonymous)",
         "Firefox (Recommended)",
-        "Chrome",
-        "Edge",
-        "Brave",
+        "Chrome (Often blocked on Windows)",
+        "Edge (Often blocked on Windows)",
+        "Brave (Often blocked on Windows)",
         "cookies.txt file",
     };
 
@@ -87,6 +91,45 @@ public sealed class SettingsWindow : Window
     }
 
     internal void ShowTrouble() => section = Section.Diagnostics;
+
+    internal void DrawOverlays() => fileDialogs.Draw();
+
+    private static string ManagedCookiesPath()
+        => Path.Combine(Plugin.PluginInterface.ConfigDirectory.FullName, "yt-cookies.txt");
+
+    private void ImportCookiesFile(string sourcePath)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath))
+            {
+                ytImportError = true;
+                ytImportNotice = "Import failed: selected file does not exist.";
+                return;
+            }
+
+            var dest = ManagedCookiesPath();
+            var dir = Path.GetDirectoryName(dest);
+            if (!string.IsNullOrEmpty(dir))
+                Directory.CreateDirectory(dir);
+
+            var fullSrc = Path.GetFullPath(sourcePath);
+            var fullDest = Path.GetFullPath(dest);
+            if (!string.Equals(fullSrc, fullDest, StringComparison.OrdinalIgnoreCase))
+                File.Copy(fullSrc, fullDest, overwrite: true);
+
+            plugin.Config.YouTubeCookiesPath = dest;
+            plugin.Config.Save();
+            lock (ytAuthLock) ytAuthStatus = string.Empty;
+            ytImportError = false;
+            ytImportNotice = "Imported into DesCast config folder (safe to delete the original download).";
+        }
+        catch (Exception ex)
+        {
+            ytImportError = true;
+            ytImportNotice = $"Import failed: {ex.Message}";
+        }
+    }
 
     internal bool Minimized { get; set; }
 
@@ -304,7 +347,18 @@ public sealed class SettingsWindow : Window
         var deps = plugin.Deps;
         if (deps.AllReady && !deps.Busy)
         {
-            ImGui.TextColored(Neon.Green, "yt-dlp, Deno, ffmpeg, LibVLC — ready");
+            if (deps.UpdateAvailable)
+            {
+                var upd = deps.InstalledYtDlpVersion is { Length: > 0 } cur
+                       && deps.LatestYtDlpVersion is { Length: > 0 } lat
+                    ? $"yt-dlp update available ({cur} -> {lat})"
+                    : "yt-dlp update available";
+                ImGui.TextColored(Neon.Amber, upd);
+            }
+            else
+            {
+                ImGui.TextColored(Neon.Green, "yt-dlp, Deno, ffmpeg, LibVLC — ready");
+            }
         }
         else
         {
@@ -320,8 +374,10 @@ public sealed class SettingsWindow : Window
         }
 
         ImGui.Spacing();
-        if (Chrome.NeonButton(deps.Busy ? "Working…" : "Check / Repair Tools",
-                              Neon.Accent, disabled: deps.Busy))
+        var toolBtnLabel = deps.Busy
+            ? "Working…"
+            : deps.UpdateAvailable ? "Update Media Tools" : "Check / Repair Tools";
+        if (Chrome.NeonButton(toolBtnLabel, Neon.Accent, disabled: deps.Busy))
             deps.Begin();
         Chrome.EndCard();
 
@@ -336,12 +392,14 @@ public sealed class SettingsWindow : Window
         ImGui.Spacing();
 
         var authIdx = Math.Clamp((int)cfg.YouTubeAuthMode, 0, YouTubeAuthLabels.Length - 1);
-        ImGui.SetNextItemWidth(MathF.Min(260f * Chrome.Scale, Chrome.CardInnerWidth));
+        ImGui.SetNextItemWidth(MathF.Min(320f * Chrome.Scale, Chrome.CardInnerWidth));
         if (ImGui.Combo("##yt-auth-mode", ref authIdx, YouTubeAuthLabels, YouTubeAuthLabels.Length))
         {
             cfg.YouTubeAuthMode = (YouTubeCookieMode)authIdx;
             cfg.Save();
             lock (ytAuthLock) ytAuthStatus = string.Empty;
+            ytImportNotice = string.Empty;
+            ytImportError = false;
         }
 
         if (cfg.YouTubeAuthMode is YouTubeCookieMode.Chrome or YouTubeCookieMode.Edge or YouTubeCookieMode.Brave)
@@ -350,29 +408,110 @@ public sealed class SettingsWindow : Window
             ImGui.PushTextWrapPos(0f);
             ImGui.TextColored(
                 Neon.Amber,
-                "Chrome, Edge, and Brave often lock or encrypt cookies while open on Windows. If sign-in fails, try Firefox or a cookies.txt file instead.");
+                "Windows Chrome, Edge, and Brave encrypt and lock live cookies. If Test Sign-In fails, use cookies.txt file (step-by-step guide inside) or Firefox.");
             ImGui.PopTextWrapPos();
+            ImGui.Spacing();
+            if (Chrome.NeonButton("Switch to cookies.txt##yt-switch-file", Neon.Accent))
+            {
+                cfg.YouTubeAuthMode = YouTubeCookieMode.CookiesFile;
+                cfg.Save();
+                lock (ytAuthLock) ytAuthStatus = string.Empty;
+                ytImportNotice = string.Empty;
+                ytImportError = false;
+            }
         }
         else if (cfg.YouTubeAuthMode == YouTubeCookieMode.CookiesFile)
         {
             ImGui.Spacing();
+            if (Chrome.NeonButton("Import cookies.txt...##yt-import", Neon.Accent, primary: true))
+            {
+                var downloads = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+                var startDir = Directory.Exists(downloads) ? downloads : null;
+                fileDialogs.OpenFileDialog(
+                    "Import YouTube cookies.txt",
+                    "Cookie files (*.txt){.txt},.*",
+                    (ok, paths) =>
+                    {
+                        if (ok && paths.Count > 0)
+                            ImportCookiesFile(paths[0]);
+                    },
+                    1,
+                    startDir,
+                    isModal: false);
+            }
+
+            if (!string.IsNullOrWhiteSpace(cfg.YouTubeCookiesPath))
+            {
+                ImGui.SameLine();
+                if (Chrome.NeonButton("Clear##yt-clear-path", Neon.Dim))
+                {
+                    var current = cfg.YouTubeCookiesPath.Trim().Trim('"');
+                    try
+                    {
+                        if (current.Length > 0
+                            && string.Equals(Path.GetFullPath(current), Path.GetFullPath(ManagedCookiesPath()), StringComparison.OrdinalIgnoreCase)
+                            && File.Exists(current))
+                        {
+                            File.Delete(current);
+                        }
+                    }
+                    catch
+                    {
+
+                    }
+
+                    cfg.YouTubeCookiesPath = string.Empty;
+                    cfg.Save();
+                    lock (ytAuthLock) ytAuthStatus = string.Empty;
+                    ytImportNotice = string.Empty;
+                    ytImportError = false;
+                }
+            }
+
+            ImGui.Spacing();
             var cookiesPath = cfg.YouTubeCookiesPath;
             ImGui.SetNextItemWidth(Chrome.CardInnerWidth);
-            if (ImGui.InputTextWithHint("##yt-cookies-path", @"C:\path\to\cookies.txt", ref cookiesPath, 512))
+            if (ImGui.InputTextWithHint("##yt-cookies-path", @"Or paste path: C:\path\to\cookies.txt", ref cookiesPath, 512))
             {
                 cfg.YouTubeCookiesPath = cookiesPath;
                 cfg.Save();
                 lock (ytAuthLock) ytAuthStatus = string.Empty;
+                ytImportNotice = string.Empty;
+                ytImportError = false;
             }
 
             var cleanedPath = cookiesPath.Trim().Trim('"');
-            if (cleanedPath.Length > 0)
+            if (ytImportNotice.Length > 0)
+            {
+                ImGui.PushTextWrapPos(0f);
+                ImGui.TextColored(ytImportError ? Neon.Red : Neon.Green, ytImportNotice);
+                ImGui.PopTextWrapPos();
+            }
+            else if (cleanedPath.Length > 0)
             {
                 if (File.Exists(cleanedPath))
                     ImGui.TextColored(Neon.Green, "File found");
                 else
                     ImGui.TextColored(Neon.Amber, "File not found");
             }
+
+            ImGui.Spacing();
+            ImGui.Spacing();
+            Chrome.SectionLabel("How to Export (Chrome / Edge / Brave)");
+            ImGui.Spacing();
+            ImGui.PushTextWrapPos(0f);
+            ImGui.TextColored(Neon.Dim, "1. Install the \"Get cookies.txt LOCALLY\" extension in your browser.");
+            ImGui.TextColored(Neon.Dim, "2. Open an Incognito / Private window and sign into YouTube (a throwaway account is recommended).");
+            ImGui.TextColored(Neon.Dim, "3. In that same private tab, open https://www.youtube.com/robots.txt, click the extension, and click Export (Netscape format).");
+            ImGui.TextColored(Neon.Dim, "4. Close the Incognito window immediately so YouTube does not rotate the session, then click Import cookies.txt above.");
+            ImGui.PopTextWrapPos();
+            ImGui.Spacing();
+            if (Chrome.NeonButton("Copy youtube.com/robots.txt##yt-copy-robots", Neon.Accent))
+            {
+                ImGui.SetClipboardText("https://www.youtube.com/robots.txt");
+                Copied("URL");
+            }
+            DrawCopiedNote();
         }
 
         if (cfg.YouTubeAuthMode != YouTubeCookieMode.Off)
