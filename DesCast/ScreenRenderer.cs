@@ -1426,7 +1426,7 @@ float4 PSBeam(VSOut i) : SV_Target
                     var dir = b.Direction.LengthSquared() > 1e-6f
                         ? Vector3.Normalize(b.Direction)
                         : -Vector3.UnitY;
-                    var halfRad = Math.Clamp(b.HalfAngleRad, 0.02f, 1.48f);
+                    var halfRad = Math.Clamp(b.HalfAngleRad, 0.008f, 1.48f);
                     var bp = new BeamParams
                     {
                         ViewProj = cam.ViewProjection,

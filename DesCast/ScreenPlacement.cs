@@ -39,6 +39,16 @@ public class ScreenPlacement
         SquareCeilingLamp = 1,
     }
 
+    public enum HouseLightEffect
+    {
+        None = 0,
+        Pulse = 1,
+        Strobe = 2,
+        ColorCycle = 3,
+        Sweep = 4,
+        Orbit = 5,
+    }
+
     public EmitterKind Kind { get; set; } = EmitterKind.Video;
 
     public IdleScreenMode IdleMode { get; set; } = IdleScreenMode.NoSource;
@@ -154,6 +164,16 @@ public class ScreenPlacement
     public bool LightVolumetric { get; set; } = false;
 
     public float LightBeamDensity { get; set; } = 0.45f;
+
+    public string LightGroup { get; set; } = string.Empty;
+
+    public HouseLightEffect LightEffect { get; set; } = HouseLightEffect.None;
+
+    public float LightEffectSpeed { get; set; } = 120f;
+
+    public float LightSweepAngle { get; set; } = 35f;
+
+    public float LightPhaseOffset { get; set; } = 0f;
 
     public float NeonGlow { get; set; } = 0f;
 
@@ -350,6 +370,93 @@ public class ScreenPlacement
         var yaw = MathF.Atan2(d.X, d.Z) * 180f / MathF.PI;
         var pitch = Math.Clamp(-MathF.Asin(Math.Clamp(d.Y, -1f, 1f)) * 180f / MathF.PI, -90f, 90f);
         RotationDegrees = new Vector3(pitch, yaw, 0f);
+    }
+
+    public static void EvaluateLightEffect(
+        ScreenPlacement s,
+        long nowMs,
+        bool allowFlashing,
+        out Matrix4x4 rotMatrix,
+        out Vector3 color,
+        out float levelMult,
+        out bool fastModulation)
+    {
+        rotMatrix = s.RotationMatrix;
+        color = Vector3.Clamp(s.LightColor, Vector3.Zero, Vector3.One);
+        levelMult = 1f;
+        fastModulation = false;
+
+        if (s.LightEffect == HouseLightEffect.None) return;
+
+        var bpm = Math.Clamp(s.LightEffectSpeed, 20f, 240f);
+        var phase = Math.Clamp(s.LightPhaseOffset, 0f, 1f);
+        var beats = (nowMs / 1000.0) * (bpm / 60.0) + phase;
+        var frac = (float)(beats - Math.Floor(beats));
+
+        switch (s.LightEffect)
+        {
+            case HouseLightEffect.Pulse:
+                levelMult = 0.25f + 0.75f * (0.5f + 0.5f * MathF.Sin(frac * MathF.Tau));
+                fastModulation = true;
+                break;
+
+            case HouseLightEffect.Strobe:
+                if (!allowFlashing)
+                {
+                    var sf = (float)(((nowMs / 1000.0) * 0.5 + phase) % 1.0);
+                    if (sf < 0f) sf += 1f;
+                    levelMult = 0.45f + 0.55f * (0.5f + 0.5f * MathF.Sin(sf * MathF.Tau));
+                }
+                else
+                {
+                    levelMult = frac < 0.25f ? 1f : 0f;
+                }
+                fastModulation = true;
+                break;
+
+            case HouseLightEffect.ColorCycle:
+            {
+                var hue = (float)(((beats / 8.0) % 1.0 + 1.0) % 1.0);
+                color = HsvToRgb(hue, 0.92f, 1.0f);
+                break;
+            }
+
+            case HouseLightEffect.Sweep:
+            {
+                var amp = Math.Clamp(s.LightSweepAngle, 5f, 85f) * (MathF.PI / 180f);
+                var pan = MathF.Sin((float)((beats / 4.0) * MathF.Tau)) * amp;
+                rotMatrix = Matrix4x4.CreateRotationY(pan) * s.RotationMatrix;
+                break;
+            }
+
+            case HouseLightEffect.Orbit:
+            {
+                var amp = Math.Clamp(s.LightSweepAngle, 5f, 85f) * (MathF.PI / 180f);
+                var a = (float)((beats / 4.0) * MathF.Tau);
+                var pan = MathF.Sin(a) * amp;
+                var tilt = MathF.Sin(a * 2f) * (amp * 0.5f);
+                rotMatrix = Matrix4x4.CreateRotationX(tilt) * Matrix4x4.CreateRotationY(pan) * s.RotationMatrix;
+                break;
+            }
+        }
+    }
+
+    private static Vector3 HsvToRgb(float h, float s, float v)
+    {
+        var i = (int)MathF.Floor(h * 6f);
+        var f = h * 6f - i;
+        var p = v * (1f - s);
+        var q = v * (1f - f * s);
+        var t = v * (1f - (1f - f) * s);
+        return (i % 6) switch
+        {
+            0 => new Vector3(v, t, p),
+            1 => new Vector3(q, v, p),
+            2 => new Vector3(p, v, t),
+            3 => new Vector3(p, q, v),
+            4 => new Vector3(t, p, v),
+            _ => new Vector3(v, p, q),
+        };
     }
 
     public ScreenPlacement Clone() => (ScreenPlacement)MemberwiseClone();

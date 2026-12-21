@@ -292,6 +292,14 @@ public sealed class SettingsWindow : Window
             if (!dynLights) plugin.Lights.ClearAll();
         }
 
+        var allowFlash = cfg.AllowFlashingLights;
+        if (ToggleRow("##allow-flashing", "Allow Flashing / Strobe Lights", ref allowFlash,
+                      "When off, strobing club lights soften into a slow gentle pulse."))
+        {
+            cfg.AllowFlashingLights = allowFlash;
+            cfg.Save();
+        }
+
         var prefetchYard = cfg.PrefetchYardImages;
         if (ToggleRow("##prefetch-yard", "Prefetch Interior Images in Yard", ref prefetchYard,
                       "Silently warms static images and albums for the house while standing in its yard to cut pop-in when entering. Uses no VRAM outdoors."))

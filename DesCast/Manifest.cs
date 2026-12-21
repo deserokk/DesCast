@@ -134,6 +134,21 @@ public sealed class ManifestScreen
     [JsonProperty("lightBeamDensity", NullValueHandling = NullValueHandling.Ignore)]
     public float? LightBeamDensity { get; set; }
 
+    [JsonProperty("lightGroup", NullValueHandling = NullValueHandling.Ignore)]
+    public string? LightGroup { get; set; }
+
+    [JsonProperty("lightEffect", NullValueHandling = NullValueHandling.Ignore)]
+    public string? LightEffect { get; set; }
+
+    [JsonProperty("lightEffectSpeed", NullValueHandling = NullValueHandling.Ignore)]
+    public float? LightEffectSpeed { get; set; }
+
+    [JsonProperty("lightSweepAngle", NullValueHandling = NullValueHandling.Ignore)]
+    public float? LightSweepAngle { get; set; }
+
+    [JsonProperty("lightPhase", NullValueHandling = NullValueHandling.Ignore)]
+    public float? LightPhaseOffset { get; set; }
+
     [JsonProperty("neonGlow", NullValueHandling = NullValueHandling.Ignore)]
     public float? NeonGlow { get; set; }
 
@@ -184,7 +199,9 @@ public sealed class ManifestScreen
             LightColor = LightColor is { Length: >= 3 } lc
                 ? new Vector3(lc[0], lc[1], lc[2])
                 : new Vector3(1.0f, 0.88f, 0.72f),
-            LightIntensity = LightIntensity is > 0.01f ? LightIntensity.Value : (isInfo ? 1.0f : 1.6f),
+            LightIntensity = parsedKind == ScreenPlacement.EmitterKind.HouseLight
+                ? (LightIntensity is { } hlInt ? Math.Clamp(hlInt, 0f, 8.0f) : 1.6f)
+                : (LightIntensity is > 0.01f ? LightIntensity.Value : (isInfo ? 1.0f : 1.6f)),
             LightRange = LightRange is > 0.5f ? LightRange.Value : (isInfo ? 5.0f : 8.0f),
             LightOffset = LightOffset is > 0.05f ? LightOffset.Value : (isInfo ? 0.35f : 0.5f),
             LightFadeSeconds = LightFade is > 0.1f ? LightFade.Value : 2.5f,
@@ -195,7 +212,7 @@ public sealed class ManifestScreen
                 "point" => ScreenPlacement.HouseLightShape.Point,
                 _ => ScreenPlacement.HouseLightShape.Point,
             },
-            LightAngle = LightAngle is { } la ? Math.Clamp(la, 5f, 180f) : 75f,
+            LightAngle = LightAngle is { } la ? Math.Clamp(la, 1f, 180f) : 75f,
             LightSoftness = LightSoftness is { } ls ? Math.Clamp(ls, 0f, 180f) : 45f,
             LightWidth = LightWidth is > 0.1f ? Math.Clamp(LightWidth.Value, 0.2f, 20f) : 3.0f,
             LightHeight = LightHeight is > 0.1f ? Math.Clamp(LightHeight.Value, 0.2f, 20f) : 3.0f,
@@ -210,6 +227,19 @@ public sealed class ManifestScreen
             LightFixtureSize = LightFixtureSize is > 0.05f ? Math.Clamp(LightFixtureSize.Value, 0.15f, 2.5f) : 0.70f,
             LightVolumetric = LightVolumetric ?? false,
             LightBeamDensity = LightBeamDensity is > 0.01f ? Math.Clamp(LightBeamDensity.Value, 0.05f, 1.5f) : 0.45f,
+            LightGroup = ScreenPlacement.NormaliseChannel(LightGroup),
+            LightEffect = LightEffect?.ToLowerInvariant() switch
+            {
+                "pulse" => ScreenPlacement.HouseLightEffect.Pulse,
+                "strobe" => ScreenPlacement.HouseLightEffect.Strobe,
+                "colorcycle" => ScreenPlacement.HouseLightEffect.ColorCycle,
+                "sweep" => ScreenPlacement.HouseLightEffect.Sweep,
+                "orbit" => ScreenPlacement.HouseLightEffect.Orbit,
+                _ => ScreenPlacement.HouseLightEffect.None,
+            },
+            LightEffectSpeed = LightEffectSpeed is { } les ? Math.Clamp(les, 20f, 240f) : 120f,
+            LightSweepAngle = LightSweepAngle is { } lsa ? Math.Clamp(lsa, 5f, 85f) : 35f,
+            LightPhaseOffset = LightPhaseOffset is { } lpo ? Math.Clamp(lpo, 0f, 1f) : 0f,
             NeonGlow = NeonGlow is { } ng ? Math.Clamp(ng, 0f, 1f) : 0f,
             HouseId = houseId,
             Position = new Vector3(At(Pos, 0), At(Pos, 1), At(Pos, 2)),
@@ -330,6 +360,21 @@ public sealed class ManifestScreen
                 : null,
             LightVolumetric = s.Kind == ScreenPlacement.EmitterKind.HouseLight && s.LightVolumetric ? true : null,
             LightBeamDensity = s.Kind == ScreenPlacement.EmitterKind.HouseLight && s.LightVolumetric ? s.LightBeamDensity : null,
+            LightGroup = s.Kind == ScreenPlacement.EmitterKind.HouseLight && !string.IsNullOrEmpty(s.LightGroup)
+                ? ScreenPlacement.NormaliseChannel(s.LightGroup)
+                : null,
+            LightEffect = s.Kind == ScreenPlacement.EmitterKind.HouseLight && s.LightEffect != ScreenPlacement.HouseLightEffect.None
+                ? s.LightEffect.ToString().ToLowerInvariant()
+                : null,
+            LightEffectSpeed = s.Kind == ScreenPlacement.EmitterKind.HouseLight && s.LightEffect != ScreenPlacement.HouseLightEffect.None
+                ? Math.Clamp(s.LightEffectSpeed, 20f, 240f)
+                : null,
+            LightSweepAngle = s.Kind == ScreenPlacement.EmitterKind.HouseLight && s.LightEffect is ScreenPlacement.HouseLightEffect.Sweep or ScreenPlacement.HouseLightEffect.Orbit
+                ? Math.Clamp(s.LightSweepAngle, 5f, 85f)
+                : null,
+            LightPhaseOffset = s.Kind == ScreenPlacement.EmitterKind.HouseLight && s.LightEffect != ScreenPlacement.HouseLightEffect.None && s.LightPhaseOffset > 0.001f
+                ? Math.Clamp(s.LightPhaseOffset, 0f, 1f)
+                : null,
             NeonGlow = s.Kind == ScreenPlacement.EmitterKind.Info && s.NeonGlow > 0.001f ? Math.Clamp(s.NeonGlow, 0f, 1f) : null,
             Sources = new List<string>(s.Sources),
         };

@@ -97,6 +97,18 @@ public sealed class BuildWindow : Window
     private static readonly string[] IdleModeLabels = { "No Source", "Bouncing DVD" };
     private static readonly string[] LightShapeLabels = { "Spot (Cone)", "Flat (Area Beam)", "Point (Sphere)" };
     private static readonly string[] LightFixtureLabels = { "None", "Square Ceiling Lamp" };
+    private static readonly string[] LightEffectLabels =
+    {
+        "None (Static)",
+        "Pulse (Beat)",
+        "Strobe",
+        "Color Cycle (Rainbow)",
+        "Sweep (Moving Head)",
+        "Orbit (Figure-8)",
+    };
+    private bool syncLightGroup = true;
+    private string presetNameBuffer = string.Empty;
+    private readonly List<string> lightGroupScratch = new();
     private readonly List<string> boostPresetScratch = new();
 
     private static readonly (string Label, string Value)[] ChannelPresets =
@@ -1298,6 +1310,9 @@ public sealed class BuildWindow : Window
         }
         else if (s.Kind == ScreenPlacement.EmitterKind.HouseLight)
         {
+            var activeList = isSharedDraft ? draftScreens : cfg.Screens;
+            var lightChanged = false;
+
             Chrome.BeginCard();
             Chrome.SectionLabel("House Light");
 
@@ -1336,15 +1351,86 @@ public sealed class BuildWindow : Window
                 ImGui.Spacing();
             }
 
+            var grpBuf = s.LightGroup;
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.InputTextWithHint("Light Group##hl_grp", "e.g. stage, ceiling, bar", ref grpBuf, 32))
+            {
+                s.LightGroup = ScreenPlacement.NormaliseChannel(grpBuf);
+                dirty = true;
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Lights sharing a group tag can be edited and themed together");
+
+            lightGroupScratch.Clear();
+            for (var gi = 0; gi < activeList.Count; gi++)
+            {
+                var other = activeList[gi];
+                if (other.HouseId != s.HouseId || other.Kind != ScreenPlacement.EmitterKind.HouseLight) continue;
+                var norm = ScreenPlacement.NormaliseChannel(other.LightGroup);
+                if (norm.Length == 0) continue;
+                if (!lightGroupScratch.Contains(norm))
+                    lightGroupScratch.Add(norm);
+            }
+            if (lightGroupScratch.Count > 0)
+            {
+                var chipCount = Math.Min(lightGroupScratch.Count, 6);
+                for (var ci = 0; ci < chipCount; ci++)
+                {
+                    if (ci > 0) ImGui.SameLine(0f, 4f * scale);
+                    var gName = lightGroupScratch[ci];
+                    var isCur = string.Equals(ScreenPlacement.NormaliseChannel(s.LightGroup), gName, StringComparison.Ordinal);
+                    if (Chrome.NeonButton($"{gName}##hl_gchip_{ci}", Neon.Accent, primary: isCur))
+                    {
+                        s.LightGroup = isCur ? string.Empty : gName;
+                        dirty = true;
+                    }
+                }
+            }
+
+            var myGroup = ScreenPlacement.NormaliseChannel(s.LightGroup);
+            if (myGroup.Length > 0)
+            {
+                var linkedCount = 0;
+                for (var gi = 0; gi < activeList.Count; gi++)
+                {
+                    var other = activeList[gi];
+                    if (other.HouseId == s.HouseId
+                        && other.Kind == ScreenPlacement.EmitterKind.HouseLight
+                        && string.Equals(ScreenPlacement.NormaliseChannel(other.LightGroup), myGroup, StringComparison.Ordinal))
+                    {
+                        linkedCount++;
+                    }
+                }
+
+                ImGui.TextColored(Neon.Dim, $"Linked: {linkedCount} {(linkedCount == 1 ? "light" : "lights")} in \"{myGroup}\"");
+                var syncY = ImGui.GetCursorPosY();
+                if (Chrome.Toggle("##hl_gsync", ref syncLightGroup)) { }
+                ImGui.SameLine(0f, 6f * scale);
+                ImGui.SetCursorPosY(syncY + textOffsetY);
+                ImGui.TextUnformatted("Sync edits");
+                ImGui.SameLine(0f, 12f * scale);
+                ImGui.SetCursorPosY(syncY);
+                if (Chrome.NeonButton("Apply to Group##hl_gapply", Neon.Accent))
+                {
+                    PropagateLightGroup(s, activeList);
+                    if (isSharedDraft) PublishDraftSnapshot();
+                    dirty = true;
+                }
+                ImGui.Spacing();
+            }
+
             if (s.LightShape == ScreenPlacement.HouseLightShape.Spot)
             {
                 var lAng = s.LightAngle;
                 ImGui.SetNextItemWidth(controlW);
-                if (ImGui.SliderFloat("Cone Angle##hl_ang", ref lAng, 5f, 180f, "%.0f deg"))
+                if (ImGui.SliderFloat("Cone Angle##hl_ang", ref lAng, 1f, 180f, "%.0f deg"))
                 {
-                    s.LightAngle = Math.Clamp(lAng, 5f, 180f);
+                    s.LightAngle = Math.Clamp(lAng, 1f, 180f);
                     dirty = true;
+                    lightChanged = true;
                 }
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("1-5 deg + Volumetric Beam + Intensity 0.00 = laser beam");
 
                 var lSoft = s.LightSoftness;
                 ImGui.SetNextItemWidth(controlW);
@@ -1352,6 +1438,7 @@ public sealed class BuildWindow : Window
                 {
                     s.LightSoftness = Math.Clamp(lSoft, 0f, 180f);
                     dirty = true;
+                    lightChanged = true;
                 }
             }
             else if (s.LightShape == ScreenPlacement.HouseLightShape.Flat)
@@ -1362,6 +1449,7 @@ public sealed class BuildWindow : Window
                 {
                     s.LightWidth = Math.Clamp(lWid, 0.2f, 20f);
                     dirty = true;
+                    lightChanged = true;
                 }
 
                 var lHgt = s.LightHeight;
@@ -1370,6 +1458,7 @@ public sealed class BuildWindow : Window
                 {
                     s.LightHeight = Math.Clamp(lHgt, 0.2f, 20f);
                     dirty = true;
+                    lightChanged = true;
                 }
 
                 var lSoft = s.LightSoftness;
@@ -1378,6 +1467,7 @@ public sealed class BuildWindow : Window
                 {
                     s.LightSoftness = Math.Clamp(lSoft, 0f, 180f);
                     dirty = true;
+                    lightChanged = true;
                 }
             }
 
@@ -1387,15 +1477,19 @@ public sealed class BuildWindow : Window
             {
                 s.LightColor = lCol;
                 dirty = true;
+                lightChanged = true;
             }
 
             var lInt = s.LightIntensity;
             ImGui.SetNextItemWidth(controlW);
-            if (ImGui.SliderFloat("Intensity##hl_int", ref lInt, 0.1f, 8.0f, "%.2f"))
+            if (ImGui.SliderFloat("Intensity##hl_int", ref lInt, 0.0f, 8.0f, "%.2f"))
             {
-                s.LightIntensity = lInt;
+                s.LightIntensity = Math.Clamp(lInt, 0f, 8.0f);
                 dirty = true;
+                lightChanged = true;
             }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("0.00 = beam-only laser with no floor light (uses zero world light slots)");
 
             var lRng = s.LightRange;
             ImGui.SetNextItemWidth(controlW);
@@ -1403,6 +1497,7 @@ public sealed class BuildWindow : Window
             {
                 s.LightRange = lRng;
                 dirty = true;
+                lightChanged = true;
             }
 
             var lFall = s.LightFalloff;
@@ -1411,6 +1506,7 @@ public sealed class BuildWindow : Window
             {
                 s.LightFalloff = Math.Clamp(lFall, 0.2f, 8.0f);
                 dirty = true;
+                lightChanged = true;
             }
             if (ImGui.IsItemHovered())
                 ImGui.SetTooltip("Higher falloff cuts light off closer to the fixture so it does not bleed through distant walls");
@@ -1421,11 +1517,12 @@ public sealed class BuildWindow : Window
             {
                 s.LightFadeSeconds = lFade;
                 dirty = true;
+                lightChanged = true;
             }
 
             var specY = ImGui.GetCursorPosY();
             var lSpec = s.LightSpecular;
-            if (Chrome.Toggle("##hl_spec", ref lSpec)) { s.LightSpecular = lSpec; dirty = true; }
+            if (Chrome.Toggle("##hl_spec", ref lSpec)) { s.LightSpecular = lSpec; dirty = true; lightChanged = true; }
             if (ImGui.IsItemHovered())
                 ImGui.SetTooltip("Enable glossy specular highlights / floor glare");
             ImGui.SameLine(0f, 6f * scale);
@@ -1435,7 +1532,7 @@ public sealed class BuildWindow : Window
             ImGui.SameLine(0f, 16f * scale);
             ImGui.SetCursorPosY(specY);
             var lShad = s.LightShadows;
-            if (Chrome.Toggle("##hl_shad", ref lShad)) { s.LightShadows = lShad; dirty = true; }
+            if (Chrome.Toggle("##hl_shad", ref lShad)) { s.LightShadows = lShad; dirty = true; lightChanged = true; }
             if (ImGui.IsItemHovered())
                 ImGui.SetTooltip("Experimental native FFXIV dynamic shadow casting");
             ImGui.SameLine(0f, 6f * scale);
@@ -1468,7 +1565,7 @@ public sealed class BuildWindow : Window
             {
                 var volY = ImGui.GetCursorPosY();
                 var lVol = s.LightVolumetric;
-                if (Chrome.Toggle("##hl_vol", ref lVol)) { s.LightVolumetric = lVol; dirty = true; }
+                if (Chrome.Toggle("##hl_vol", ref lVol)) { s.LightVolumetric = lVol; dirty = true; lightChanged = true; }
                 if (ImGui.IsItemHovered())
                     ImGui.SetTooltip("Render a soft volumetric light beam and subtle drifting dust motes");
                 ImGui.SameLine(0f, 6f * scale);
@@ -1483,16 +1580,123 @@ public sealed class BuildWindow : Window
                     {
                         s.LightBeamDensity = Math.Clamp(bDens, 0.05f, 1.50f);
                         dirty = true;
+                        lightChanged = true;
                     }
                 }
             }
 
             ImGui.Spacing();
+            var fxIdx = Math.Clamp((int)s.LightEffect, 0, LightEffectLabels.Length - 1);
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.Combo("Effect##hl_fx", ref fxIdx, LightEffectLabels, LightEffectLabels.Length))
+            {
+                s.LightEffect = (ScreenPlacement.HouseLightEffect)fxIdx;
+                dirty = true;
+                lightChanged = true;
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Synced BPM animation driven by the shared room clock (zero extra network traffic)");
+
+            if (s.LightEffect != ScreenPlacement.HouseLightEffect.None)
+            {
+                var bpm = s.LightEffectSpeed;
+                ImGui.SetNextItemWidth(controlW);
+                if (ImGui.SliderFloat("BPM##hl_bpm", ref bpm, 20f, 240f, "%.0f BPM"))
+                {
+                    s.LightEffectSpeed = Math.Clamp(bpm, 20f, 240f);
+                    dirty = true;
+                    lightChanged = true;
+                }
+
+                var phase = s.LightPhaseOffset;
+                ImGui.SetNextItemWidth(controlW);
+                if (ImGui.SliderFloat("Phase Offset##hl_phase", ref phase, 0.0f, 1.0f, "%.2f"))
+                {
+                    s.LightPhaseOffset = Math.Clamp(phase, 0f, 1f);
+                    dirty = true;
+                }
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Stagger beat phase across lights in a group (e.g. 0.50 = alternating). Kept per light.");
+
+                if (s.LightEffect is ScreenPlacement.HouseLightEffect.Sweep or ScreenPlacement.HouseLightEffect.Orbit)
+                {
+                    var swp = s.LightSweepAngle;
+                    ImGui.SetNextItemWidth(controlW);
+                    if (ImGui.SliderFloat("Sweep Angle##hl_sweep", ref swp, 5f, 85f, "%.0f deg"))
+                    {
+                        s.LightSweepAngle = Math.Clamp(swp, 5f, 85f);
+                        dirty = true;
+                        lightChanged = true;
+                    }
+                }
+            }
+
+            if (lightChanged && syncLightGroup && myGroup.Length > 0)
+            {
+                PropagateLightGroup(s, activeList);
+                if (isSharedDraft) PublishDraftSnapshot();
+            }
+
+            ImGui.Spacing();
             var statusText = !s.Powered ? "Off"
+                : s.LightIntensity <= 0.001f ? (s.LightVolumetric && s.LightShape == ScreenPlacement.HouseLightShape.Spot ? "Beam only (laser)" : "Dark (intensity 0)")
                 : s.LightDimmed ? "Dimmed (channel playing)"
                 : "Lit (standby)";
             var statusCol = !s.Powered ? Neon.Dim : s.LightDimmed ? Neon.Amber : Neon.Green;
             ImGui.TextColored(statusCol, statusText);
+
+            Chrome.EndCard();
+
+            Chrome.BeginCard();
+            Chrome.SectionLabel("Lighting Presets (Moods)");
+            ImGui.Spacing();
+
+            var saveBtnW = ImGui.CalcTextSize("Save Mood").X + 24f * scale;
+            var presetInputW = MathF.Max(80f, Chrome.CardInnerWidth - saveBtnW - 6f * scale);
+            ImGui.SetNextItemWidth(presetInputW);
+            var enterSave = ImGui.InputTextWithHint(
+                "##hl_preset_name", "Mood name (e.g. Chill, Rave, Movie)",
+                ref presetNameBuffer, 48, ImGuiInputTextFlags.EnterReturnsTrue);
+            ImGui.SameLine(0f, 6f * scale);
+            var trimmedPreset = presetNameBuffer.Trim();
+            if (Chrome.NeonButton("Save Mood##hl_preset_save", Neon.Green, disabled: trimmedPreset.Length == 0) || (enterSave && trimmedPreset.Length > 0))
+            {
+                SaveLightingPreset(trimmedPreset, activeList, s.HouseId);
+                presetNameBuffer = string.Empty;
+            }
+
+            var presets = cfg.LightingPresets;
+            if (presets.Count > 0)
+            {
+                ImGui.Spacing();
+                var delPresetAt = -1;
+                var delW = ImGui.GetFrameHeight();
+                for (var pi = 0; pi < presets.Count; pi++)
+                {
+                    ImGui.PushID(pi);
+                    var preset = presets[pi];
+                    var label = string.IsNullOrWhiteSpace(preset.Name) ? $"Mood {pi + 1}" : preset.Name;
+                    var rowW = MathF.Max(80f, Chrome.CardInnerWidth - delW - 6f * scale);
+                    if (Chrome.NeonButton(label + "##hl_papply", Neon.Accent, width: rowW))
+                    {
+                        if (ApplyLightingPreset(preset, activeList, s.HouseId))
+                        {
+                            if (isSharedDraft) PublishDraftSnapshot();
+                            dirty = true;
+                        }
+                    }
+                    ImGui.SameLine(0f, 6f * scale);
+                    if (Chrome.NeonButton("X##hl_pdel", Neon.Red, width: delW))
+                        delPresetAt = pi;
+                    ImGui.PopID();
+                }
+
+                if (delPresetAt >= 0)
+                {
+                    presets.RemoveAt(delPresetAt);
+                    cfg.Save();
+                }
+            }
 
             Chrome.EndCard();
         }
@@ -1895,6 +2099,131 @@ public sealed class BuildWindow : Window
         }
         gizmo.Reset();
         kindExpanded[(int)screen.Kind] = true;
+    }
+
+    private static void PropagateLightGroup(ScreenPlacement source, List<ScreenPlacement> list)
+    {
+        var grp = ScreenPlacement.NormaliseChannel(source.LightGroup);
+        if (grp.Length == 0) return;
+
+        for (var i = 0; i < list.Count; i++)
+        {
+            var other = list[i];
+            if (ReferenceEquals(other, source)) continue;
+            if (other.HouseId != source.HouseId || other.Kind != ScreenPlacement.EmitterKind.HouseLight) continue;
+            if (!string.Equals(ScreenPlacement.NormaliseChannel(other.LightGroup), grp, StringComparison.Ordinal))
+                continue;
+
+            other.LightColor = source.LightColor;
+            other.LightIntensity = source.LightIntensity;
+            other.LightRange = source.LightRange;
+            other.LightFalloff = source.LightFalloff;
+            other.LightAngle = source.LightAngle;
+            other.LightSoftness = source.LightSoftness;
+            other.LightWidth = source.LightWidth;
+            other.LightHeight = source.LightHeight;
+            other.LightFadeSeconds = source.LightFadeSeconds;
+            other.LightSpecular = source.LightSpecular;
+            other.LightShadows = source.LightShadows;
+            other.LightVolumetric = source.LightVolumetric;
+            other.LightBeamDensity = source.LightBeamDensity;
+            other.LightEffect = source.LightEffect;
+            other.LightEffectSpeed = source.LightEffectSpeed;
+            other.LightSweepAngle = source.LightSweepAngle;
+            other.Powered = source.Powered;
+        }
+    }
+
+    private void SaveLightingPreset(string name, List<ScreenPlacement> list, ulong houseId)
+    {
+        var entries = new List<LightingPresetEntry>();
+        var seenGroups = new HashSet<string>(StringComparer.Ordinal);
+
+        for (var i = 0; i < list.Count; i++)
+        {
+            var l = list[i];
+            if (l.HouseId != houseId || l.Kind != ScreenPlacement.EmitterKind.HouseLight) continue;
+
+            var grp = ScreenPlacement.NormaliseChannel(l.LightGroup);
+            if (grp.Length > 0)
+            {
+                if (!seenGroups.Add(grp)) continue;
+                entries.Add(CapturePresetEntry(l, grp, isGroup: true));
+            }
+            else
+            {
+                entries.Add(CapturePresetEntry(l, l.Name, isGroup: false));
+            }
+        }
+
+        if (entries.Count == 0) return;
+
+        var presets = plugin.Config.LightingPresets;
+        for (var i = 0; i < presets.Count; i++)
+        {
+            if (string.Equals(presets[i].Name, name, StringComparison.OrdinalIgnoreCase))
+            {
+                presets[i].Name = name;
+                presets[i].Entries = entries;
+                plugin.Config.Save();
+                return;
+            }
+        }
+
+        presets.Add(new LightingPreset { Name = name, Entries = entries });
+        plugin.Config.Save();
+    }
+
+    private static LightingPresetEntry CapturePresetEntry(ScreenPlacement l, string target, bool isGroup) => new()
+    {
+        Target = target,
+        IsGroup = isGroup,
+        Color = l.LightColor,
+        Intensity = l.LightIntensity,
+        Range = l.LightRange,
+        Angle = l.LightAngle,
+        Falloff = l.LightFalloff,
+        Volumetric = l.LightVolumetric,
+        BeamDensity = l.LightBeamDensity,
+        Effect = l.LightEffect,
+        EffectSpeed = l.LightEffectSpeed,
+        SweepAngle = l.LightSweepAngle,
+        Powered = l.Powered,
+    };
+
+    private static bool ApplyLightingPreset(LightingPreset preset, List<ScreenPlacement> list, ulong houseId)
+    {
+        var applied = false;
+        for (var i = 0; i < list.Count; i++)
+        {
+            var l = list[i];
+            if (l.HouseId != houseId || l.Kind != ScreenPlacement.EmitterKind.HouseLight) continue;
+
+            var grp = ScreenPlacement.NormaliseChannel(l.LightGroup);
+            for (var ei = 0; ei < preset.Entries.Count; ei++)
+            {
+                var e = preset.Entries[ei];
+                var match = e.IsGroup
+                    ? grp.Length > 0 && string.Equals(grp, ScreenPlacement.NormaliseChannel(e.Target), StringComparison.Ordinal)
+                    : grp.Length == 0 && string.Equals(l.Name, e.Target, StringComparison.OrdinalIgnoreCase);
+                if (!match) continue;
+
+                l.LightColor = e.Color;
+                l.LightIntensity = Math.Clamp(e.Intensity, 0f, 8.0f);
+                l.LightRange = Math.Clamp(e.Range, 1.5f, 30.0f);
+                l.LightAngle = Math.Clamp(e.Angle, 1f, 180f);
+                l.LightFalloff = Math.Clamp(e.Falloff, 0.2f, 8.0f);
+                l.LightVolumetric = e.Volumetric;
+                l.LightBeamDensity = Math.Clamp(e.BeamDensity, 0.05f, 1.5f);
+                l.LightEffect = e.Effect;
+                l.LightEffectSpeed = Math.Clamp(e.EffectSpeed, 20f, 240f);
+                l.LightSweepAngle = Math.Clamp(e.SweepAngle, 5f, 85f);
+                l.Powered = e.Powered;
+                applied = true;
+                break;
+            }
+        }
+        return applied;
     }
 
     private void DuplicateDevice(ScreenPlacement source, bool isSharedDraft)

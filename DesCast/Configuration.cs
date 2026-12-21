@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Numerics;
 using Dalamud.Configuration;
 using Dalamud.Plugin;
 using Newtonsoft.Json;
@@ -33,6 +34,11 @@ public class Configuration : IPluginConfiguration
     public bool DvdIdleScreen { get; set; } = false;
 
     public bool EnableDynamicLights { get; set; } = true;
+
+    public bool AllowFlashingLights { get; set; } = true;
+
+    [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
+    public List<LightingPreset> LightingPresets { get; set; } = new();
 
     public bool PrefetchYardImages { get; set; } = true;
 
@@ -138,4 +144,32 @@ public sealed class SavedCollection
 
     [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
     public List<SavedMedia> Items { get; set; } = new();
+}
+
+[Serializable]
+public sealed class LightingPreset
+{
+    public string Name { get; set; } = string.Empty;
+
+    [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
+    public List<LightingPresetEntry> Entries { get; set; } = new();
+}
+
+[Serializable]
+public sealed class LightingPresetEntry
+{
+
+    public string Target { get; set; } = string.Empty;
+    public bool IsGroup { get; set; }
+    public Vector3 Color { get; set; } = new(1.0f, 0.88f, 0.72f);
+    public float Intensity { get; set; } = 1.6f;
+    public float Range { get; set; } = 8.0f;
+    public float Angle { get; set; } = 75f;
+    public float Falloff { get; set; } = 1.5f;
+    public bool Volumetric { get; set; }
+    public float BeamDensity { get; set; } = 0.45f;
+    public ScreenPlacement.HouseLightEffect Effect { get; set; } = ScreenPlacement.HouseLightEffect.None;
+    public float EffectSpeed { get; set; } = 120f;
+    public float SweepAngle { get; set; } = 35f;
+    public bool Powered { get; set; } = true;
 }

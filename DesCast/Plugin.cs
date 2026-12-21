@@ -1525,6 +1525,8 @@ public sealed class Plugin : IDalamudPlugin
             lightRequestsHouseId = houseId;
             lightRequestsStaging.Clear();
 
+            var nowMs = RelayNow().ToUnixTimeMilliseconds();
+
             for (var pass = 0; pass < 2; pass++)
             {
                 for (var i = 0; i < screens.Count; i++)
@@ -1572,35 +1574,42 @@ public sealed class Plugin : IDalamudPlugin
                         }
 
                         s.LightDimmed = linkedPlaying;
+                        if (s.LightIntensity <= 0.001f) continue;
+
+                        ScreenPlacement.EvaluateLightEffect(
+                            s, nowMs, Config.AllowFlashingLights,
+                            out var effRot, out var effColor, out var effLevelMult, out var fastMod);
                         var shape = s.LightShape switch
                         {
                             ScreenPlacement.HouseLightShape.Flat => RenderLightShape.FlatLight,
                             ScreenPlacement.HouseLightShape.Point => RenderLightShape.PointLight,
                             _ => RenderLightShape.SpotLight,
                         };
-                        var rot = Quaternion.CreateFromRotationMatrix(s.RotationMatrix);
+                        var rot = Quaternion.CreateFromRotationMatrix(effRot);
                         var scale = s.LightShape == ScreenPlacement.HouseLightShape.Flat
                             ? new Vector3(Math.Clamp(s.LightWidth, 0.2f, 20f), Math.Clamp(s.LightHeight, 0.2f, 20f), 1f)
                             : Vector3.One;
-                        var targetLevel = (!s.Powered || linkedPlaying) ? 0f : 1f;
+                        var targetLevel = (!s.Powered || linkedPlaying) ? 0f : effLevelMult;
+                        var fadeUp = fastMod && !linkedPlaying && s.Powered ? 0.015f : s.LightFadeSeconds;
+                        var fadeDown = fastMod && !linkedPlaying && s.Powered ? 0.015f : MathF.Min(1.5f, s.LightFadeSeconds);
                         lightRequestsStaging.Add(new WorldLightManager.LightRequest(
                             "hl:" + VolumeControl.KeyFor(s),
                             shape,
                             s.Position,
                             rot,
                             scale,
-                            s.LightColor,
+                            effColor,
                             IsAmbientBounce: false,
                             BaseIntensity: s.LightIntensity,
                             TargetLevel: targetLevel,
                             Range: s.LightRange,
-                            SpotAngleDegrees: s.LightAngle,
+                            SpotAngleDegrees: Math.Clamp(s.LightAngle, 1f, 180f),
                             AngularFalloffDegrees: s.LightSoftness,
                             FalloffFactor: s.LightFalloff,
                             Specular: s.LightSpecular,
                             CastShadows: s.LightShadows,
-                            FadeUpSeconds: s.LightFadeSeconds,
-                            FadeDownSeconds: MathF.Min(1.5f, s.LightFadeSeconds)));
+                            FadeUpSeconds: fadeUp,
+                            FadeDownSeconds: fadeDown));
                     }
                     else if (pass == 1 && s.Kind is ScreenPlacement.EmitterKind.Video or ScreenPlacement.EmitterKind.Info && s.AmbientLight)
                     {
@@ -1900,7 +1909,7 @@ public sealed class Plugin : IDalamudPlugin
 
         if (s.LightShape == ScreenPlacement.HouseLightShape.Spot)
         {
-            var halfRad = Math.Clamp(s.LightAngle, 5f, 160f) * 0.5f * (MathF.PI / 180f);
+            var halfRad = Math.Clamp(s.LightAngle, 1f, 160f) * 0.5f * (MathF.PI / 180f);
             var r = MathF.Min(len * MathF.Tan(halfRad), 6f);
             var ringCenter = s.Position + fwd * len;
             const int segs = 12;
@@ -2136,12 +2145,26 @@ public sealed class Plugin : IDalamudPlugin
 
             if (s.Kind == ScreenPlacement.EmitterKind.HouseLight)
             {
-                var level = s.Powered && !s.LightDimmed ? 1f : 0f;
-                var fxColor = Vector3.Clamp(s.LightColor, Vector3.Zero, Vector3.One);
-                if (TryFindLightSnapshot("hl:" + VolumeControl.KeyFor(s), out var hlSnap))
+                ScreenPlacement.EvaluateLightEffect(
+                    s, now.ToUnixTimeMilliseconds(), Config.AllowFlashingLights,
+                    out var effRot, out var effColor, out var effLevelMult, out _);
+
+                float level;
+                Vector3 fxColor;
+                if (s.LightIntensity <= 0.001f)
+                {
+                    level = s.Powered && !s.LightDimmed ? effLevelMult : 0f;
+                    fxColor = effColor;
+                }
+                else if (TryFindLightSnapshot("hl:" + VolumeControl.KeyFor(s), out var hlSnap))
                 {
                     level = Math.Clamp(hlSnap.Level, 0f, 1f);
                     fxColor = hlSnap.Color;
+                }
+                else
+                {
+                    level = s.Powered && !s.LightDimmed ? effLevelMult : 0f;
+                    fxColor = effColor;
                 }
 
                 var rot = s.RotationMatrix;
@@ -2176,10 +2199,10 @@ public sealed class Plugin : IDalamudPlugin
 
                 if (s.LightShape == ScreenPlacement.HouseLightShape.Spot && s.LightVolumetric && level > 0.004f)
                 {
-                    var fwd = Vector3.Transform(Vector3.UnitZ, rot);
+                    var fwd = Vector3.Transform(Vector3.UnitZ, effRot);
                     var lenSq = fwd.LengthSquared();
                     fwd = lenSq > 1e-6f ? fwd / MathF.Sqrt(lenSq) : -Vector3.UnitY;
-                    var halfRad = Math.Clamp(s.LightAngle, 5f, 175f) * 0.5f * (MathF.PI / 180f);
+                    var halfRad = Math.Clamp(s.LightAngle, 1f, 175f) * 0.5f * (MathF.PI / 180f);
                     beamList.Add(new ScreenRenderer.VolumetricBeam(
                         s.Position,
                         fwd,
