@@ -1137,7 +1137,7 @@ public sealed class Plugin : IDalamudPlugin
                             return;
                     }
 
-                    var resolver = new MediaResolver(Deps, LogVideo);
+                    var resolver = new MediaResolver(Deps, LogVideo, Config);
                     var (item, stream, fail) = await resolver
                         .ProbeAndResolveAsync(page, wantVideo: !music, ct).ConfigureAwait(false);
                     if (fail is not null || item is null || stream is null) return;
@@ -3254,6 +3254,9 @@ public sealed class Plugin : IDalamudPlugin
         Log.Debug($"DesCast released {drop.Count} cached picture(s).");
     }
 
+    internal System.Threading.Tasks.Task<(bool Ok, string Message)> TestYouTubeAuthAsync()
+        => new MediaResolver(Deps, LogVideo, Config).TestYouTubeAuthAsync(videoShutdown.Token);
+
     internal void ForgetAllContent()
     {
         preUi.ClearFrameAndDeactivate();
@@ -3609,7 +3612,7 @@ public sealed class Plugin : IDalamudPlugin
         {
             try
             {
-                queueResolver ??= new MediaResolver(Deps, LogVideo);
+                queueResolver ??= new MediaResolver(Deps, LogVideo, Config);
 
                 var (listing, failure) = await queueResolver
                     .ProbeAsync(page, videoShutdown.Token).ConfigureAwait(false);
@@ -3694,7 +3697,7 @@ public sealed class Plugin : IDalamudPlugin
         {
             try
             {
-                queueResolver ??= new MediaResolver(Deps, LogVideo);
+                queueResolver ??= new MediaResolver(Deps, LogVideo, Config);
 
                 var (listing, failure) = await queueResolver
                     .ProbeAsync(url, videoShutdown.Token).ConfigureAwait(false);
@@ -4030,7 +4033,7 @@ public sealed class Plugin : IDalamudPlugin
                         LogVideo($"js runtime arg: {Deps.JsRuntimeArgument ?? "(none)"}");
                     }
 
-                    resolver ??= new MediaResolver(Deps, LogVideo);
+                    resolver ??= new MediaResolver(Deps, LogVideo, Config);
 
                     string? cachedDirect = null;
                     if (failures == 0 && !preferStreaming && stream is null)

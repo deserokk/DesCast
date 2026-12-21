@@ -86,6 +86,7 @@ public sealed class ResolveFailure
 internal sealed class MediaResolver
 {
     private readonly Dependencies deps;
+    private readonly Configuration? config;
 
     private static readonly SemaphoreSlim YtDlpGate = new(1, 1);
 
@@ -165,10 +166,11 @@ internal sealed class MediaResolver
 
     private readonly Action<string>? log;
 
-    public MediaResolver(Dependencies deps, Action<string>? log = null)
+    public MediaResolver(Dependencies deps, Action<string>? log = null, Configuration? config = null)
     {
         this.deps = deps;
         this.log = log;
+        this.config = config;
     }
 
     public async Task<(MediaListing? Listing, ResolveFailure? Failure)> ProbeAsync(
@@ -201,7 +203,8 @@ internal sealed class MediaResolver
             "--flat-playlist",
 
         };
-        AppendCommonArgs(args);
+        AppendCommonArgs(args, out var cookieFail);
+        if (cookieFail is not null) return (null, cookieFail);
         args.Add(url);
 
         var (code, stdout, stderr) = await RunAsync(exe, args, ListingBudget, token).ConfigureAwait(false);
@@ -251,7 +254,8 @@ internal sealed class MediaResolver
 
             "-f", wantVideo ? VideoSelector : AudioSelector,
         };
-        AppendCommonArgs(args);
+        AppendCommonArgs(args, out var cookieFail);
+        if (cookieFail is not null) return (null, cookieFail);
         args.Add(item.PageUrl.Length > 0 ? item.PageUrl : item.Id);
 
         var (code, stdout, stderr) = await RunAsync(exe, args, ResolveBudget, token).ConfigureAwait(false);
@@ -339,7 +343,8 @@ internal sealed class MediaResolver
                 "--no-playlist",
                 "-f", wantVideo ? VideoSelector : AudioSelector,
             };
-            AppendCommonArgs(args);
+            AppendCommonArgs(args, out var cookieFail);
+            if (cookieFail is not null) return (null, null, cookieFail);
             args.Add(url);
 
             var (code, stdout, stderr) = await RunAsync(exe, args, ResolveBudget, token).ConfigureAwait(false);
@@ -387,8 +392,32 @@ internal sealed class MediaResolver
 
     private const string AudioSelector = "bestaudio[ext=m4a]/bestaudio/best";
 
-    private void AppendCommonArgs(List<string> args)
+    internal async Task<(bool Ok, string Message)> TestYouTubeAuthAsync(CancellationToken token)
     {
+        var exe = deps.YtDlpPath;
+        if (exe is null)
+            return (false, "Media tools are not installed yet.");
+
+        var args = new List<string>
+        {
+            "--dump-single-json",
+            "--no-playlist",
+            "-f", "bestaudio/best",
+        };
+        AppendCommonArgs(args, out var cookieFail);
+        if (cookieFail is not null)
+            return (false, cookieFail.Message);
+        args.Add("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+
+        var (code, stdout, stderr) = await RunAsync(exe, args, TimeSpan.FromSeconds(30), token).ConfigureAwait(false);
+        if (code == -2) return (false, "Timed out checking YouTube sign-in.");
+        if (code != 0) return (false, Interpret(stdout + "\n" + stderr).Message);
+        return (true, "YouTube sign-in check passed.");
+    }
+
+    private void AppendCommonArgs(List<string> args, out ResolveFailure? cookieFailure)
+    {
+        cookieFailure = null;
 
         var runtime = deps.JsRuntimeArgument;
         if (!string.IsNullOrEmpty(runtime)) { args.Add("--js-runtimes"); args.Add(runtime); }
@@ -400,7 +429,39 @@ internal sealed class MediaResolver
             args.Add(ffmpegDir);
         }
 
-        args.Add("--no-cookies");
+        var mode = config?.YouTubeAuthMode ?? YouTubeCookieMode.Off;
+        switch (mode)
+        {
+            case YouTubeCookieMode.Firefox:
+                args.Add("--cookies-from-browser");
+                args.Add("firefox");
+                break;
+            case YouTubeCookieMode.Chrome:
+                args.Add("--cookies-from-browser");
+                args.Add("chrome");
+                break;
+            case YouTubeCookieMode.Edge:
+                args.Add("--cookies-from-browser");
+                args.Add("edge");
+                break;
+            case YouTubeCookieMode.Brave:
+                args.Add("--cookies-from-browser");
+                args.Add("brave");
+                break;
+            case YouTubeCookieMode.CookiesFile:
+                var path = (config?.YouTubeCookiesPath ?? string.Empty).Trim().Trim('"');
+                if (path.Length == 0 || !File.Exists(path))
+                {
+                    cookieFailure = Local("YouTube cookies.txt file not found — check the path in Settings -> General.");
+                    return;
+                }
+                args.Add("--cookies");
+                args.Add(path);
+                break;
+            default:
+                args.Add("--no-cookies");
+                break;
+        }
 
         args.Add("--no-progress");
 
@@ -747,8 +808,15 @@ internal sealed class MediaResolver
         if (lower.Contains("is not a valid url") || lower.Contains("unsupported url"))
             return Gone("That does not look like a link we can play.");
 
+        if ((lower.Contains("could not copy") && lower.Contains("cookie"))
+            || lower.Contains("failed to decrypt with dpapi")
+            || (lower.Contains("cookie") && (lower.Contains("permission denied")
+                                             || lower.Contains("database is locked")
+                                             || lower.Contains("could not find"))))
+            return Local("Could not read browser cookies (Chrome/Edge/Brave often lock cookies while open on Windows). Try Firefox or a cookies.txt file in Settings.");
+
         if (lower.Contains("sign in to confirm") && lower.Contains("bot"))
-            return Media("YouTube asked us to sign in. Try again in a minute.");
+            return Media("YouTube asked us to sign in. Try again in a minute, or enable optional YouTube Sign-In in Settings -> General.");
         if (lower.Contains("http error 403"))
 
             return Local("YouTube refused the download. The tools may be out of date — "

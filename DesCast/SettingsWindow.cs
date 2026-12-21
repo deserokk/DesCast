@@ -1,5 +1,7 @@
 ﻿using System;
+using System.IO;
 using System.Numerics;
+using System.Threading.Tasks;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Windowing;
@@ -19,6 +21,20 @@ public sealed class SettingsWindow : Window
     private float? pendingScale;
     private DateTimeOffset copiedAt = DateTimeOffset.MinValue;
     private string copiedWhat = string.Empty;
+    private readonly object ytAuthLock = new();
+    private bool ytAuthTesting;
+    private string ytAuthStatus = string.Empty;
+    private bool ytAuthOk;
+
+    private static readonly string[] YouTubeAuthLabels =
+    {
+        "Off (Anonymous)",
+        "Firefox (Recommended)",
+        "Chrome",
+        "Edge",
+        "Brave",
+        "cookies.txt file",
+    };
 
     private enum Section
     {
@@ -307,6 +323,99 @@ public sealed class SettingsWindow : Window
         if (Chrome.NeonButton(deps.Busy ? "Working…" : "Check / Repair Tools",
                               Neon.Accent, disabled: deps.Busy))
             deps.Begin();
+        Chrome.EndCard();
+
+        Chrome.BeginCard();
+        Chrome.SectionLabel("YouTube Sign-In (Optional)");
+        ImGui.Spacing();
+        ImGui.PushTextWrapPos(0f);
+        ImGui.TextColored(
+            Neon.Dim,
+            "Only needed if YouTube asks you to sign in to confirm you're not a bot. Stays 100% local to this PC (never synced). A throwaway YouTube account is recommended.");
+        ImGui.PopTextWrapPos();
+        ImGui.Spacing();
+
+        var authIdx = Math.Clamp((int)cfg.YouTubeAuthMode, 0, YouTubeAuthLabels.Length - 1);
+        ImGui.SetNextItemWidth(MathF.Min(260f * Chrome.Scale, Chrome.CardInnerWidth));
+        if (ImGui.Combo("##yt-auth-mode", ref authIdx, YouTubeAuthLabels, YouTubeAuthLabels.Length))
+        {
+            cfg.YouTubeAuthMode = (YouTubeCookieMode)authIdx;
+            cfg.Save();
+            lock (ytAuthLock) ytAuthStatus = string.Empty;
+        }
+
+        if (cfg.YouTubeAuthMode is YouTubeCookieMode.Chrome or YouTubeCookieMode.Edge or YouTubeCookieMode.Brave)
+        {
+            ImGui.Spacing();
+            ImGui.PushTextWrapPos(0f);
+            ImGui.TextColored(
+                Neon.Amber,
+                "Chrome, Edge, and Brave often lock or encrypt cookies while open on Windows. If sign-in fails, try Firefox or a cookies.txt file instead.");
+            ImGui.PopTextWrapPos();
+        }
+        else if (cfg.YouTubeAuthMode == YouTubeCookieMode.CookiesFile)
+        {
+            ImGui.Spacing();
+            var cookiesPath = cfg.YouTubeCookiesPath;
+            ImGui.SetNextItemWidth(Chrome.CardInnerWidth);
+            if (ImGui.InputTextWithHint("##yt-cookies-path", @"C:\path\to\cookies.txt", ref cookiesPath, 512))
+            {
+                cfg.YouTubeCookiesPath = cookiesPath;
+                cfg.Save();
+                lock (ytAuthLock) ytAuthStatus = string.Empty;
+            }
+
+            var cleanedPath = cookiesPath.Trim().Trim('"');
+            if (cleanedPath.Length > 0)
+            {
+                if (File.Exists(cleanedPath))
+                    ImGui.TextColored(Neon.Green, "File found");
+                else
+                    ImGui.TextColored(Neon.Amber, "File not found");
+            }
+        }
+
+        if (cfg.YouTubeAuthMode != YouTubeCookieMode.Off)
+        {
+            bool testingNow;
+            string statusNow;
+            bool okNow;
+            lock (ytAuthLock)
+            {
+                testingNow = ytAuthTesting;
+                statusNow = ytAuthStatus;
+                okNow = ytAuthOk;
+            }
+
+            ImGui.Spacing();
+            if (Chrome.NeonButton(testingNow ? "Testing…" : "Test Sign-In##yt-auth-test",
+                                  Neon.Accent, disabled: testingNow || !deps.AllReady))
+            {
+                lock (ytAuthLock)
+                {
+                    ytAuthTesting = true;
+                    ytAuthStatus = string.Empty;
+                }
+                _ = Task.Run(async () =>
+                {
+                    var (ok, msg) = await plugin.TestYouTubeAuthAsync().ConfigureAwait(false);
+                    lock (ytAuthLock)
+                    {
+                        ytAuthOk = ok;
+                        ytAuthStatus = msg;
+                        ytAuthTesting = false;
+                    }
+                });
+            }
+
+            if (statusNow.Length > 0)
+            {
+                ImGui.SameLine();
+                ImGui.PushTextWrapPos(0f);
+                ImGui.TextColored(okNow ? Neon.Green : Neon.Red, statusNow);
+                ImGui.PopTextWrapPos();
+            }
+        }
         Chrome.EndCard();
     }
 

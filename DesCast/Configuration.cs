@@ -94,6 +94,10 @@ public class Configuration : IPluginConfiguration
     [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
     public List<SavedCollection> SavedPlaylists { get; set; } = new();
 
+    public YouTubeCookieMode YouTubeAuthMode { get; set; } = YouTubeCookieMode.Off;
+
+    public string YouTubeCookiesPath { get; set; } = string.Empty;
+
     [NonSerialized] private IDalamudPluginInterface? pluginInterface;
 
     public void Initialise(IDalamudPluginInterface pi)
@@ -107,6 +111,16 @@ public class Configuration : IPluginConfiguration
         LogScrub.Watch(RelayUrl, RelayToken);
         pluginInterface!.SavePluginConfig(this);
     }
+}
+
+public enum YouTubeCookieMode
+{
+    Off = 0,
+    Firefox = 1,
+    Chrome = 2,
+    Edge = 3,
+    Brave = 4,
+    CookiesFile = 5,
 }
 
 [Serializable]
