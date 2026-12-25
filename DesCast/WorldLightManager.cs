@@ -79,6 +79,61 @@ internal sealed unsafe class WorldLightManager : IDisposable
 
     internal int ActiveCount => lights.Count;
 
+    internal string DumpProbe(string label, Vector3? camPos, Vector3? playerPos, float? playerRotRad)
+    {
+        var sb = new System.Text.StringBuilder();
+        var yawDeg = playerRotRad.HasValue ? $"{playerRotRad.Value * (180f / MathF.PI):0.0}" : "null";
+        sb.AppendLine($"[lightprobe] tag={label} active={lights.Count} cam={FmtVec(camPos)} player={FmtVec(playerPos)} playerYaw={yawDeg}");
+
+        foreach (var (key, ml) in lights)
+        {
+            var nat = ml.Native;
+            if (nat == null)
+            {
+                sb.AppendLine($"  key={key} native=null");
+                continue;
+            }
+
+            var rl = nat->RenderLight;
+            var pos = new Vector3(nat->Position.X, nat->Position.Y, nat->Position.Z);
+            var rot = new Quaternion(nat->Rotation.X, nat->Rotation.Y, nat->Rotation.Z, nat->Rotation.W);
+            var fwd = Vector3.Transform(Vector3.UnitZ, rot);
+            fwd = fwd.LengthSquared() > 1e-6f ? Vector3.Normalize(fwd) : -Vector3.UnitY;
+
+            var camDist = camPos.HasValue ? Vector3.Distance(camPos.Value, pos) : -1f;
+            var dotCam = camPos.HasValue && camDist > 1e-4f
+                ? Vector3.Dot(Vector3.Normalize(camPos.Value - pos), fwd)
+                : 0f;
+            var pDist = playerPos.HasValue ? Vector3.Distance(playerPos.Value, pos) : -1f;
+            var dotP = playerPos.HasValue && pDist > 1e-4f
+                ? Vector3.Dot(Vector3.Normalize(playerPos.Value - pos), fwd)
+                : 0f;
+
+            if (rl == null)
+            {
+                sb.AppendLine($"  key={key} pos={FmtVec(pos)} fwd={FmtVec(fwd)} vis={nat->IsVisible} objFlags=0x{nat->ObjectFlags:X} flags=0x{nat->Flags:X} renderLight=null");
+                continue;
+            }
+
+            var cb = rl->CullingBounds;
+            var rb = rl->RangeBounds;
+            sb.AppendLine(
+                $"  key={key} shape={rl->LightShape} vis={nat->IsVisible} " +
+                $"pos={FmtVec(pos)} fwd={FmtVec(fwd)} " +
+                $"int={rl->Intensity:0.00} rng={rl->Range:0.00} maxRng={rl->MaxRange:0.00} " +
+                $"ang={rl->SpotLightAngleDegrees:0.0} soft={rl->AngularFalloffDegrees:0.0} fall={rl->FalloffFactor:0.00} " +
+                $"objFlags=0x{nat->ObjectFlags:X} flags=0x{nat->Flags:X} lFlags={rl->LightFlags} " +
+                $"camDist={camDist:0.00} dotCam={dotCam:0.00} pDist={pDist:0.00} dotP={dotP:0.00} " +
+                $"cull=[{cb.Min.X:0.00},{cb.Min.Y:0.00},{cb.Min.Z:0.00}..{cb.Max.X:0.00},{cb.Max.Y:0.00},{cb.Max.Z:0.00}] " +
+                $"rangeB=[{rb.Min.X:0.00},{rb.Min.Y:0.00},{rb.Min.Z:0.00}..{rb.Max.X:0.00},{rb.Max.Y:0.00},{rb.Max.Z:0.00}]");
+        }
+
+        return sb.ToString().TrimEnd();
+    }
+
+    private static string FmtVec(Vector3? v)
+        => v.HasValue ? $"({v.Value.X:0.00},{v.Value.Y:0.00},{v.Value.Z:0.00})" : "null";
+
     internal void Tick(ulong houseId, IReadOnlyList<LightRequest> requests, float dt)
     {
         if (Error is not null) return;

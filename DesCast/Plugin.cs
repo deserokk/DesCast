@@ -563,6 +563,48 @@ public sealed class Plugin : IDalamudPlugin
             return;
         }
 
+        if (args.Trim().StartsWith("lightprobe", StringComparison.OrdinalIgnoreCase))
+        {
+            var lpTrimmed = args.Trim();
+            var sub = lpTrimmed.Length > "lightprobe".Length
+                ? lpTrimmed["lightprobe".Length..].Trim()
+                : string.Empty;
+
+            var tag = sub.Length > 0 ? sub : "snap";
+            var cam = Game.GetCamera();
+            var lp = Objects.LocalPlayer;
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine(Lights.DumpProbe(tag, cam?.Position, lp?.Position, lp?.Rotation));
+
+            if (Game.GetLocation() is { } loc)
+            {
+                foreach (var s in DevicesHere(loc))
+                {
+                    if (!s.AmbientLight) continue;
+                    var n = s.Normal;
+                    sb.AppendLine(
+                        $"  screen={s.Name} kind={s.Kind} pos=({s.Position.X:0.00},{s.Position.Y:0.00},{s.Position.Z:0.00}) " +
+                        $"rot=({s.RotationDegrees.X:0.0},{s.RotationDegrees.Y:0.0},{s.RotationDegrees.Z:0.0}) " +
+                        $"norm=({n.X:0.00},{n.Y:0.00},{n.Z:0.00}) off={s.LightOffset:0.00} rng={s.LightRange:0.00} int={s.LightIntensity:0.00}");
+                }
+            }
+
+            var text = sb.ToString().TrimEnd();
+            Log.Information(text);
+            var probePath = System.IO.Path.Combine(PluginInterface.ConfigDirectory.FullName, "lightprobe.log");
+            try
+            {
+                if (!PluginInterface.ConfigDirectory.Exists) PluginInterface.ConfigDirectory.Create();
+                System.IO.File.AppendAllText(probePath, LogScrub.Clean(text) + Environment.NewLine);
+                Chat.Print($"DesCast: lightprobe logged to {probePath} ({tag}, {Lights.ActiveCount} lights)");
+            }
+            catch (Exception ex)
+            {
+                Chat.Print($"DesCast: lightprobe logged to dalamud.log ({tag}); file write failed: {ex.Message}");
+            }
+            return;
+        }
+
         if (args.Trim().Equals("ui", StringComparison.OrdinalIgnoreCase))
         {
             var size = ImGui.GetMainViewport().Size;
@@ -1671,7 +1713,7 @@ public sealed class Plugin : IDalamudPlugin
                             : s.LightIntensity;
                         lightRequestsStaging.Add(new WorldLightManager.LightRequest(
                             "amb:" + VolumeControl.KeyFor(s),
-                            RenderLightShape.SpotLight,
+                            RenderLightShape.PointLight,
                             s.Position + s.Normal * s.LightOffset,
                             rot,
                             Vector3.One,
@@ -1680,8 +1722,8 @@ public sealed class Plugin : IDalamudPlugin
                             BaseIntensity: baseIntensity,
                             TargetLevel: level,
                             Range: s.LightRange,
-                            SpotAngleDegrees: isInfo ? 130f : 140f,
-                            AngularFalloffDegrees: 85f,
+                            SpotAngleDegrees: 180f,
+                            AngularFalloffDegrees: 0f,
                             FalloffFactor: isInfo ? 1.8f : 1.5f,
                             Specular: false,
                             CastShadows: false,
