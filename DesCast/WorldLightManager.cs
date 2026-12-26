@@ -12,6 +12,7 @@ namespace DesCast;
 internal sealed unsafe class WorldLightManager : IDisposable
 {
     internal const int MaxLights = 64;
+    private const int MaxNewLightsPerFrame = 2;
 
     internal readonly record struct LightRequest(
         string Key,
@@ -54,6 +55,7 @@ internal sealed unsafe class WorldLightManager : IDisposable
         public float Level;
         public bool SeenThisFrame;
         public bool Primed;
+        public bool SoftEntering;
     }
 
     private readonly Dictionary<string, ManagedLight> lights = new(StringComparer.Ordinal);
@@ -169,6 +171,7 @@ internal sealed unsafe class WorldLightManager : IDisposable
             stagingSnapshot.Clear();
             var clampedDt = Math.Clamp(dt, 0.001f, 0.25f);
             var ambientAlpha = 1f - MathF.Exp(-clampedDt * 12f);
+            var createdThisFrame = 0;
 
             for (var i = 0; i < requests.Count; i++)
             {
@@ -183,6 +186,7 @@ internal sealed unsafe class WorldLightManager : IDisposable
                 {
                     if (ml is null && req.TargetLevel <= 0.001f) continue;
                     if (ml is null && lights.Count >= MaxLights) continue;
+                    if (ml is null && createdThisFrame >= MaxNewLightsPerFrame) continue;
 
                     var native = SceneLight.Create(req.Shape, "DesCastLight", null);
                     if (native == null || native->RenderLight == null)
@@ -190,6 +194,7 @@ internal sealed unsafe class WorldLightManager : IDisposable
                         lights.Remove(req.Key);
                         continue;
                     }
+                    createdThisFrame++;
 
                     world->AddChild((SceneObject*)native);
                     native->OnAddedToWorld();
@@ -203,7 +208,7 @@ internal sealed unsafe class WorldLightManager : IDisposable
 
                     if (ml is null)
                     {
-                        ml = new ManagedLight { Native = native, Shape = req.Shape };
+                        ml = new ManagedLight { Native = native, Shape = req.Shape, SoftEntering = true };
                         lights[req.Key] = ml;
                     }
                     else
@@ -226,8 +231,8 @@ internal sealed unsafe class WorldLightManager : IDisposable
                     if (!ml.Primed)
                     {
                         ml.SmoothColor = targetColor;
-                        ml.SmoothIntensity = targetIntensity;
-                        ml.Level = req.TargetLevel;
+                        ml.SmoothIntensity = 0f;
+                        ml.Level = 0f;
                         ml.Primed = true;
                     }
                     else
@@ -244,21 +249,23 @@ internal sealed unsafe class WorldLightManager : IDisposable
                     if (!ml.Primed)
                     {
                         ml.SmoothColor = targetColor;
-                        ml.Level = wantLevel;
-                        ml.SmoothIntensity = MathF.Max(0f, req.BaseIntensity * ml.Level);
+                        ml.Level = 0f;
+                        ml.SmoothIntensity = 0f;
                         ml.Primed = true;
                     }
                     else
                     {
                         ml.SmoothColor = Vector3.Lerp(ml.SmoothColor, targetColor, Math.Clamp(clampedDt * 8f, 0f, 1f));
                         var dur = wantLevel > ml.Level
-                            ? MathF.Max(0.1f, req.FadeUpSeconds)
+                            ? (ml.SoftEntering ? MathF.Min(0.40f, MathF.Max(0.1f, req.FadeUpSeconds)) : MathF.Max(0.1f, req.FadeUpSeconds))
                             : MathF.Max(0.1f, req.FadeDownSeconds);
                         var step = clampedDt / dur;
                         ml.Level = ml.Level < wantLevel
                             ? MathF.Min(wantLevel, ml.Level + step)
                             : MathF.Max(wantLevel, ml.Level - step);
                         ml.SmoothIntensity = MathF.Max(0f, req.BaseIntensity * ml.Level);
+                        if (ml.SoftEntering && (ml.Level >= wantLevel - 0.01f || wantLevel <= 0.001f))
+                            ml.SoftEntering = false;
                     }
                 }
 

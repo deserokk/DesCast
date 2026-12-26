@@ -364,6 +364,7 @@ public sealed class Plugin : IDalamudPlugin
 
         Game = new GameView();
         Renderer = new ScreenRenderer(Game);
+        Renderer.PrewarmShaders();
 
         Rooms = new RoomService(Config, PluginInterface.ConfigDirectory);
         Albums = new Albums();
@@ -1518,10 +1519,28 @@ public sealed class Plugin : IDalamudPlugin
     private readonly List<WorldLightManager.LightRequest> lightRequestsSnapshot = new(WorldLightManager.MaxLights);
     private ulong lightRequestsHouseId;
     private long lastLightTickStamp;
+    private ulong activeEntryHouseId;
+    private long houseEnteredAtTicks;
+    private const double HouseEntrySettleMs = 450.0;
+    private const double HouseEntryFadeMs = 400.0;
+    private long nextContentLoadTicks;
+    private const double ContentLoadPaceMs = 45.0;
+    private int glowLoadsInFlight;
+    private long nextGlowLoadTicks;
 
-    private void OnTerritoryChanged(uint _) => Lights.ClearAll();
+    private void OnTerritoryChanged(uint _)
+    {
+        Lights.ClearAll();
+        activeEntryHouseId = 0;
+        houseEnteredAtTicks = 0;
+    }
 
-    private void OnLogout(int _, int __) => Lights.ClearAll();
+    private void OnLogout(int _, int __)
+    {
+        Lights.ClearAll();
+        activeEntryHouseId = 0;
+        houseEnteredAtTicks = 0;
+    }
 
     private void TickDynamicLights()
     {
@@ -1840,6 +1859,8 @@ public sealed class Plugin : IDalamudPlugin
         if (location is null)
         {
             preUi.ClearFrameAndDeactivate();
+            activeEntryHouseId = 0;
+            houseEnteredAtTicks = 0;
             priorityActiveSources.Clear();
             priorityPausedSources.Clear();
             lock (lightRequestsLock)
@@ -1856,6 +1877,8 @@ public sealed class Plugin : IDalamudPlugin
         if (!screensHere)
         {
             preUi.ClearFrameAndDeactivate();
+            activeEntryHouseId = 0;
+            houseEnteredAtTicks = 0;
             priorityActiveSources.Clear();
             priorityPausedSources.Clear();
             lock (lightRequestsLock)
@@ -1866,8 +1889,27 @@ public sealed class Plugin : IDalamudPlugin
             return;
         }
 
+        if (location.Value.Id != activeEntryHouseId)
+        {
+            activeEntryHouseId = location.Value.Id;
+            houseEnteredAtTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        }
+        var entryElapsedMs = (System.Diagnostics.Stopwatch.GetTimestamp() - houseEnteredAtTicks)
+                             * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+        if (entryElapsedMs < HouseEntrySettleMs)
+        {
+            preUi.ClearFrameAndDeactivate();
+            lock (lightRequestsLock)
+            {
+                lightRequestsHouseId = 0;
+                lightRequestsStaging.Clear();
+            }
+            return;
+        }
+        var entryFade = (float)Math.Clamp((entryElapsedMs - HouseEntrySettleMs) / HouseEntryFadeMs, 0.0, 1.0);
+
         var built = FrameCost.Open();
-        var anyPanels = BuildPanels(location.Value);
+        var anyPanels = BuildPanels(location.Value, entryFade);
         FrameCost.Span(FrameCost.Slot.BuildPanels, built.Ticks, built.Bytes);
         if (anyPanels)
         {
@@ -2138,7 +2180,7 @@ public sealed class Plugin : IDalamudPlugin
         }
     }
 
-    private bool BuildPanels(GameView.HouseLocation location)
+    private bool BuildPanels(GameView.HouseLocation location, float entryFade = 1f)
     {
         if (!Game.Ready && !Game.Initialise()) return false;
         if (!Renderer.Initialised && !Renderer.Initialise()) return false;
@@ -2230,7 +2272,7 @@ public sealed class Plugin : IDalamudPlugin
                         s.Position,
                         fxAxisX,
                         fxAxisY,
-                        1f,
+                        1f * entryFade,
                         1f, 1f, 1f,
                         fxColor,
                         0f,
@@ -2245,7 +2287,7 @@ public sealed class Plugin : IDalamudPlugin
                         0,
                         ReceiveLighting: true,
                         FixtureMode: (int)s.LightFixture,
-                        FixtureLevel: level));
+                        FixtureLevel: level * entryFade));
                     anyReceiveLightingThisFrame = true;
                 }
 
@@ -2262,7 +2304,7 @@ public sealed class Plugin : IDalamudPlugin
                         Math.Clamp(s.LightRange, 0.5f, 30f),
                         halfRad,
                         Math.Clamp(s.LightBeamDensity, 0.05f, 1.5f),
-                        level));
+                        level * entryFade));
                 }
 
                 continue;
@@ -2319,7 +2361,7 @@ public sealed class Plugin : IDalamudPlugin
                     s.AxisX,
                     s.AxisYFor(0f),
 
-                    s.Opacity,
+                    s.Opacity * entryFade,
                     1f, 1f, 1f, Vector3.One,
                     s.EdgeSoftness,
                     offUv,
@@ -2368,7 +2410,7 @@ public sealed class Plugin : IDalamudPlugin
                     s.Position,
                     s.AxisX,
                     s.AxisY,
-                    s.Opacity,
+                    s.Opacity * entryFade,
                     currentFade, 1f, 1f,
                     dvdColor,
                     s.EdgeSoftness,
@@ -2426,7 +2468,7 @@ public sealed class Plugin : IDalamudPlugin
                         s.Position,
                         s.AxisX,
                         s.AxisYFor(0f),
-                        s.Opacity,
+                        s.Opacity * entryFade,
                         1f, 1f, 1f,
                         Vector3.One,
                         s.EdgeSoftness,
@@ -2503,14 +2545,14 @@ public sealed class Plugin : IDalamudPlugin
                 && !receiveLight && activeSlide.Length > 0 && handle != cardHandle)
             {
                 glowSrv = GetGlowHandle(activeSlide);
-                if (glowSrv != 0) glowStrength = Math.Clamp(s.NeonGlow, 0f, 1f);
+                if (glowSrv != 0) glowStrength = Math.Clamp(s.NeonGlow, 0f, 1f) * entryFade;
             }
 
             drawList.Add(new ScreenRenderer.Panel(
                 s.Position,
                 axisX,
                 axisY,
-                s.Opacity,
+                s.Opacity * entryFade,
                 s.Brightness * fade,
                 s.Contrast,
                 s.Saturation,
@@ -2675,8 +2717,12 @@ public sealed class Plugin : IDalamudPlugin
         if (entry.GlowWrap is { } ready) return (nint)ready.Handle.Handle;
         if (entry.Wrap is null || entry.Animation is not null || entry.Video is not null || entry.GlowRequested)
             return 0;
+        if (System.Threading.Volatile.Read(ref glowLoadsInFlight) >= 1
+            || System.Diagnostics.Stopwatch.GetTimestamp() < System.Threading.Interlocked.Read(ref nextGlowLoadTicks))
+            return 0;
 
         entry.GlowRequested = true;
+        System.Threading.Interlocked.Increment(ref glowLoadsInFlight);
         _ = System.Threading.Tasks.Task.Run(async () =>
         {
             try
@@ -2700,6 +2746,14 @@ public sealed class Plugin : IDalamudPlugin
             catch (Exception ex)
             {
                 Log.Warning(LogScrub.Clean($"Could not build glow map for '{path}': {ex.Message}"));
+            }
+            finally
+            {
+                System.Threading.Interlocked.Decrement(ref glowLoadsInFlight);
+                System.Threading.Interlocked.Exchange(
+                    ref nextGlowLoadTicks,
+                    System.Diagnostics.Stopwatch.GetTimestamp()
+                    + (long)(System.Diagnostics.Stopwatch.Frequency * (ContentLoadPaceMs / 1000.0)));
             }
         });
 
@@ -2783,7 +2837,8 @@ public sealed class Plugin : IDalamudPlugin
             return (nint)w.Handle.Handle;
         }
 
-        if (loadsInFlight >= MaxConcurrentLoads)
+        if (loadsInFlight >= MaxConcurrentLoads
+            || System.Diagnostics.Stopwatch.GetTimestamp() < System.Threading.Interlocked.Read(ref nextContentLoadTicks))
         {
             isWaiting = true;
             return IdleHandle(waiting: true);
@@ -2792,6 +2847,10 @@ public sealed class Plugin : IDalamudPlugin
         entry = new ContentEntry { Loading = true };
         content[path] = entry;
         System.Threading.Interlocked.Increment(ref loadsInFlight);
+        System.Threading.Interlocked.Exchange(
+            ref nextContentLoadTicks,
+            System.Diagnostics.Stopwatch.GetTimestamp()
+            + (long)(System.Diagnostics.Stopwatch.Frequency * (ContentLoadPaceMs / 1000.0)));
 
         if (IsPlayableMedia(path))
         {
@@ -2877,6 +2936,10 @@ public sealed class Plugin : IDalamudPlugin
             finally
             {
                 System.Threading.Interlocked.Decrement(ref loadsInFlight);
+                System.Threading.Interlocked.Exchange(
+                    ref nextContentLoadTicks,
+                    System.Diagnostics.Stopwatch.GetTimestamp()
+                    + (long)(System.Diagnostics.Stopwatch.Frequency * (ContentLoadPaceMs / 1000.0)));
             }
         });
 

@@ -951,11 +951,8 @@ float4 PSBeam(VSOut i) : SV_Target
 }
 ";
 
-    public bool Initialise()
+    public void PrewarmShaders()
     {
-        if (Initialised) return true;
-        if (!game.Ready) return false;
-
         compileTask ??= System.Threading.Tasks.Task.Run(() =>
         {
             if (!TryCompile("VSMain", "vs_5_0", out var v)) throw new InvalidOperationException(Error ?? "vertex shader");
@@ -964,19 +961,27 @@ float4 PSBeam(VSOut i) : SV_Target
             if (!TryCompile("PSGlow", "ps_5_0", out var pg)) throw new InvalidOperationException(Error ?? "glow shader");
             return (v, p, pb, pg);
         });
+    }
 
-        if (!compileTask.IsCompleted) return false;
+    public bool Initialise()
+    {
+        if (Initialised) return true;
+        if (!game.Ready) return false;
 
-        if (compileTask.IsFaulted)
+        PrewarmShaders();
+
+        if (compileTask is not { IsCompleted: true } task) return false;
+
+        if (task.IsFaulted)
         {
-            Error ??= compileTask.Exception?.GetBaseException().Message ?? "Shader compilation failed.";
+            Error ??= task.Exception?.GetBaseException().Message ?? "Shader compilation failed.";
             return false;
         }
 
         try
         {
             var dev = game.Device!;
-            var (vsCode, psCode, psBeamCode, psGlowCode) = compileTask.Result;
+            var (vsCode, psCode, psBeamCode, psGlowCode) = task.Result;
 
             vs = dev.CreateVertexShader(vsCode.Span);
             ps = dev.CreatePixelShader(psCode.Span);
