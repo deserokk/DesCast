@@ -28,6 +28,7 @@ internal sealed unsafe class PreUiComposite : IDisposable
     private volatile bool renderActive;
     private volatile bool sawTonemapToSwapBb;
     private volatile bool compositedInCurrentProcess;
+    private Texture* matchedTonemapTarget;
     private int compositedSinceLastPresent;
 
     private long statProcCmd;
@@ -508,6 +509,7 @@ internal sealed unsafe class PreUiComposite : IDisposable
         {
             sawTonemapToSwapBb = false;
             compositedInCurrentProcess = false;
+            matchedTonemapTarget = null;
             if (renderActive)
                 Interlocked.Increment(ref statProcCmd);
         }
@@ -522,9 +524,8 @@ internal sealed unsafe class PreUiComposite : IDisposable
 
             if (depth == 1 && renderActive && sawTonemapToSwapBb && !compositedInCurrentProcess)
             {
-                var rtm = SafeRtm();
-                var swapBb = rtm != null ? rtm->SwapChainBackBuffer : null;
-                if (swapBb != null && TryCompositeNow(swapBb, fromProcessExit: true))
+                var target = matchedTonemapTarget;
+                if (target != null && TryCompositeNow(target, fromProcessExit: true))
                     compositedInCurrentProcess = true;
             }
         }
@@ -534,7 +535,10 @@ internal sealed unsafe class PreUiComposite : IDisposable
                 Record($"PROC_CMD EXIT  depth={depth} count={count} inAtk={Volatile.Read(ref inAtkDraw)} t={probeClock.ElapsedMilliseconds}ms");
 
             if (Interlocked.Decrement(ref processDepth) <= 0)
+            {
+                matchedTonemapTarget = null;
                 Interlocked.Exchange(ref inProcessCommands, 0);
+            }
         }
     }
 
@@ -542,6 +546,10 @@ internal sealed unsafe class PreUiComposite : IDisposable
     {
         var rtm = SafeRtm();
         var swapBb = rtm != null ? rtm->SwapChainBackBuffer : null;
+        var toneSrc = rtm != null ? rtm->ToneAdjustSource : null;
+        var dev = SafeDevice();
+        var sc = dev != null ? dev->SwapChain : null;
+        var scBb = sc != null ? sc->BackBuffer : null;
         Texture* rt0 = null;
         var rtCount = cmd != null ? cmd->RenderTargetCount : 0;
         if (cmd != null && rtCount > 0)
@@ -554,8 +562,6 @@ internal sealed unsafe class PreUiComposite : IDisposable
         {
             try
             {
-                var dev = SafeDevice();
-                var sc = dev != null ? dev->SwapChain : null;
                 var rtLabel = LabelRt(rt0, rtm, sc);
                 var dsLabel = LabelDs(cmd->DepthBuffer, rtm, sc);
                 Record(
@@ -569,17 +575,21 @@ internal sealed unsafe class PreUiComposite : IDisposable
             }
         }
 
-        if (renderActive && Volatile.Read(ref inProcessCommands) != 0 && !compositedInCurrentProcess && cmd != null && swapBb != null)
+        if (renderActive && Volatile.Read(ref inProcessCommands) != 0 && !compositedInCurrentProcess && cmd != null)
         {
             if (!sawTonemapToSwapBb)
             {
-                if (rt0 == swapBb && cmd->DepthBuffer == null)
+                if (rt0 != null && cmd->DepthBuffer == null
+                    && ((toneSrc != null && rt0 == toneSrc)
+                        || (swapBb != null && rt0 == swapBb)
+                        || (scBb != null && rt0 == scBb)))
                 {
                     sawTonemapToSwapBb = true;
+                    matchedTonemapTarget = rt0;
                     Interlocked.Increment(ref statSwapBbSeen);
                 }
             }
-            else if (TryCompositeNow(swapBb, fromProcessExit: false))
+            else if (matchedTonemapTarget != null && TryCompositeNow(matchedTonemapTarget, fromProcessExit: false))
             {
                 compositedInCurrentProcess = true;
             }
