@@ -290,6 +290,10 @@ public sealed class Plugin : IDalamudPlugin
     private readonly List<ScreenRenderer.Panel> drawList = new();
     private readonly List<WorldLightManager.ActiveLightSnapshot> activeLightsScratch = new(WorldLightManager.MaxLights);
     private readonly PreUiComposite preUi;
+    private readonly PropSwapManager propSwap;
+    internal PropSwapManager PropSwaps => propSwap;
+    private readonly List<string> propSwapIdsScratch = new(4);
+    private readonly Dictionary<ulong, uint> propSwapHouseMasksScratch = new(4);
     private readonly List<ScreenRenderer.SceneLightData> sceneLightsScratch = new(WorldLightManager.MaxLights);
     private readonly List<ScreenRenderer.VolumetricBeam> beamList = new(WorldLightManager.MaxLights);
     private bool anyReceiveLightingThisFrame;
@@ -378,6 +382,7 @@ public sealed class Plugin : IDalamudPlugin
         Casts = new CastManager(Relay, LogVideo, DropCastContent);
         Probe = new VideoProbe(Game, PluginInterface.ConfigDirectory.FullName);
         preUi = new PreUiComposite(GameInterop, Game, Renderer);
+        propSwap = new PropSwapManager(GameInterop, Data);
 
         try { MediaFetch.TidyAtStartup(VideoCacheDirectory, LogVideo); } catch { }
         Deps = new Dependencies(PluginInterface.ConfigDirectory);
@@ -602,6 +607,42 @@ public sealed class Plugin : IDalamudPlugin
             catch (Exception ex)
             {
                 Chat.Print($"DesCast: lightprobe logged to dalamud.log ({tag}); file write failed: {ex.Message}");
+            }
+            return;
+        }
+
+        if (args.Trim().StartsWith("bellprobe", StringComparison.OrdinalIgnoreCase))
+        {
+            var bpTrimmed = args.Trim();
+            var bpSub = bpTrimmed.Length > "bellprobe".Length
+                ? bpTrimmed["bellprobe".Length..].Trim().ToLowerInvariant()
+                : string.Empty;
+            var bpPath = System.IO.Path.Combine(PluginInterface.ConfigDirectory.FullName, "bellprobe.log");
+
+            switch (bpSub)
+            {
+                case "on":
+                    Chat.Print($"DesCast: bellprobe {propSwap.SetProbe(logging: true, swap: false, bpPath)} | log: {bpPath}");
+                    break;
+                case "swap":
+                    Chat.Print($"DesCast: bellprobe {propSwap.SetProbe(logging: true, swap: true, bpPath)} | log: {bpPath}");
+                    break;
+                case "snd":
+                    Chat.Print($"DesCast: bellprobe {propSwap.SetSoundProbe(true, bpPath)} | log: {bpPath}");
+                    break;
+                case "redraw":
+                    Chat.Print($"DesCast: bellprobe redraw ({propSwap.TriggerBellRedraw(bpPath)}) | log: {bpPath}");
+                    break;
+                case "off":
+                    Chat.Print($"DesCast: bellprobe {propSwap.SetProbe(logging: false, swap: false, bpPath)} | log: {bpPath}");
+                    break;
+                case "":
+                case "status":
+                    Chat.Print($"DesCast: bellprobe {propSwap.GetStatus()} | usage: on|swap|snd|redraw|off | log: {bpPath}");
+                    break;
+                default:
+                    Chat.Print("DesCast: bellprobe usage: /descast bellprobe [on|swap|snd|redraw|off|status]");
+                    break;
             }
             return;
         }
@@ -1072,7 +1113,8 @@ public sealed class Plugin : IDalamudPlugin
             if (!s.Enabled || !s.Powered || s.BoostActive || s.PriorityGroup.Length == 0) continue;
             if (s.Kind is ScreenPlacement.EmitterKind.Info
                     or ScreenPlacement.EmitterKind.Dampener
-                    or ScreenPlacement.EmitterKind.HouseLight) continue;
+                    or ScreenPlacement.EmitterKind.HouseLight
+                    or ScreenPlacement.EmitterKind.PropSwap) continue;
 
             var ch = ScreenPlacement.NormaliseChannel(s.Channel);
             var cs = Casts.ForChannel(ch);
@@ -1113,7 +1155,8 @@ public sealed class Plugin : IDalamudPlugin
             if (s.BoostActive || s.PriorityGroup.Length == 0 || !s.Enabled || !s.Powered
                 || s.Kind is ScreenPlacement.EmitterKind.Info
                     or ScreenPlacement.EmitterKind.Dampener
-                    or ScreenPlacement.EmitterKind.HouseLight)
+                    or ScreenPlacement.EmitterKind.HouseLight
+                    or ScreenPlacement.EmitterKind.PropSwap)
             {
                 s.PriorityDucked = false;
                 s.PriorityGain = 1f;
@@ -1139,7 +1182,8 @@ public sealed class Plugin : IDalamudPlugin
             if (!s.Enabled || !s.Powered) continue;
             if (s.Kind is ScreenPlacement.EmitterKind.Info
                     or ScreenPlacement.EmitterKind.Dampener
-                    or ScreenPlacement.EmitterKind.HouseLight) continue;
+                    or ScreenPlacement.EmitterKind.HouseLight
+                    or ScreenPlacement.EmitterKind.PropSwap) continue;
             if (!string.Equals(ScreenPlacement.NormaliseChannel(s.Channel), ch, StringComparison.Ordinal))
                 continue;
 
@@ -1291,6 +1335,10 @@ public sealed class Plugin : IDalamudPlugin
     private void OnUpdate(IFramework framework)
     {
         preUi.Tick();
+        propSwap.Tick(
+            Game,
+            Condition[ConditionFlag.BetweenAreas] || Condition[ConditionFlag.BetweenAreas51],
+            Condition[ConditionFlag.OccupiedSummoningBell]);
 
         if (!FrameCost.Armed)
         {
@@ -1321,6 +1369,7 @@ public sealed class Plugin : IDalamudPlugin
 
         TickDynamicLights();
         TickYardPrefetch();
+        SyncPropSwaps();
 
         if (System.Threading.Volatile.Read(ref videosWithAudio) == 0) return;
 
@@ -1346,6 +1395,108 @@ public sealed class Plugin : IDalamudPlugin
         }
 
         FrameCost.Mark(FrameCost.Slot.Spatial);
+    }
+
+    private bool CollectKnownPropSwapHouseMasks(ulong activeDraftHouseId, Dictionary<ulong, uint> into)
+    {
+        into.Clear();
+
+        void AddEntry(ScreenPlacement s)
+        {
+            if (!s.Enabled || !s.Powered || s.Kind != ScreenPlacement.EmitterKind.PropSwap || s.HouseId == 0)
+                return;
+            var idx = PropSwapManager.PresetIndexOf(
+                string.IsNullOrWhiteSpace(s.PropSwapId) ? PropSwapManager.DefaultPresetId : s.PropSwapId);
+            if (idx < 0 || idx >= 32) return;
+            var bit = 1u << idx;
+            into[s.HouseId] = into.TryGetValue(s.HouseId, out var prev) ? (prev | bit) : bit;
+        }
+
+        var own = Config.Screens;
+        for (var i = 0; i < own.Count; i++)
+        {
+            var s = own[i];
+            if (s.HouseId == 0 || s.HouseId == activeDraftHouseId) continue;
+            if (Rooms.HasOwnedRoomFor(s.HouseId.ToString())) continue;
+            AddEntry(s);
+        }
+
+        var shared = Rooms.Screens;
+        for (var i = 0; i < shared.Count; i++)
+        {
+            var s = shared[i];
+            if (s.HouseId == 0 || s.HouseId == activeDraftHouseId) continue;
+            AddEntry(s);
+        }
+
+        if (activeDraftHouseId != 0)
+        {
+            var draft = buildWindow.ActiveSharedDraftScreens;
+            for (var i = 0; i < draft.Count; i++)
+                AddEntry(draft[i]);
+        }
+
+        return into.Count > 0;
+    }
+
+    private void SyncPropSwaps()
+    {
+        if (!Config.Enabled || !ClientState.IsLoggedIn)
+        {
+            propSwapHouseMasksScratch.Clear();
+            propSwap.UpdateKnownHouseSwaps(propSwapHouseMasksScratch);
+            propSwap.SyncHouseSwaps(0, Array.Empty<string>(), keepHooksArmed: false);
+            return;
+        }
+
+        var hasAnyKnown = Dormancy.Awake
+            && CollectKnownPropSwapHouseMasks(buildWindow.ActiveSharedDraftHouseId, propSwapHouseMasksScratch);
+        if (!hasAnyKnown)
+            propSwapHouseMasksScratch.Clear();
+        propSwap.UpdateKnownHouseSwaps(propSwapHouseMasksScratch);
+
+        var loc = Game.GetLocation();
+        if (loc is null)
+        {
+            propSwap.SyncHouseSwaps(0, Array.Empty<string>(), keepHooksArmed: hasAnyKnown);
+            return;
+        }
+
+        var here = loc.Value;
+        propSwapIdsScratch.Clear();
+        if (buildWindow.ActiveSharedDraftHouseId == here.Id)
+        {
+            var draft = buildWindow.ActiveSharedDraftScreens;
+            for (var i = 0; i < draft.Count; i++)
+            {
+                var s = draft[i];
+                if (s.Enabled && s.Powered && s.Kind == ScreenPlacement.EmitterKind.PropSwap && here.Matches(s))
+                    propSwapIdsScratch.Add(s.PropSwapId);
+            }
+        }
+        else
+        {
+            if (!Rooms.HasOwnedRoomFor(here.Id.ToString()))
+            {
+                var own = Config.Screens;
+                for (var i = 0; i < own.Count; i++)
+                {
+                    var s = own[i];
+                    if (s.Enabled && s.Powered && s.Kind == ScreenPlacement.EmitterKind.PropSwap && here.Matches(s))
+                        propSwapIdsScratch.Add(s.PropSwapId);
+                }
+            }
+
+            var shared = Rooms.Screens;
+            for (var i = 0; i < shared.Count; i++)
+            {
+                var s = shared[i];
+                if (s.Enabled && s.Powered && s.Kind == ScreenPlacement.EmitterKind.PropSwap && here.Matches(s))
+                    propSwapIdsScratch.Add(s.PropSwapId);
+            }
+        }
+
+        propSwap.SyncHouseSwaps(here.Id, propSwapIdsScratch, keepHooksArmed: hasAnyKnown);
     }
 
     private void CancelYardPrefetch()
@@ -1406,7 +1557,8 @@ public sealed class Plugin : IDalamudPlugin
                     if (!s.Enabled || !s.Powered) continue;
                     if (s.Kind is ScreenPlacement.EmitterKind.Music
                         or ScreenPlacement.EmitterKind.Dampener
-                        or ScreenPlacement.EmitterKind.HouseLight) continue;
+                        or ScreenPlacement.EmitterKind.HouseLight
+                        or ScreenPlacement.EmitterKind.PropSwap) continue;
                     if (!p.MatchesHouseId(s.HouseId)) continue;
                     if (checkOwned && Rooms.HasOwnedRoomFor(s.HouseId.ToString())) continue;
 
@@ -2227,7 +2379,9 @@ public sealed class Plugin : IDalamudPlugin
         for (var i = 0; i < drawScreensScratch.Count; i++)
         {
             var ps = drawScreensScratch[i];
-            if (ps.Kind is ScreenPlacement.EmitterKind.Dampener or ScreenPlacement.EmitterKind.HouseLight) continue;
+            if (ps.Kind is ScreenPlacement.EmitterKind.Dampener
+                    or ScreenPlacement.EmitterKind.HouseLight
+                    or ScreenPlacement.EmitterKind.PropSwap) continue;
             ApplySyncedPower(ps);
         }
         RefreshVideoChannelIndex(drawScreensScratch);
@@ -2310,7 +2464,7 @@ public sealed class Plugin : IDalamudPlugin
                 continue;
             }
 
-            if (s.Kind == ScreenPlacement.EmitterKind.Dampener) continue;
+            if (s.Kind is ScreenPlacement.EmitterKind.Dampener or ScreenPlacement.EmitterKind.PropSwap) continue;
 
             var receiveLight = s.Kind == ScreenPlacement.EmitterKind.Info && !s.AmbientLight && s.NeonGlow <= 0.001f;
 
@@ -4807,7 +4961,8 @@ public sealed class Plugin : IDalamudPlugin
                     if (!s.Enabled || !s.Powered) continue;
                     if (s.Kind is ScreenPlacement.EmitterKind.Info
                             or ScreenPlacement.EmitterKind.Dampener
-                            or ScreenPlacement.EmitterKind.HouseLight) continue;
+                            or ScreenPlacement.EmitterKind.HouseLight
+                            or ScreenPlacement.EmitterKind.PropSwap) continue;
                     if (s.Audio is not { Sampled: true } aim) continue;
 
                     var slides = ExpandSources(s);
@@ -5285,6 +5440,7 @@ public sealed class Plugin : IDalamudPlugin
         try { Lights.ClearAll(); } catch { }
         preUi.ClearFrameAndDeactivate();
         preUi.Dispose();
+        propSwap.Dispose();
 
         PluginInterface.UiBuilder.Draw -= OnDraw;
         Framework.Update -= OnUpdate;

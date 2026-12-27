@@ -124,7 +124,8 @@ internal static class ScreenHint
         if (gazed is not null && (Plugin.IsSilentSpeaker(gazed)
                                   || gazed.Kind is ScreenPlacement.EmitterKind.Info
                                       or ScreenPlacement.EmitterKind.Dampener
-                                      or ScreenPlacement.EmitterKind.HouseLight))
+                                      or ScreenPlacement.EmitterKind.HouseLight
+                                      or ScreenPlacement.EmitterKind.PropSwap))
             gazed = null;
 
         var remoteUp = RemotePip.Advance(gazed, dt);

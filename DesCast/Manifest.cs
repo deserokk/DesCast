@@ -158,6 +158,9 @@ public sealed class ManifestScreen
     [JsonProperty("boostChannel", NullValueHandling = NullValueHandling.Ignore)]
     public string? BoostChannel { get; set; }
 
+    [JsonProperty("propSwap", NullValueHandling = NullValueHandling.Ignore)]
+    public string? PropSwap { get; set; }
+
     [JsonProperty("sources", ObjectCreationHandling = ObjectCreationHandling.Replace)]
     public List<string> Sources { get; set; } = new();
 
@@ -172,6 +175,7 @@ public sealed class ManifestScreen
             "music" => ScreenPlacement.EmitterKind.Music,
             "dampener" => ScreenPlacement.EmitterKind.Dampener,
             "houselight" => ScreenPlacement.EmitterKind.HouseLight,
+            "propswap" => ScreenPlacement.EmitterKind.PropSwap,
             "video" => ScreenPlacement.EmitterKind.Video,
             _ => AllMusicSources(srcs) ? ScreenPlacement.EmitterKind.Music : ScreenPlacement.EmitterKind.Video,
         };
@@ -195,7 +199,9 @@ public sealed class ManifestScreen
             DampenerAggression = DampenerAggression is { } da ? Math.Clamp(da, 0f, 100f) : 50f,
             PriorityGroup = ScreenPlacement.NormaliseChannel(PriorityGroup),
             Priority = Priority ?? 0,
-            AmbientLight = AmbientLight ?? (parsedKind == ScreenPlacement.EmitterKind.Video || (isInfo && Brightness >= 0.95f)),
+            AmbientLight = parsedKind == ScreenPlacement.EmitterKind.PropSwap
+                ? false
+                : (AmbientLight ?? (parsedKind == ScreenPlacement.EmitterKind.Video || (isInfo && Brightness >= 0.95f))),
             LightColor = LightColor is { Length: >= 3 } lc
                 ? new Vector3(lc[0], lc[1], lc[2])
                 : new Vector3(1.0f, 0.88f, 0.72f),
@@ -241,6 +247,9 @@ public sealed class ManifestScreen
             LightSweepAngle = LightSweepAngle is { } lsa ? Math.Clamp(lsa, 5f, 85f) : 35f,
             LightPhaseOffset = LightPhaseOffset is { } lpo ? Math.Clamp(lpo, 0f, 1f) : 0f,
             NeonGlow = NeonGlow is { } ng ? Math.Clamp(ng, 0f, 1f) : 0f,
+            PropSwapId = !string.IsNullOrWhiteSpace(PropSwap)
+                ? PropSwap.Trim().ToLowerInvariant()
+                : PropSwapManager.DefaultPresetId,
             HouseId = houseId,
             Position = new Vector3(At(Pos, 0), At(Pos, 1), At(Pos, 2)),
             RotationDegrees = new Vector3(At(Rot, 0), At(Rot, 1), At(Rot, 2)),
@@ -376,6 +385,9 @@ public sealed class ManifestScreen
                 ? Math.Clamp(s.LightPhaseOffset, 0f, 1f)
                 : null,
             NeonGlow = s.Kind == ScreenPlacement.EmitterKind.Info && s.NeonGlow > 0.001f ? Math.Clamp(s.NeonGlow, 0f, 1f) : null,
+            PropSwap = s.Kind == ScreenPlacement.EmitterKind.PropSwap
+                ? (string.IsNullOrWhiteSpace(s.PropSwapId) ? PropSwapManager.DefaultPresetId : s.PropSwapId.Trim().ToLowerInvariant())
+                : null,
             Sources = new List<string>(s.Sources),
         };
     }

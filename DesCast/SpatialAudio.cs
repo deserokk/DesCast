@@ -163,7 +163,8 @@ internal sealed class SpatialAudio
             var s = screens[i];
             if (s.Kind is ScreenPlacement.EmitterKind.Dampener
                     or ScreenPlacement.EmitterKind.Info
-                    or ScreenPlacement.EmitterKind.HouseLight)
+                    or ScreenPlacement.EmitterKind.HouseLight
+                    or ScreenPlacement.EmitterKind.PropSwap)
                 continue;
 
             any = true;

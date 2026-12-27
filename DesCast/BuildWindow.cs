@@ -85,6 +85,7 @@ public sealed class BuildWindow : Window
         "Music Player",
         "Sound Dampener",
         "House Light",
+        "Prop Swap",
     };
 
     private static readonly (ScreenPlacement.EmitterKind Kind, string Label, string Description, string DefaultName)[]
@@ -95,6 +96,7 @@ public sealed class BuildWindow : Window
             (ScreenPlacement.EmitterKind.Music,      "Music Player",   "Background radio and room audio",          "Music Player"),
             (ScreenPlacement.EmitterKind.HouseLight, "House Light",    "Lamps, spotlights, lasers, and stage lights", "House Light"),
             (ScreenPlacement.EmitterKind.Dampener,   "Sound Dampener", "3D quiet zone box",                        "Sound Dampener"),
+            (ScreenPlacement.EmitterKind.PropSwap,   "Prop Swap",      "Swap vanilla housing props (Everkeep Bell)", "Prop Swap"),
         };
 
     private static readonly float[] PosStepPresets = { 0.01f, 0.05f, 0.25f };
@@ -167,9 +169,10 @@ public sealed class BuildWindow : Window
         "Music Players",
         "Sound Dampeners",
         "House Lights",
+        "Prop Swaps",
     };
 
-    private readonly bool[] kindExpanded = new bool[5];
+    private readonly bool[] kindExpanded = new bool[6];
     private readonly List<int> groupIndicesScratch = new();
 
     private static readonly string[] PriorityLabels = { "Low", "Normal", "High", "Top" };
@@ -255,6 +258,7 @@ public sealed class BuildWindow : Window
     internal void DrawGizmo()
     {
         if (!IsOpen || Minimized || SelectedScreen is not { } s) { gizmo.Reset(); return; }
+        if (s.Kind == ScreenPlacement.EmitterKind.PropSwap) { gizmo.Reset(); return; }
         if (plugin.Game.GetLocation() is not { } loc || !loc.Matches(s) || !plugin.Game.CanPlaceHere())
         {
             gizmo.Reset();
@@ -926,7 +930,7 @@ public sealed class BuildWindow : Window
             dirty = true;
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Video Screen: synced video + audio · Poster / Sign: images, neon & notices · Music Player: room audio · Sound Dampener: 3D quiet zone · House Light: dimmable room light & lasers");
+            ImGui.SetTooltip("Video Screen: synced video + audio · Poster / Sign: images, neon & notices · Music Player: room audio · Sound Dampener: 3D quiet zone · House Light: dimmable room light & lasers · Prop Swap: replace vanilla housing props");
 
         ImGui.SameLine(0f, gap);
         var roomAtCap = isSharedDraft && draftScreens.Count >= RoomService.MaxScreensPerRoom;
@@ -965,7 +969,60 @@ public sealed class BuildWindow : Window
 
         Chrome.EndCard();
 
-        if (s.Kind == ScreenPlacement.EmitterKind.Dampener)
+        if (s.Kind == ScreenPlacement.EmitterKind.PropSwap)
+        {
+            Chrome.BeginCard();
+            Chrome.SectionLabel("Prop Swap");
+
+            var presets = PropSwapManager.Presets;
+            var presetLabels = new string[presets.Length];
+            for (var i = 0; i < presets.Length; i++) presetLabels[i] = presets[i].Label;
+            var presetIdx = Math.Max(0, PropSwapManager.PresetIndexOf(s.PropSwapId));
+
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.Combo("Preset##prop_swap_preset", ref presetIdx, presetLabels, presetLabels.Length))
+            {
+                s.PropSwapId = presets[presetIdx].Id;
+                dirty = true;
+            }
+
+            var activePreset = presets[presetIdx];
+            ImGui.Spacing();
+            ImGui.PushTextWrapPos(0f);
+            ImGui.TextColored(Neon.Dim, activePreset.Description);
+            ImGui.PopTextWrapPos();
+
+            if (plugin.PropSwaps.Error is { } psErr)
+            {
+                ImGui.Spacing();
+                ImGui.PushTextWrapPos(0f);
+                ImGui.TextColored(Neon.Amber, $"Prop swap hooks unavailable: {psErr}");
+                ImGui.PopTextWrapPos();
+            }
+            else if (!plugin.PropSwaps.IsPresetAvailable(activePreset.Id))
+            {
+                ImGui.Spacing();
+                ImGui.PushTextWrapPos(0f);
+                ImGui.TextColored(Neon.Amber, "Target vanilla asset is missing on this client install.");
+                ImGui.PopTextWrapPos();
+            }
+            else if (!plugin.PropSwaps.AreAllPresetAssetsAvailable(activePreset.Id))
+            {
+                ImGui.Spacing();
+                ImGui.PushTextWrapPos(0f);
+                ImGui.TextColored(Neon.Amber, "Model active; optional sound asset not found on this client install.");
+                ImGui.PopTextWrapPos();
+            }
+
+            ImGui.Spacing();
+            if (Chrome.NeonButton("Refresh Prop##ps_refresh", Neon.Accent))
+                plugin.PropSwaps.RedrawPresets(activePreset.Id);
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Force matching indoor furniture to reload right now");
+
+            Chrome.EndCard();
+        }
+        else if (s.Kind == ScreenPlacement.EmitterKind.Dampener)
         {
             Chrome.BeginCard();
             Chrome.SectionLabel("Quiet Zone");
@@ -1856,6 +1913,8 @@ public sealed class BuildWindow : Window
             Chrome.EndCard();
         }
 
+        if (s.Kind != ScreenPlacement.EmitterKind.PropSwap)
+        {
         Chrome.BeginCard();
         Chrome.SectionLabel(s.Kind is ScreenPlacement.EmitterKind.Music or ScreenPlacement.EmitterKind.HouseLight
             ? "Placement"
@@ -2140,6 +2199,7 @@ public sealed class BuildWindow : Window
         }
 
         Chrome.EndCard();
+        }
 
         if (s.Kind is ScreenPlacement.EmitterKind.Video
                 or ScreenPlacement.EmitterKind.Music
@@ -2502,12 +2562,16 @@ public sealed class BuildWindow : Window
         _ => "Point",
     };
 
-    private static (string Text, Vector4 Color) DescribeDeviceStatus(ScreenPlacement s)
+    private (string Text, Vector4 Color) DescribeDeviceStatus(ScreenPlacement s)
     {
         if (!s.Enabled) return ("Hidden", Neon.Dim);
         if (!s.Powered) return ("Off", Neon.Dim);
         return s.Kind switch
         {
+            ScreenPlacement.EmitterKind.PropSwap =>
+                (plugin.PropSwaps.Error is not null || !plugin.PropSwaps.IsPresetAvailable(s.PropSwapId))
+                    ? ("Unavailable", Neon.Amber)
+                    : (PropSwapManager.FindPreset(s.PropSwapId)?.ShortLabel ?? "Prop Swap", Neon.Green),
             ScreenPlacement.EmitterKind.HouseLight =>
                 s.LightIntensity <= 0.001f
                     ? (s.LightVolumetric && s.LightShape == ScreenPlacement.HouseLightShape.Spot
@@ -2609,6 +2673,12 @@ public sealed class BuildWindow : Window
             s.FitToImage = false;
             s.Fit = ScreenPlacement.Fitting.Letterbox;
             s.AmbientLight = true;
+        }
+        else if (nextKind == ScreenPlacement.EmitterKind.PropSwap)
+        {
+            s.AmbientLight = false;
+            if (PropSwapManager.PresetIndexOf(s.PropSwapId) < 0)
+                s.PropSwapId = PropSwapManager.DefaultPresetId;
         }
         else if (nextKind == ScreenPlacement.EmitterKind.Info && prevKind != ScreenPlacement.EmitterKind.Info)
         {

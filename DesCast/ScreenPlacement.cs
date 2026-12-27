@@ -18,6 +18,7 @@ public class ScreenPlacement
         Music = 2,
         Dampener = 3,
         HouseLight = 4,
+        PropSwap = 5,
     }
 
     public enum IdleScreenMode
@@ -176,6 +177,8 @@ public class ScreenPlacement
     public float LightPhaseOffset { get; set; } = 0f;
 
     public float NeonGlow { get; set; } = 0f;
+
+    public string PropSwapId { get; set; } = PropSwapManager.DefaultPresetId;
 
     [NonSerialized] internal float LastFade = 1f;
     [NonSerialized] internal bool LightDimmed;
