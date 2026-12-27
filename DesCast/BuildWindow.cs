@@ -35,8 +35,12 @@ public sealed class BuildWindow : Window
     private bool draftConflict;
     private int saveSucceededFlag;
     private int saveConflictFlag;
+    private int saveFailedFlag;
     private int savedRevisionValue;
     private long publishedHouseFlag;
+    private bool pendingClosePrompt;
+    private bool closeAfterSave;
+    private bool closeConfirmed;
 
     private bool publishingRoom;
     private string publishName = string.Empty;
@@ -251,6 +255,22 @@ public sealed class BuildWindow : Window
 
     public override void OnClose()
     {
+        if (!closeConfirmed
+            && draftDirty
+            && draftRoomId.Length > 0
+            && plugin.Game.GetLocation() is { } loc
+            && loc.Id == draftHouseId
+            && plugin.Game.CanPlaceHere())
+        {
+            IsOpen = true;
+            Minimized = false;
+            pendingClosePrompt = true;
+            return;
+        }
+
+        closeConfirmed = false;
+        closeAfterSave = false;
+        pendingClosePrompt = false;
         gizmo.Reset();
         if (!draftDirty) ClearSharedDraft();
     }
@@ -300,9 +320,22 @@ public sealed class BuildWindow : Window
             draftBaseRevision = Math.Max(draftBaseRevision, Math.Max(returnedRev, latestRev));
             if (editableRoom is { Mine: true } && draftRoomId == editableRoom.Id)
                 plugin.PruneLocalScreensForHouse(draftHouseId);
+            if (closeAfterSave)
+            {
+                closeAfterSave = false;
+                closeConfirmed = true;
+                IsOpen = false;
+            }
         }
         if (Interlocked.Exchange(ref saveConflictFlag, 0) != 0)
+        {
             draftConflict = true;
+            closeAfterSave = false;
+        }
+        if (Interlocked.Exchange(ref saveFailedFlag, 0) != 0)
+        {
+            closeAfterSave = false;
+        }
 
         if (location is { } activeLoc && editableRoom is not null)
         {
@@ -324,10 +357,25 @@ public sealed class BuildWindow : Window
 
         var min = Minimized;
         if (Chrome.WindowHeader("Edit Devices", null, ref min, out var actionsRightX, out var bodyTopY))
-            IsOpen = false;
+        {
+            if (draftDirty && editableRoom is not null)
+            {
+                min = false;
+                pendingClosePrompt = true;
+            }
+            else
+            {
+                closeConfirmed = true;
+                IsOpen = false;
+            }
+        }
         Minimized = min;
 
-        if (Minimized) return;
+        if (Minimized)
+        {
+            if (pendingClosePrompt) Minimized = false;
+            else return;
+        }
 
         var cfg = plugin.Config;
         var mineCount = 0;
@@ -366,6 +414,94 @@ public sealed class BuildWindow : Window
             }
         }
         ImGui.EndChild();
+
+        DrawQPopup(editableRoom, location);
+    }
+
+    private void BeginSaveSharedDraft(ServerRoom editableRoom, bool closeOnSuccess = false)
+    {
+        closeAfterSave = closeOnSuccess;
+        var payload = new List<ManifestScreen>(draftScreens.Count);
+        for (var i = 0; i < draftScreens.Count; i++)
+            payload.Add(ManifestScreen.From(draftScreens[i], string.Empty));
+        plugin.Rooms.SaveScreens(editableRoom, payload, (ok, conflict, newRev) =>
+        {
+            if (ok)
+            {
+                Volatile.Write(ref savedRevisionValue, newRev);
+                Interlocked.Exchange(ref saveSucceededFlag, 1);
+            }
+            else if (conflict)
+            {
+                Interlocked.Exchange(ref saveConflictFlag, 1);
+            }
+            else
+            {
+                Interlocked.Exchange(ref saveFailedFlag, 1);
+            }
+        });
+    }
+
+    private void DrawQPopup(ServerRoom? editableRoom, GameView.HouseLocation? location)
+    {
+        const string popupId = "##q_popup";
+
+        if (pendingClosePrompt)
+        {
+            pendingClosePrompt = false;
+            if (!draftDirty || editableRoom is null)
+            {
+                closeConfirmed = true;
+                IsOpen = false;
+                return;
+            }
+            ImGui.OpenPopup(popupId);
+        }
+
+        var center = ImGui.GetMainViewport().GetCenter();
+        ImGui.SetNextWindowPos(center, ImGuiCond.Appearing, new Vector2(0.5f, 0.5f));
+        ImGui.PushStyleColor(ImGuiCol.PopupBg, Neon.Chassis with { W = 0.98f });
+        ImGui.PushStyleColor(ImGuiCol.Border, Neon.EdgeStrong);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(18f, 14f) * Chrome.Scale);
+        ImGui.PushStyleVar(ImGuiStyleVar.PopupRounding, 8f * Chrome.Scale);
+        ImGui.PushStyleVar(ImGuiStyleVar.PopupBorderSize, 1f);
+
+        if (ImGui.BeginPopup(popupId, ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoMove))
+        {
+            Chrome.SectionLabel("Save Changes?");
+            ImGui.Spacing();
+            ImGui.TextUnformatted("You have unsaved changes in this room.");
+            ImGui.Spacing();
+            ImGui.Spacing();
+
+            var busy = plugin.Rooms.Busy;
+            if (Chrome.NeonButton("Save##unsaved_save", Neon.Green, primary: true, disabled: busy || editableRoom is null))
+            {
+                BeginSaveSharedDraft(editableRoom!, closeOnSuccess: true);
+                ImGui.CloseCurrentPopup();
+            }
+
+            ImGui.SameLine(0f, 8f * Chrome.Scale);
+            if (Chrome.NeonButton("Discard##unsaved_discard", Neon.Red, disabled: busy))
+            {
+                if (editableRoom is not null && location is { } loc)
+                    LoadSharedDraft(editableRoom, loc.Id);
+                else
+                    ClearSharedDraft();
+                closeConfirmed = true;
+                IsOpen = false;
+                ImGui.CloseCurrentPopup();
+            }
+
+            ImGui.SameLine(0f, 8f * Chrome.Scale);
+            if (Chrome.NeonButton("Cancel##unsaved_cancel", Neon.Dim))
+                ImGui.CloseCurrentPopup();
+
+            ImGui.EndPopup();
+        }
+
+        ImGui.PopStyleVar(3);
+        ImGui.PopStyleColor(2);
     }
 
     private void DrawViewerModeNotice(GameView.HouseLocation loc)
@@ -521,23 +657,7 @@ public sealed class BuildWindow : Window
             ImGui.Spacing();
             var busy = plugin.Rooms.Busy;
             if (Chrome.NeonButton("Update", Neon.Green, primary: true, disabled: !draftDirty || busy))
-            {
-                var payload = new List<ManifestScreen>(draftScreens.Count);
-                for (var i = 0; i < draftScreens.Count; i++)
-                    payload.Add(ManifestScreen.From(draftScreens[i], string.Empty));
-                plugin.Rooms.SaveScreens(editableRoom, payload, (ok, conflict, newRev) =>
-                {
-                    if (ok)
-                    {
-                        Volatile.Write(ref savedRevisionValue, newRev);
-                        Interlocked.Exchange(ref saveSucceededFlag, 1);
-                    }
-                    else if (conflict)
-                    {
-                        Interlocked.Exchange(ref saveConflictFlag, 1);
-                    }
-                });
-            }
+                BeginSaveSharedDraft(editableRoom);
             if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
                 ImGui.SetTooltip(draftDirty ? "Push changes to this room" : "No unsaved changes");
 
@@ -3058,6 +3178,8 @@ public sealed class BuildWindow : Window
         draftSelected = -1;
         draftDirty = false;
         draftConflict = false;
+        pendingClosePrompt = false;
+        closeAfterSave = false;
         plugin.Rooms.SuppressedRoomId = null;
     }
 
