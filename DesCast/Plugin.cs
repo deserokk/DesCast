@@ -909,7 +909,8 @@ public sealed class Plugin : IDalamudPlugin
                 var cs = Casts.ForChannel(ch);
                 var castSrc = cs.Current?.Source;
                 cs.StopCast();
-                cs.Queue.Clear();
+                if (!cs.Queue.Autoplay && !cs.Queue.Repeat)
+                    cs.Queue.Clear();
                 if (castSrc is { Length: > 0 }) DropOrphanedSource(castSrc, screen, here);
                 for (var i = 0; i < screen.Sources.Count; i++)
                     DropOrphanedSource(screen.Sources[i], screen, here);

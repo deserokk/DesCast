@@ -1094,7 +1094,23 @@ public sealed class CastSync
         }
         wasPriorityDucked = priorityDucked;
 
-        if (Queue.Autoplay && state is null && !priorityDucked
+        var staleAutoplay = false;
+        if (Queue.Autoplay && state is { HeldAtMs: null } curState && curState.EpochMs > 0)
+        {
+            long knownDurMs = 0;
+            var qIdx = Queue.IndexOf(curState.Source);
+            if (qIdx >= 0 && Queue.Items[qIdx].DurationSeconds > 0)
+                knownDurMs = Queue.Items[qIdx].DurationSeconds * 1000L;
+            else if (curState.TotalMs > 0)
+                knownDurMs = curState.TotalMs;
+            else if (heldPlayer is VlcVideo vv && vv.LengthSeconds > 0)
+                knownDurMs = (long)(vv.LengthSeconds * 1000.0);
+
+            if (knownDurMs > 0 && now - curState.EpochMs > knownDurMs + 5000)
+                staleAutoplay = true;
+        }
+
+        if (Queue.Autoplay && (state is null || staleAutoplay) && !priorityDucked
             && houseHere != 0 && relay.Live && Queue.Items.Count > 0 && autoplayTarget is { Length: > 0 })
         {
             if (autoplayDueAtMs == 0)
