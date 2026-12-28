@@ -167,10 +167,10 @@ internal static class IdleSplash
         height = h;
         var cov = new float[w * h];
 
-        const float y0 = 14f;
-        const float gh = 54f;
+        const float y0 = 7f;
+        const float gh = 64f;
         const float slant = 14f;
-        const float stroke = 10.5f;
+        const float stroke = 11.5f;
 
         void StrokeItalic(Vector2[] path, float x0, float gw)
         {
@@ -192,12 +192,12 @@ internal static class IdleSplash
         Array.Copy(dOuter, 0, dStroke, 2, dOuter.Length);
         dStroke[^1] = new Vector2(0.06f, 0.95f);
 
-        StrokeItalic(dStroke, 26f, 54f);
-        StrokeItalic(new[] { new Vector2(0.06f, 0.05f), new Vector2(0.48f, 0.95f), new Vector2(0.92f, 0.05f) }, 90f, 58f);
-        StrokeItalic(dStroke, 160f, 54f);
+        StrokeItalic(dStroke, 10f, 64f);
+        StrokeItalic(new[] { new Vector2(0.06f, 0.05f), new Vector2(0.48f, 0.95f), new Vector2(0.92f, 0.05f) }, 88f, 68f);
+        StrokeItalic(dStroke, 166f, 64f);
 
-        FillEllipseMask(cov, w, h, 124f, 96f, 98f, 17f, subtract: false);
-        FillEllipseMask(cov, w, h, 124f, 96f, 22f, 5.5f, subtract: true);
+        FillEllipseMask(cov, w, h, 128f, 104f, 122f, 19f, subtract: false);
+        FillEllipseMask(cov, w, h, 128f, 104f, 26f, 6f, subtract: true);
 
         var px = new byte[w * h * 4];
         for (var i = 0; i < cov.Length; i++)
@@ -227,17 +227,27 @@ internal static class IdleSplash
         var spanY = MathF.Max(0.001f, 1f - logoH);
 
         const double speed = 0.20;
-        var vx = speed / aspect;
-        var vy = speed;
+        var naturalRatio = (double)spanX * aspect / spanY;
+        SnapBounceRatio(naturalRatio, out var p, out var q);
+
+        var tyRate = speed / spanY;
+        var txRate = tyRate * q / p;
+        var cycleSec = p / tyRate;
 
         var t = now.ToUnixTimeMilliseconds() / 1000.0;
-        var tx = t * vx / spanX;
-        var ty = t * vy / spanY;
+        var cycles = (long)Math.Floor(t / cycleSec);
+        var localT = t - cycles * cycleSec;
 
-        var bx = (long)Math.Floor(tx);
-        var by = (long)Math.Floor(ty);
-        var fx = (float)(tx - bx);
-        var fy = (float)(ty - by);
+        var txLocal = localT * txRate;
+        var tyLocal = localT * tyRate;
+
+        var bxLocal = Math.Min(q - 1L, Math.Max(0L, (long)Math.Floor(txLocal)));
+        var byLocal = Math.Min(p - 1L, Math.Max(0L, (long)Math.Floor(tyLocal)));
+        var bx = cycles * q + bxLocal;
+        var by = cycles * p + byLocal;
+
+        var fx = Math.Clamp((float)(txLocal - bxLocal), 0f, 1f);
+        var fy = Math.Clamp((float)(tyLocal - byLocal), 0f, 1f);
 
         var cx = hw + spanX * ((bx & 1) == 0 ? fx : 1f - fx);
         var cy = hh + spanY * ((by & 1) == 0 ? fy : 1f - fy);
@@ -246,6 +256,40 @@ internal static class IdleSplash
         if (idx < 0) idx += DvdColors.Length;
 
         return (new Vector2(1f / logoW, 1f / logoH), new Vector2(cx - 0.5f, cy - 0.5f), DvdColors[idx]);
+    }
+
+    private static int Gcd(int a, int b)
+    {
+        while (b != 0)
+        {
+            var r = a % b;
+            a = b;
+            b = r;
+        }
+        return a;
+    }
+
+    private static void SnapBounceRatio(double naturalRatio, out int bestP, out int bestQ)
+    {
+        bestP = 19;
+        bestQ = 11;
+        var bestErr = double.PositiveInfinity;
+
+        for (var p = 1; p <= 25; p++)
+        for (var q = 1; q <= 25; q++)
+        {
+            var m = Math.Max(p, q);
+            if (m < 15 || m > 25) continue;
+            if (Gcd(p, q) != 1) continue;
+
+            var err = Math.Abs((double)p / q - naturalRatio);
+            if (err < bestErr)
+            {
+                bestErr = err;
+                bestP = p;
+                bestQ = q;
+            }
+        }
     }
 
     private static void FillEllipseMask(

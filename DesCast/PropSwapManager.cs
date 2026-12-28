@@ -75,6 +75,7 @@ internal sealed unsafe class PropSwapManager : IDisposable
         public uint ToCrcStd { get; init; }
         public uint ToCrcInv { get; init; }
         public bool TargetExists { get; init; }
+        public bool IsModel { get; init; }
     }
 
     private sealed class CompiledPreset
@@ -187,9 +188,13 @@ internal sealed unsafe class PropSwapManager : IDisposable
     private readonly ConcurrentQueue<string> logQueue = new();
     private readonly Stopwatch clock = Stopwatch.StartNew();
 
-    private ulong syncedHouseId;
+    private long syncedHouseIdLong;
     private uint syncedPresetMask;
-    private long lastSwappedHouseId;
+    private long lastModelSwappedHouseId;
+    private ulong pendingRedrawHouseId;
+    private uint pendingRedrawMask;
+    private long pendingRedrawDeadlineMs;
+    private long nextRedrawAttemptMs;
     private bool wasOccupiedBell;
     private volatile bool probeLogging;
     private volatile bool probeSwapEnabled;
@@ -347,6 +352,7 @@ internal sealed unsafe class PropSwapManager : IDisposable
                     ToCrcStd = toStd,
                     ToCrcInv = ~toStd,
                     TargetExists = exists,
+                    IsModel = fromLower.EndsWith(".mdl", StringComparison.Ordinal),
                 };
             }
 
@@ -415,15 +421,22 @@ internal sealed unsafe class PropSwapManager : IDisposable
         var wantHooks = probeLogging || probeSwapEnabled || soundProbeEnabled || keepHooksArmed || mask != 0;
         UpdateHookState(wantHooks);
 
-        if (currentHouseId == syncedHouseId && mask == syncedPresetMask)
+        var prevHouseId = unchecked((ulong)Interlocked.Read(ref syncedHouseIdLong));
+        if (currentHouseId == prevHouseId && mask == syncedPresetMask)
             return;
 
-        var sameHouse = currentHouseId != 0 && currentHouseId == syncedHouseId;
-        var enteredWithSwaps = currentHouseId != 0 && currentHouseId != syncedHouseId && mask != 0;
+        if (prevHouseId != 0 && currentHouseId != prevHouseId)
+        {
+            Interlocked.CompareExchange(ref lastModelSwappedHouseId, 0L, unchecked((long)prevHouseId));
+            pendingRedrawMask = 0;
+        }
+
+        var sameHouse = currentHouseId != 0 && currentHouseId == prevHouseId;
+        var enteredWithSwaps = currentHouseId != 0 && currentHouseId != prevHouseId && mask != 0;
         var changedMask = mask ^ syncedPresetMask;
 
         RebuildActiveRules(mask);
-        syncedHouseId = currentHouseId;
+        Interlocked.Exchange(ref syncedHouseIdLong, unchecked((long)currentHouseId));
         syncedPresetMask = mask;
 
         if (sameHouse && changedMask != 0)
@@ -432,12 +445,19 @@ internal sealed unsafe class PropSwapManager : IDisposable
             if (probeLogging)
                 EnqueueLog($"live sync house={currentHouseId} mask=0x{mask:X} changed=0x{changedMask:X} refreshed={refreshed}");
         }
-        else if (enteredWithSwaps && unchecked((ulong)Interlocked.Read(ref lastSwappedHouseId)) != currentHouseId)
+        else if (enteredWithSwaps && unchecked((ulong)Interlocked.Read(ref lastModelSwappedHouseId)) != currentHouseId)
         {
-            var refreshed = RedrawPresetsByMask(mask);
-            if (probeLogging)
-                EnqueueLog($"entry sync redraw house={currentHouseId} mask=0x{mask:X} refreshed={refreshed}");
+            ArmPendingRedraw(currentHouseId, mask);
         }
+    }
+
+    private void ArmPendingRedraw(ulong houseId, uint mask)
+    {
+        if (houseId == 0 || mask == 0) return;
+        pendingRedrawHouseId = houseId;
+        pendingRedrawMask = mask;
+        pendingRedrawDeadlineMs = clock.ElapsedMilliseconds + 4000;
+        nextRedrawAttemptMs = 0;
     }
 
     private CompiledRule[] BuildRulesForMask(uint effectiveMask)
@@ -667,21 +687,59 @@ internal sealed unsafe class PropSwapManager : IDisposable
 
     internal void Tick(GameView game, bool betweenAreas, bool occupiedSummoningBell)
     {
+        var prevBetweenAreas = lastBetweenAreas;
         lastBetweenAreas = betweenAreas;
         ulong fwId = 0;
         if (game.GetLocation() is { } loc)
             fwId = loc.Id;
         Interlocked.Exchange(ref lastFrameworkHouseId, unchecked((long)fwId));
 
+        var curSyncedHouseId = unchecked((ulong)Interlocked.Read(ref syncedHouseIdLong));
+
+        if (betweenAreas && !prevBetweenAreas)
+        {
+            Interlocked.Exchange(ref lastModelSwappedHouseId, 0L);
+            pendingRedrawMask = 0;
+        }
+        else if (!betweenAreas && prevBetweenAreas
+            && curSyncedHouseId != 0
+            && syncedPresetMask != 0
+            && unchecked((ulong)Interlocked.Read(ref lastModelSwappedHouseId)) != curSyncedHouseId)
+        {
+            ArmPendingRedraw(curSyncedHouseId, syncedPresetMask);
+        }
+
         var justOpenedBell = occupiedSummoningBell && !wasOccupiedBell;
         wasOccupiedBell = occupiedSummoningBell;
-        if (justOpenedBell && syncedHouseId != 0)
+        if (justOpenedBell && curSyncedHouseId != 0)
         {
             var defIdx = PresetIndexOf(DefaultPresetId);
             var everkeepActive = defIdx >= 0 && defIdx < 32
                 && ((syncedPresetMask & (1u << defIdx)) != 0 || probeSwapEnabled);
             if (everkeepActive && AreAllPresetAssetsAvailable(DefaultPresetId))
                 PlayEverkeepBellClickChime();
+        }
+
+        if (pendingRedrawMask != 0 && !betweenAreas)
+        {
+            if (curSyncedHouseId != pendingRedrawHouseId || (syncedPresetMask & pendingRedrawMask) == 0)
+            {
+                pendingRedrawMask = 0;
+            }
+            else if (unchecked((ulong)Interlocked.Read(ref lastModelSwappedHouseId)) == pendingRedrawHouseId)
+            {
+                pendingRedrawMask = 0;
+            }
+            else if (clock.ElapsedMilliseconds >= nextRedrawAttemptMs)
+            {
+                var refreshed = RedrawPresetsByMask(pendingRedrawMask);
+                if (probeLogging)
+                    EnqueueLog($"entry sync redraw house={pendingRedrawHouseId} mask=0x{pendingRedrawMask:X} refreshed={refreshed}");
+                if (refreshed > 0 || clock.ElapsedMilliseconds >= pendingRedrawDeadlineMs)
+                    pendingRedrawMask = 0;
+                else
+                    nextRedrawAttemptMs = clock.ElapsedMilliseconds + 150;
+            }
         }
 
         FlushLogQueue();
@@ -941,31 +999,46 @@ internal sealed unsafe class PropSwapManager : IDisposable
         CompiledRule? matched = null;
         ulong matchedHouseId = 0;
 
-        if (rules.Length > 0)
-        {
-            for (var i = 0; i < rules.Length; i++)
-            {
-                var r = rules[i];
-                if (r.TargetExists && EqualsAsciiIgnoreCase(path, r.FromPathBytes))
-                {
-                    matched = r;
-                    matchedHouseId = syncedHouseId;
-                    break;
-                }
-            }
-        }
-        else if (map.Count > 0 && MatchesAnyKnownRule(path))
+        if ((rules.Length > 0 || map.Count > 0) && MatchesAnyKnownRule(path))
         {
             var liveId = ReadLiveHouseId();
-            if (liveId != 0 && map.TryGetValue(liveId, out var liveRules))
+            var curSyncedId = unchecked((ulong)Interlocked.Read(ref syncedHouseIdLong));
+            CompiledRule[]? candidateRules = null;
+            ulong candidateHouseId = 0;
+
+            if (liveId != 0)
             {
-                for (var i = 0; i < liveRules.Length; i++)
+                if (liveId == curSyncedId && rules.Length > 0)
                 {
-                    var r = liveRules[i];
+                    candidateRules = rules;
+                    candidateHouseId = liveId;
+                }
+                else if (map.TryGetValue(liveId, out var liveRules))
+                {
+                    candidateRules = liveRules;
+                    candidateHouseId = liveId;
+                }
+                else if (probeSwapEnabled && rules.Length > 0)
+                {
+                    candidateRules = rules;
+                    candidateHouseId = liveId;
+                }
+            }
+            else if (probeSwapEnabled && rules.Length > 0)
+            {
+                candidateRules = rules;
+                candidateHouseId = curSyncedId;
+            }
+
+            if (candidateRules is not null)
+            {
+                for (var i = 0; i < candidateRules.Length; i++)
+                {
+                    var r = candidateRules[i];
                     if (r.TargetExists && EqualsAsciiIgnoreCase(path, r.FromPathBytes))
                     {
                         matched = r;
-                        matchedHouseId = liveId;
+                        matchedHouseId = candidateHouseId;
                         break;
                     }
                 }
@@ -1042,8 +1115,8 @@ internal sealed unsafe class PropSwapManager : IDisposable
             if (doSwap)
             {
                 Interlocked.Increment(ref statSwaps);
-                if (matchedHouseId != 0)
-                    Interlocked.Exchange(ref lastSwappedHouseId, unchecked((long)matchedHouseId));
+                if (matched.IsModel && matchedHouseId != 0)
+                    Interlocked.Exchange(ref lastModelSwappedHouseId, unchecked((long)matchedHouseId));
             }
         }
 
