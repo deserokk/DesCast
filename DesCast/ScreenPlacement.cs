@@ -283,6 +283,8 @@ public class ScreenPlacement
 
     public float GlassRainSill { get; set; } = 0f;
 
+    public float CurveDegrees { get; set; } = 0f;
+
     public float EdgeSoftness { get; set; } = 0f;
 
     public float Brightness { get; set; } = 1.0f;

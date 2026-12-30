@@ -47,23 +47,103 @@ internal static class ScreenAim
             if (normalLength <= 1e-6f) continue;
             normal /= normalLength;
 
-            var denominator = Vector3.Dot(forward, normal);
-            if (MathF.Abs(denominator) < EdgeOnEpsilon) continue;
+            float distance;
+            float u;
+            float v;
+            float padWorld;
+            float padU;
+            float padV;
 
-            var distance = Vector3.Dot(s.Position - cam.Position, normal) / denominator;
-            if (distance <= 0f) continue;
+            if (MathF.Abs(s.CurveDegrees) > 0.3f)
+            {
+                var phi = Math.Clamp(s.CurveDegrees, -180f, 180f) * (MathF.PI / 180f);
+                var absPhi = MathF.Abs(phi);
+                var halfPhi = absPhi * 0.5f;
+                var sgn = phi >= 0f ? 1f : -1f;
+                var radius = (2f * halfX) / absPhi;
+                var cz = sgn * radius;
+                var nx = axisX / halfX;
+                var ny = axisY / halfY;
 
-            var hit = cam.Position + forward * distance;
-            var offset = hit - s.Position;
+                var relCam = cam.Position - s.Position;
+                var roX = Vector3.Dot(relCam, nx);
+                var roY = Vector3.Dot(relCam, ny);
+                var roZ = Vector3.Dot(relCam, normal);
+                var rdX = Vector3.Dot(forward, nx);
+                var rdY = Vector3.Dot(forward, ny);
+                var rdZ = Vector3.Dot(forward, normal);
 
-            var u = Vector3.Dot(offset, axisX) / (halfX * halfX);
-            var v = Vector3.Dot(offset, axisY) / (halfY * halfY);
+                var ox = roX;
+                var oz = roZ - cz;
+                var qa = rdX * rdX + rdZ * rdZ;
+                if (qa < 1e-8f) continue;
+                var qb = ox * rdX + oz * rdZ;
+                var qc = ox * ox + oz * oz - radius * radius;
+                var disc = qb * qb - qa * qc;
+                if (disc < 0f) continue;
 
-            var padWorld = distance * PadTangent;
-            var padU = padWorld / halfX;
-            var padV = padWorld / halfY;
+                var sd = MathF.Sqrt(disc);
+                var t0 = (-qb - sd) / qa;
+                var t1 = (-qb + sd) / qa;
 
-            if (MathF.Abs(u) > 1f + padU || MathF.Abs(v) > 1f + padV) continue;
+                var hitFound = false;
+                distance = 0f;
+                u = 0f;
+                v = 0f;
+                padWorld = 0f;
+                padU = 0f;
+                padV = 0f;
+
+                for (var ri = 0; ri < 2; ri++)
+                {
+                    var tc = ri == 0 ? t0 : t1;
+                    if (tc <= 0f) continue;
+
+                    var hx = roX + rdX * tc;
+                    var hy = roY + rdY * tc;
+                    var hz = roZ + rdZ * tc;
+                    var theta = MathF.Atan2(hx, sgn * (cz - hz));
+                    var cu = theta / halfPhi;
+                    var cv = hy / halfY;
+                    var cpw = tc * PadTangent;
+                    var cpu = cpw / halfX;
+                    var cpv = cpw / halfY;
+
+                    if (MathF.Abs(cu) <= 1f + cpu && MathF.Abs(cv) <= 1f + cpv)
+                    {
+                        distance = tc;
+                        u = cu;
+                        v = cv;
+                        padWorld = cpw;
+                        padU = cpu;
+                        padV = cpv;
+                        hitFound = true;
+                        break;
+                    }
+                }
+
+                if (!hitFound) continue;
+            }
+            else
+            {
+                var denominator = Vector3.Dot(forward, normal);
+                if (MathF.Abs(denominator) < EdgeOnEpsilon) continue;
+
+                distance = Vector3.Dot(s.Position - cam.Position, normal) / denominator;
+                if (distance <= 0f) continue;
+
+                var hit = cam.Position + forward * distance;
+                var offset = hit - s.Position;
+
+                u = Vector3.Dot(offset, axisX) / (halfX * halfX);
+                v = Vector3.Dot(offset, axisY) / (halfY * halfY);
+
+                padWorld = distance * PadTangent;
+                padU = padWorld / halfX;
+                padV = padWorld / halfY;
+
+                if (MathF.Abs(u) > 1f + padU || MathF.Abs(v) > 1f + padV) continue;
+            }
 
             if (MathF.Abs(u) <= 1f && MathF.Abs(v) <= 1f)
             {

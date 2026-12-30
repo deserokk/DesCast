@@ -24,6 +24,7 @@ public sealed unsafe class GameView : IDisposable
 
     private ID3D11Texture2D? sceneColorCopy;
     private ID3D11ShaderResourceView? sceneColorSrv;
+    private ID3D11RenderTargetView? sceneColorRtv;
     private uint sceneColorWidth, sceneColorHeight;
     private Format sceneColorFormat = Format.Unknown;
 
@@ -31,8 +32,10 @@ public sealed unsafe class GameView : IDisposable
     public ID3D11DeviceContext? Context => context;
     public ID3D11ShaderResourceView? DepthSrv => depthSrv;
     public ID3D11ShaderResourceView? SceneColorSrv => sceneColorSrv;
+    public ID3D11RenderTargetView? SceneColorRtv => sceneColorRtv;
     public uint SceneColorWidth => sceneColorWidth;
     public uint SceneColorHeight => sceneColorHeight;
+    public string SceneColorStatus { get; private set; } = "none";
 
     public float RenderWidth { get; private set; }
     public float RenderHeight { get; private set; }
@@ -160,71 +163,148 @@ public sealed unsafe class GameView : IDisposable
 
     private readonly ID3D11RenderTargetView[] colorCaptureRtvs = new ID3D11RenderTargetView[1];
 
+    private void ReleaseSceneColor()
+    {
+        sceneColorRtv?.Dispose();
+        sceneColorSrv?.Dispose();
+        sceneColorCopy?.Dispose();
+        sceneColorRtv = null;
+        sceneColorSrv = null;
+        sceneColorCopy = null;
+        sceneColorWidth = 0;
+        sceneColorHeight = 0;
+        sceneColorFormat = Format.Unknown;
+    }
+
     public void CaptureSceneColor(ID3D11RenderTargetView? rtvOverride = null)
     {
         if (!Ready) return;
         colorCaptureRtvs[0] = null!;
         ID3D11DepthStencilView? dsv = null;
+        ID3D11Texture2D? src = null;
         try
         {
-            var rtv = rtvOverride;
-            if (rtv == null)
+            var via = "none";
+            if (rtvOverride != null)
+            {
+                using var res = rtvOverride.Resource;
+                src = res?.QueryInterfaceOrNull<ID3D11Texture2D>();
+                if (src != null) via = "rtv";
+            }
+
+            if (src == null)
+            {
+                try
+                {
+                    var dev = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Device.Instance();
+                    if (dev != null && dev->SwapChain != null
+                        && dev->SwapChain->BackBuffer != null
+                        && dev->SwapChain->BackBuffer->D3D11Texture2D != null)
+                    {
+                        var bbPtr = (nint)dev->SwapChain->BackBuffer->D3D11Texture2D;
+                        Marshal.AddRef(bbPtr);
+                        src = new ID3D11Texture2D(bbPtr);
+                        via = "scBb";
+                    }
+                }
+                catch { }
+            }
+
+            if (src == null)
+            {
+                try
+                {
+                    var rtm = RenderTargetManager.Instance();
+                    if (rtm != null && rtm->SwapChainBackBuffer != null
+                        && rtm->SwapChainBackBuffer->D3D11Texture2D != null)
+                    {
+                        var bbPtr = (nint)rtm->SwapChainBackBuffer->D3D11Texture2D;
+                        Marshal.AddRef(bbPtr);
+                        src = new ID3D11Texture2D(bbPtr);
+                        via = "swapBb";
+                    }
+                }
+                catch { }
+            }
+
+            if (src == null)
             {
                 context!.OMGetRenderTargets(1u, colorCaptureRtvs, out dsv);
-                rtv = colorCaptureRtvs[0];
+                var rtv = colorCaptureRtvs[0];
+                if (rtv != null)
+                {
+                    using var res = rtv.Resource;
+                    src = res?.QueryInterfaceOrNull<ID3D11Texture2D>();
+                    if (src != null) via = "omRtv";
+                }
             }
-            if (rtv == null) return;
 
-            using var res = rtv.Resource;
-            if (res == null) return;
-            using var src = res.QueryInterfaceOrNull<ID3D11Texture2D>();
-            if (src == null) return;
-
-            var desc = src.Description;
-            if (desc.SampleDescription.Count > 1 || desc.Width == 0 || desc.Height == 0)
+            if (src == null)
             {
-                sceneColorSrv?.Dispose();
-                sceneColorCopy?.Dispose();
-                sceneColorSrv = null;
-                sceneColorCopy = null;
+                SceneColorStatus = "no-src";
                 return;
             }
+
+            var desc = src.Description;
+            if (desc.Width == 0 || desc.Height == 0)
+            {
+                SceneColorStatus = "no-src";
+                return;
+            }
+
+            var srvFormat = desc.Format switch
+            {
+                Format.R8G8B8A8_Typeless => Format.R8G8B8A8_UNorm,
+                Format.B8G8R8A8_Typeless => Format.B8G8R8A8_UNorm,
+                Format.B8G8R8X8_Typeless => Format.B8G8R8X8_UNorm,
+                Format.R10G10B10A2_Typeless => Format.R10G10B10A2_UNorm,
+                Format.R16G16B16A16_Typeless => Format.R16G16B16A16_Float,
+                _ => desc.Format,
+            };
 
             if (sceneColorCopy == null
                 || sceneColorWidth != desc.Width
                 || sceneColorHeight != desc.Height
-                || sceneColorFormat != desc.Format)
+                || sceneColorFormat != srvFormat)
             {
-                sceneColorSrv?.Dispose();
-                sceneColorCopy?.Dispose();
-                sceneColorSrv = null;
-                sceneColorCopy = null;
+                ReleaseSceneColor();
 
                 sceneColorWidth = desc.Width;
                 sceneColorHeight = desc.Height;
-                sceneColorFormat = desc.Format;
+                sceneColorFormat = srvFormat;
 
-                sceneColorCopy = device!.CreateTexture2D(new Texture2DDescription
+                var hasRtvBind = true;
+                try
                 {
-                    Width = desc.Width,
-                    Height = desc.Height,
-                    MipLevels = 1u,
-                    ArraySize = 1u,
-                    Format = desc.Format,
-                    SampleDescription = new SampleDescription(1, 0),
-                    Usage = ResourceUsage.Default,
-                    BindFlags = BindFlags.ShaderResource,
-                    CPUAccessFlags = CpuAccessFlags.None,
-                });
-
-                var srvFormat = desc.Format switch
+                    sceneColorCopy = device!.CreateTexture2D(new Texture2DDescription
+                    {
+                        Width = desc.Width,
+                        Height = desc.Height,
+                        MipLevels = 1u,
+                        ArraySize = 1u,
+                        Format = srvFormat,
+                        SampleDescription = new SampleDescription(1, 0),
+                        Usage = ResourceUsage.Default,
+                        BindFlags = BindFlags.ShaderResource | BindFlags.RenderTarget,
+                        CPUAccessFlags = CpuAccessFlags.None,
+                    });
+                }
+                catch
                 {
-                    Format.R8G8B8A8_Typeless => Format.R8G8B8A8_UNorm,
-                    Format.B8G8R8A8_Typeless => Format.B8G8R8A8_UNorm,
-                    Format.R10G10B10A2_Typeless => Format.R10G10B10A2_UNorm,
-                    Format.R16G16B16A16_Typeless => Format.R16G16B16A16_Float,
-                    _ => desc.Format,
-                };
+                    hasRtvBind = false;
+                    sceneColorCopy = device!.CreateTexture2D(new Texture2DDescription
+                    {
+                        Width = desc.Width,
+                        Height = desc.Height,
+                        MipLevels = 1u,
+                        ArraySize = 1u,
+                        Format = srvFormat,
+                        SampleDescription = new SampleDescription(1, 0),
+                        Usage = ResourceUsage.Default,
+                        BindFlags = BindFlags.ShaderResource,
+                        CPUAccessFlags = CpuAccessFlags.None,
+                    });
+                }
 
                 sceneColorSrv = device.CreateShaderResourceView(sceneColorCopy, new ShaderResourceViewDescription
                 {
@@ -232,15 +312,40 @@ public sealed unsafe class GameView : IDisposable
                     ViewDimension = ShaderResourceViewDimension.Texture2D,
                     Texture2D = new Texture2DShaderResourceView { MipLevels = 1u, MostDetailedMip = 0u },
                 });
+
+                if (hasRtvBind)
+                {
+                    try
+                    {
+                        sceneColorRtv = device.CreateRenderTargetView(sceneColorCopy, new RenderTargetViewDescription
+                        {
+                            Format = srvFormat,
+                            ViewDimension = RenderTargetViewDimension.Texture2D,
+                            Texture2D = new Texture2DRenderTargetView { MipSlice = 0u },
+                        });
+                    }
+                    catch
+                    {
+                        sceneColorRtv?.Dispose();
+                        sceneColorRtv = null;
+                    }
+                }
             }
 
-            context!.CopyResource(sceneColorCopy!, src);
+            if (desc.SampleDescription.Count > 1)
+                context!.ResolveSubresource(sceneColorCopy!, 0u, src, 0u, srvFormat);
+            else
+                context!.CopySubresourceRegion(sceneColorCopy!, 0u, 0u, 0u, 0u, src, 0u);
+
+            SceneColorStatus = $"ok {desc.Width}x{desc.Height} {srvFormat} ({via})";
         }
-        catch
+        catch (Exception ex)
         {
+            SceneColorStatus = $"err:{ex.GetType().Name}:{ex.Message}";
         }
         finally
         {
+            src?.Dispose();
             colorCaptureRtvs[0]?.Dispose();
             colorCaptureRtvs[0] = null!;
             dsv?.Dispose();
@@ -470,14 +575,11 @@ public sealed unsafe class GameView : IDisposable
 
     public void Dispose()
     {
-        sceneColorSrv?.Dispose();
-        sceneColorCopy?.Dispose();
+        ReleaseSceneColor();
         depthSrv?.Dispose();
         depthCopy?.Dispose();
 
         context?.Dispose();
-        sceneColorSrv = null;
-        sceneColorCopy = null;
         depthSrv = null;
         depthCopy = null;
         context = null;

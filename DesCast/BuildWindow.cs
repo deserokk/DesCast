@@ -1292,6 +1292,17 @@ public sealed class BuildWindow : Window
             }
             EndTwoCol();
 
+            var glCurve = s.CurveDegrees;
+            var glCurveFmt = MathF.Abs(glCurve) < 0.5f ? "Flat" : (glCurve > 0f ? "+%.0f deg" : "%.0f deg");
+            ImGui.SetNextItemWidth(controlW);
+            if (Chrome.SliderFloat("Curve##gl_curve", ref glCurve, -180f, 180f, glCurveFmt))
+            {
+                s.CurveDegrees = MathF.Abs(glCurve) < 0.5f ? 0f : Math.Clamp(glCurve, -180f, 180f);
+                dirty = true;
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Bend horizontally into a cylinder (-180 to +180 deg). Positive curves edges toward the viewer (curved TV or wrap-around window backdrop); negative curves away.");
+
             Chrome.EndCard();
         }
         else if (s.Kind == ScreenPlacement.EmitterKind.Dampener)
@@ -2882,6 +2893,21 @@ public sealed class BuildWindow : Window
                             dirty = true;
                         }
                     }
+                }
+
+                if (s.Kind == ScreenPlacement.EmitterKind.Video
+                    || (s.Kind == ScreenPlacement.EmitterKind.Info && (s.Thickness <= 0.0005f || s.EdgeStyle == ScreenPlacement.ThicknessStyle.Box)))
+                {
+                    var appCurve = s.CurveDegrees;
+                    var appCurveFmt = MathF.Abs(appCurve) < 0.5f ? "Flat" : (appCurve > 0f ? "+%.0f deg" : "%.0f deg");
+                    ImGui.SetNextItemWidth(controlW);
+                    if (Chrome.SliderFloat("Curve##app_curve", ref appCurve, -180f, 180f, appCurveFmt))
+                    {
+                        s.CurveDegrees = MathF.Abs(appCurve) < 0.5f ? 0f : Math.Clamp(appCurve, -180f, 180f);
+                        dirty = true;
+                    }
+                    if (ImGui.IsItemHovered())
+                        ImGui.SetTooltip("Bend horizontally into a cylinder (-180 to +180 deg). Positive curves edges toward the viewer (curved TV or wrap-around window backdrop); negative curves away.");
                 }
 
                 var tint = s.Tint;

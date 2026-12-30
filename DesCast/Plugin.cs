@@ -565,7 +565,7 @@ public sealed class Plugin : IDalamudPlugin
             || args.Trim().Equals("preui reset", StringComparison.OrdinalIgnoreCase))
         {
             var reset = args.Trim().EndsWith("reset", StringComparison.OrdinalIgnoreCase);
-            var stats = preUi.FormatStats(reset);
+            var stats = preUi.FormatStats(reset) + $" | sceneColor={Game.SceneColorStatus}";
             Log.Information("[pre-ui] " + stats);
             Chat.Print("DesCast: " + stats);
             return;
@@ -2500,7 +2500,8 @@ public sealed class Plugin : IDalamudPlugin
                         Math.Clamp(s.GlassReflect, 0f, 1.5f),
                         Math.Clamp(s.GlassRain, 0f, 1f)),
                     GlassRainSpeed: Math.Clamp(s.GlassRainSpeed, 0.1f, 3.0f),
-                    GlassRainSill: Math.Clamp(s.GlassRainSill, 0f, 0.5f)));
+                    GlassRainSill: Math.Clamp(s.GlassRainSill, 0f, 0.5f),
+                    CurveDegrees: Math.Clamp(s.CurveDegrees, -180f, 180f)));
                 anyReceiveLightingThisFrame = true;
                 continue;
             }
@@ -2572,7 +2573,8 @@ public sealed class Plugin : IDalamudPlugin
                     0, offUv, 0f, (int)ScreenPlacement.Transition.Cut,
                     PowerAnim: offPowerAnim,
                     ReceiveLighting: receiveLight,
-                    OffGlassSheen: offGlassSheen));
+                    OffGlassSheen: offGlassSheen,
+                    CurveDegrees: Math.Clamp(s.CurveDegrees, -180f, 180f)));
                 continue;
             }
 
@@ -2627,7 +2629,8 @@ public sealed class Plugin : IDalamudPlugin
                     BlackBacking: false,
                     UvOffset: dvdOffset,
                     Screensaver: true,
-                    PowerAnim: onPowerAnim));
+                    PowerAnim: onPowerAnim,
+                    CurveDegrees: Math.Clamp(s.CurveDegrees, -180f, 180f)));
                 continue;
             }
 
@@ -2684,7 +2687,8 @@ public sealed class Plugin : IDalamudPlugin
                         VolumeControl.OsdFor(s, blankAspect),
                         BlackBacking: false,
                         LoadBar: new Vector4(loadProgress, 1f, loadTime, blankAspect),
-                        PowerAnim: onPowerAnim));
+                        PowerAnim: onPowerAnim,
+                        CurveDegrees: Math.Clamp(s.CurveDegrees, -180f, 180f)));
                     continue;
                 }
             }
@@ -2783,7 +2787,12 @@ public sealed class Plugin : IDalamudPlugin
                     Math.Clamp(s.MountHeight, 0.15f, 1.15f),
                     Math.Clamp(s.MountAngle, -90f, 90f) * (MathF.PI / 180f),
                     Math.Clamp(s.MountRungs, 0, 6)),
-                MountStandoff: Math.Clamp(s.MountStandoff, 0f, 0.30f)));
+                MountStandoff: Math.Clamp(s.MountStandoff, 0f, 0.30f),
+                CurveDegrees: (s.Kind == ScreenPlacement.EmitterKind.Info
+                    && s.Thickness > 0.0005f
+                    && s.EdgeStyle != ScreenPlacement.ThicknessStyle.Box)
+                    ? 0f
+                    : Math.Clamp(s.CurveDegrees, -180f, 180f)));
         }
 
         PublishLightRequests(location.Id, drawScreensScratch);

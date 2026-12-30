@@ -85,6 +85,9 @@ public sealed class ManifestScreen
     [JsonProperty("glassRainSill", NullValueHandling = NullValueHandling.Ignore)]
     public float? GlassRainSill { get; set; }
 
+    [JsonProperty("curve", NullValueHandling = NullValueHandling.Ignore)]
+    public float? Curve { get; set; }
+
     [JsonProperty("tint")] public float[]? Tint { get; set; }
 
     [JsonProperty("fitting")] public string Fitting { get; set; } = "letterbox";
@@ -319,6 +322,7 @@ public sealed class ManifestScreen
             GlassRain = GlassRain is { } grn ? Math.Clamp(grn, 0f, 1f) : 0f,
             GlassRainSpeed = GlassRainSpeed is { } grs ? Math.Clamp(grs, 0.1f, 3.0f) : 1.0f,
             GlassRainSill = GlassRainSill is { } grl ? Math.Clamp(grl, 0f, 0.5f) : 0f,
+            CurveDegrees = Curve is { } cv ? Math.Clamp(cv, -180f, 180f) : 0f,
             Tint = Tint is { Length: >= 3 } t ? new Vector3(t[0], t[1], t[2]) : Vector3.One,
             Fit = isLegacyVideoFit
                 ? ScreenPlacement.Fitting.Letterbox
@@ -412,6 +416,10 @@ public sealed class ManifestScreen
             GlassRain = s.Kind == ScreenPlacement.EmitterKind.GlassPane ? Math.Clamp(s.GlassRain, 0f, 1f) : null,
             GlassRainSpeed = s.Kind == ScreenPlacement.EmitterKind.GlassPane && s.GlassRain > 0.005f ? Math.Clamp(s.GlassRainSpeed, 0.1f, 3.0f) : null,
             GlassRainSill = s.Kind == ScreenPlacement.EmitterKind.GlassPane && s.GlassRain > 0.005f && s.GlassRainSill > 0.0005f ? Math.Clamp(s.GlassRainSill, 0f, 0.5f) : null,
+            Curve = s.Kind is ScreenPlacement.EmitterKind.Video or ScreenPlacement.EmitterKind.Info or ScreenPlacement.EmitterKind.GlassPane
+                && MathF.Abs(s.CurveDegrees) > 0.05f
+                ? Math.Clamp(s.CurveDegrees, -180f, 180f)
+                : null,
             Tint = s.Tint == Vector3.One ? null : new[] { s.Tint.X, s.Tint.Y, s.Tint.Z },
             Fitting = s.Fit.ToString().ToLowerInvariant(),
             Dwell = s.DwellSeconds,
