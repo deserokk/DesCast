@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
@@ -687,6 +688,260 @@ internal static class Chrome
         }
 
         return clicked;
+    }
+
+    private static uint editingSliderId;
+    private static string editingSliderBuf = string.Empty;
+    private static bool editingSliderFocus;
+    private static uint pressedSliderId;
+    private static float pressedSliderStartVal;
+    private static Vector2 pressedSliderMouse;
+    private static bool pressedSliderDragged;
+
+    public static bool LastSliderStepped { get; private set; }
+
+    private static int PrecisionFromFormat(string? format)
+    {
+        if (string.IsNullOrEmpty(format)) return 3;
+        var pct = format.IndexOf('%');
+        while (pct >= 0 && pct + 1 < format.Length)
+        {
+            if (format[pct + 1] == '%') { pct = format.IndexOf('%', pct + 2); continue; }
+            var dot = format.IndexOf('.', pct + 1);
+            var fIdx = format.IndexOfAny(new[] { 'f', 'F', 'g', 'G' }, pct + 1);
+            if (dot > pct && (fIdx < 0 || dot < fIdx) && dot + 1 < format.Length && char.IsDigit(format[dot + 1]))
+                return Math.Clamp(format[dot + 1] - '0', 0, 4);
+            break;
+        }
+        return 3;
+    }
+
+    private static float StepFromDecimals(int decimals) => decimals switch
+    {
+        0 => 1f,
+        1 => 0.1f,
+        2 => 0.01f,
+        3 => 0.001f,
+        _ => 0.0001f,
+    };
+
+    public static bool SliderFloat(
+        string label, ref float v, float vMin, float vMax,
+        string format = "%.3f", ImGuiSliderFlags flags = ImGuiSliderFlags.None)
+    {
+        LastSliderStepped = false;
+        var id = ImGui.GetID(label);
+        var decimals = PrecisionFromFormat(format);
+
+        if (editingSliderId == id)
+        {
+            if (editingSliderFocus)
+            {
+                ImGui.SetKeyboardFocusHere();
+                editingSliderFocus = false;
+            }
+
+            var enter = ImGui.InputText(
+                label, ref editingSliderBuf, 32,
+                ImGuiInputTextFlags.CharsDecimal | ImGuiInputTextFlags.AutoSelectAll | ImGuiInputTextFlags.EnterReturnsTrue);
+            var deactEdit = ImGui.IsItemDeactivatedAfterEdit();
+            var deact = ImGui.IsItemDeactivated();
+
+            if (enter || deactEdit)
+            {
+                editingSliderId = 0;
+                var text = editingSliderBuf.Trim();
+                if (float.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed)
+                    || float.TryParse(text, NumberStyles.Float, CultureInfo.CurrentCulture, out parsed))
+                {
+                    var clamped = Math.Clamp(parsed, vMin, vMax);
+                    if (MathF.Abs(clamped - v) > 1e-6f)
+                    {
+                        v = clamped;
+                        LastSliderStepped = true;
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            if (deact)
+                editingSliderId = 0;
+
+            return false;
+        }
+
+        var preVal = v;
+        var changed = ImGui.SliderFloat(label, ref v, vMin, vMax, format, flags);
+        var hovered = ImGui.IsItemHovered();
+        var active = ImGui.IsItemActive();
+        var io = ImGui.GetIO();
+
+        if (ImGui.IsItemActivated() && !io.KeyCtrl && ImGui.IsMouseDown(ImGuiMouseButton.Left))
+        {
+            pressedSliderId = id;
+            pressedSliderStartVal = preVal;
+            pressedSliderMouse = io.MousePos;
+            pressedSliderDragged = false;
+        }
+
+        if (pressedSliderId == id)
+        {
+            if (active)
+            {
+                if (!pressedSliderDragged && Vector2.DistanceSquared(io.MousePos, pressedSliderMouse) >= 9f)
+                    pressedSliderDragged = true;
+
+                if (!pressedSliderDragged)
+                {
+                    v = pressedSliderStartVal;
+                    changed = false;
+                }
+            }
+            else
+            {
+                var wasClick = !pressedSliderDragged;
+                var startVal = pressedSliderStartVal;
+                pressedSliderId = 0;
+                if (wasClick)
+                {
+                    v = startVal;
+                    changed = false;
+                    editingSliderId = id;
+                    editingSliderBuf = startVal.ToString("F" + decimals, CultureInfo.InvariantCulture);
+                    editingSliderFocus = true;
+                }
+            }
+        }
+
+        if (hovered && !active && editingSliderId == 0 && !io.WantTextInput)
+        {
+            ImGui.SetNextFrameWantCaptureKeyboard(true);
+            var delta = (ImGui.IsKeyPressed(ImGuiKey.RightArrow) ? 1 : 0)
+                      - (ImGui.IsKeyPressed(ImGuiKey.LeftArrow) ? 1 : 0);
+            if (delta != 0)
+            {
+                var step = StepFromDecimals(decimals) * (io.KeyShift ? 10f : 1f);
+                var next = Math.Clamp(MathF.Round((v + delta * step) / step) * step, vMin, vMax);
+                if (MathF.Abs(next - v) > 1e-6f)
+                {
+                    v = next;
+                    LastSliderStepped = true;
+                    changed = true;
+                }
+            }
+        }
+
+        return changed;
+    }
+
+    public static bool SliderInt(
+        string label, ref int v, int vMin, int vMax,
+        string format = "%d", ImGuiSliderFlags flags = ImGuiSliderFlags.None)
+    {
+        LastSliderStepped = false;
+        var id = ImGui.GetID(label);
+
+        if (editingSliderId == id)
+        {
+            if (editingSliderFocus)
+            {
+                ImGui.SetKeyboardFocusHere();
+                editingSliderFocus = false;
+            }
+
+            var enter = ImGui.InputText(
+                label, ref editingSliderBuf, 24,
+                ImGuiInputTextFlags.CharsDecimal | ImGuiInputTextFlags.AutoSelectAll | ImGuiInputTextFlags.EnterReturnsTrue);
+            var deactEdit = ImGui.IsItemDeactivatedAfterEdit();
+            var deact = ImGui.IsItemDeactivated();
+
+            if (enter || deactEdit)
+            {
+                editingSliderId = 0;
+                var text = editingSliderBuf.Trim();
+                if (int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed)
+                    || int.TryParse(text, NumberStyles.Integer, CultureInfo.CurrentCulture, out parsed))
+                {
+                    var clamped = Math.Clamp(parsed, vMin, vMax);
+                    if (clamped != v)
+                    {
+                        v = clamped;
+                        LastSliderStepped = true;
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            if (deact)
+                editingSliderId = 0;
+
+            return false;
+        }
+
+        var preVal = v;
+        var changed = ImGui.SliderInt(label, ref v, vMin, vMax, format, flags);
+        var hovered = ImGui.IsItemHovered();
+        var active = ImGui.IsItemActive();
+        var io = ImGui.GetIO();
+
+        if (ImGui.IsItemActivated() && !io.KeyCtrl && ImGui.IsMouseDown(ImGuiMouseButton.Left))
+        {
+            pressedSliderId = id;
+            pressedSliderStartVal = preVal;
+            pressedSliderMouse = io.MousePos;
+            pressedSliderDragged = false;
+        }
+
+        if (pressedSliderId == id)
+        {
+            if (active)
+            {
+                if (!pressedSliderDragged && Vector2.DistanceSquared(io.MousePos, pressedSliderMouse) >= 9f)
+                    pressedSliderDragged = true;
+
+                if (!pressedSliderDragged)
+                {
+                    v = (int)MathF.Round(pressedSliderStartVal);
+                    changed = false;
+                }
+            }
+            else
+            {
+                var wasClick = !pressedSliderDragged;
+                var startVal = (int)MathF.Round(pressedSliderStartVal);
+                pressedSliderId = 0;
+                if (wasClick)
+                {
+                    v = startVal;
+                    changed = false;
+                    editingSliderId = id;
+                    editingSliderBuf = startVal.ToString(CultureInfo.InvariantCulture);
+                    editingSliderFocus = true;
+                }
+            }
+        }
+
+        if (hovered && !active && editingSliderId == 0 && !io.WantTextInput)
+        {
+            ImGui.SetNextFrameWantCaptureKeyboard(true);
+            var delta = (ImGui.IsKeyPressed(ImGuiKey.RightArrow) ? 1 : 0)
+                      - (ImGui.IsKeyPressed(ImGuiKey.LeftArrow) ? 1 : 0);
+            if (delta != 0)
+            {
+                var step = io.KeyShift ? 5 : 1;
+                var next = Math.Clamp(v + delta * step, vMin, vMax);
+                if (next != v)
+                {
+                    v = next;
+                    LastSliderStepped = true;
+                    changed = true;
+                }
+            }
+        }
+
+        return changed;
     }
 
 }

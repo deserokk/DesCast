@@ -67,6 +67,8 @@ public sealed class ScreenRenderer : IDisposable
         public Vector4 Change;
         public Vector4 Osd;
         public Vector4 LoadBar;
+        public Vector4 MountBounds;
+        public Vector4 MountParams;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -136,6 +138,8 @@ cbuffer Params : register(b0)
     float4 Change;
     float4 Osd;
     float4 LoadBar;
+    float4 MountBounds;
+    float4 MountParams;
     float4 UiRects[64];
 };
 
@@ -270,6 +274,424 @@ VSOut VSMain(uint id : SV_VertexID)
     return o;
 }
 
+bool EvalTubeRange(float4 tex, bool neonTubes, bool hasMount, out float zBack, out float zFront)
+{
+    float solidThresh = neonTubes ? 0.86 : 0.50;
+    if (tex.a < solidThresh)
+    {
+        zBack = 0.0;
+        zFront = 0.0;
+        return false;
+    }
+
+    if (neonTubes)
+    {
+        float round = smoothstep(0.86, 0.98, tex.a);
+        float halfTube = lerp(0.16, 0.24, round);
+        zBack = 0.76 - halfTube;
+        zFront = 0.76 + halfTube;
+        return true;
+    }
+
+    zBack = hasMount ? 0.46 : 0.0;
+    zFront = 1.0;
+    return true;
+}
+
+float4 SamplePanelTex(float2 pu, out bool outside)
+{
+    float2 uv = (float2(pu.x * 0.5 + 0.5, 0.5 - pu.y * 0.5) - 0.5) * Uv.xy + 0.5;
+    outside = (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0);
+    if (outside) return float4(0.0, 0.0, 0.0, 0.0);
+    return Content.SampleLevel(LinearClamp, uv, 0);
+}
+
+float3 GradePanelRgb(float3 rgb, float3 hitPos, float3 hitN, float2 screenUv)
+{
+    rgb *= Flags2.y;
+    rgb *= Tint.rgb;
+    rgb = (rgb - 0.5) * Grade.x + 0.5;
+    float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    rgb = lerp(luma.xxx, rgb, Grade.y);
+    rgb = saturate(rgb);
+    if (Tint.w > 0.5)
+        rgb = saturate(rgb * EvaluateDynamicLighting(hitPos, hitN, screenUv));
+    return rgb;
+}
+
+void IntersectCylZ(float3 ro, float3 rd, float cx, float cy, float r, float z0, float z1, inout float bestT, inout float3 bestN)
+{
+    float ox = ro.x - cx;
+    float oy = ro.y - cy;
+    float a = rd.x * rd.x + rd.y * rd.y;
+    if (a > 1e-7)
+    {
+        float b = ox * rd.x + oy * rd.y;
+        float cc = ox * ox + oy * oy - r * r;
+        float disc = b * b - a * cc;
+        if (disc >= 0.0)
+        {
+            float sd = sqrt(disc);
+            float tHit = (-b - sd) / a;
+            if (tHit <= 0.0) tHit = (-b + sd) / a;
+            if (tHit > 0.0 && tHit < bestT)
+            {
+                float hz = ro.z + rd.z * tHit;
+                if (hz >= z0 && hz <= z1)
+                {
+                    bestT = tHit;
+                    float3 hn = float3((ox + rd.x * tHit) / r, (oy + rd.y * tHit) / r, 0.0);
+                    bestN = normalize(hn);
+                }
+            }
+        }
+    }
+
+    if (abs(rd.z) > 1e-6)
+    {
+        float tCap = (z1 - ro.z) / rd.z;
+        if (tCap > 0.0 && tCap < bestT)
+        {
+            float dx = ox + rd.x * tCap;
+            float dy = oy + rd.y * tCap;
+            if (dx * dx + dy * dy <= r * r)
+            {
+                bestT = tCap;
+                bestN = float3(0.0, 0.0, 1.0);
+            }
+        }
+        float tBack = (z0 - ro.z) / rd.z;
+        if (tBack > 0.0 && tBack < bestT)
+        {
+            float dx = ox + rd.x * tBack;
+            float dy = oy + rd.y * tBack;
+            if (dx * dx + dy * dy <= r * r)
+            {
+                bestT = tBack;
+                bestN = float3(0.0, 0.0, -1.0);
+            }
+        }
+    }
+}
+
+void IntersectCylX(float3 ro, float3 rd, float x0, float x1, float cy, float cz, float r, inout float bestT, inout float3 bestN)
+{
+    float oy = ro.y - cy;
+    float oz = ro.z - cz;
+    float a = rd.y * rd.y + rd.z * rd.z;
+    if (a > 1e-7)
+    {
+        float b = oy * rd.y + oz * rd.z;
+        float cc = oy * oy + oz * oz - r * r;
+        float disc = b * b - a * cc;
+        if (disc >= 0.0)
+        {
+            float sd = sqrt(disc);
+            float tHit = (-b - sd) / a;
+            if (tHit <= 0.0) tHit = (-b + sd) / a;
+            if (tHit > 0.0 && tHit < bestT)
+            {
+                float hx = ro.x + rd.x * tHit;
+                if (hx >= x0 && hx <= x1)
+                {
+                    bestT = tHit;
+                    float3 hn = float3(0.0, (oy + rd.y * tHit) / r, (oz + rd.z * tHit) / r);
+                    bestN = normalize(hn);
+                }
+            }
+        }
+    }
+
+    if (abs(rd.x) > 1e-6)
+    {
+        float tL = (x0 - ro.x) / rd.x;
+        if (tL > 0.0 && tL < bestT)
+        {
+            float dy = oy + rd.y * tL;
+            float dz = oz + rd.z * tL;
+            if (dy * dy + dz * dz <= r * r)
+            {
+                bestT = tL;
+                bestN = float3(-1.0, 0.0, 0.0);
+            }
+        }
+        float tR = (x1 - ro.x) / rd.x;
+        if (tR > 0.0 && tR < bestT)
+        {
+            float dy = oy + rd.y * tR;
+            float dz = oz + rd.z * tR;
+            if (dy * dy + dz * dz <= r * r)
+            {
+                bestT = tR;
+                bestN = float3(1.0, 0.0, 0.0);
+            }
+        }
+    }
+}
+
+void IntersectCylY(float3 ro, float3 rd, float cx, float y0, float y1, float cz, float r, inout float bestT, inout float3 bestN)
+{
+    float ox = ro.x - cx;
+    float oz = ro.z - cz;
+    float a = rd.x * rd.x + rd.z * rd.z;
+    if (a > 1e-7)
+    {
+        float b = ox * rd.x + oz * rd.z;
+        float cc = ox * ox + oz * oz - r * r;
+        float disc = b * b - a * cc;
+        if (disc >= 0.0)
+        {
+            float sd = sqrt(disc);
+            float tHit = (-b - sd) / a;
+            if (tHit <= 0.0) tHit = (-b + sd) / a;
+            if (tHit > 0.0 && tHit < bestT)
+            {
+                float hy = ro.y + rd.y * tHit;
+                if (hy >= y0 && hy <= y1)
+                {
+                    bestT = tHit;
+                    float3 hn = float3((ox + rd.x * tHit) / r, 0.0, (oz + rd.z * tHit) / r);
+                    bestN = normalize(hn);
+                }
+            }
+        }
+    }
+
+    if (abs(rd.y) > 1e-6)
+    {
+        float tB = (y0 - ro.y) / rd.y;
+        if (tB > 0.0 && tB < bestT)
+        {
+            float dx = ox + rd.x * tB;
+            float dz = oz + rd.z * tB;
+            if (dx * dx + dz * dz <= r * r)
+            {
+                bestT = tB;
+                bestN = float3(0.0, -1.0, 0.0);
+            }
+        }
+        float tT = (y1 - ro.y) / rd.y;
+        if (tT > 0.0 && tT < bestT)
+        {
+            float dx = ox + rd.x * tT;
+            float dz = oz + rd.z * tT;
+            if (dx * dx + dz * dz <= r * r)
+            {
+                bestT = tT;
+                bestN = float3(0.0, 1.0, 0.0);
+            }
+        }
+    }
+}
+
+bool IntersectBoxLocal(float3 ro, float3 rd, float3 bMin, float3 bMax, out float tEnter, out float tExit, out float3 enterN)
+{
+    tEnter = -1e30;
+    tExit = 1e30;
+    enterN = float3(0.0, 0.0, 1.0);
+    float3 bCenter = (bMin + bMax) * 0.5;
+    float3 bHalf = (bMax - bMin) * 0.5;
+
+    [unroll] for (int k = 0; k < 3; k++)
+    {
+        float e = (k == 0 ? bCenter.x : (k == 1 ? bCenter.y : bCenter.z))
+                - (k == 0 ? ro.x      : (k == 1 ? ro.y      : ro.z));
+        float f = (k == 0 ? rd.x      : (k == 1 ? rd.y      : rd.z));
+        float h = (k == 0 ? bHalf.x   : (k == 1 ? bHalf.y   : bHalf.z));
+
+        if (abs(f) > 1e-6)
+        {
+            float t1 = (e - h) / f;
+            float t2 = (e + h) / f;
+            float sgn = -1.0;
+            if (t1 > t2) { float sw = t1; t1 = t2; t2 = sw; sgn = 1.0; }
+            if (t1 > tEnter)
+            {
+                tEnter = t1;
+                enterN = (k == 0) ? float3(sgn, 0.0, 0.0)
+                       : (k == 1) ? float3(0.0, sgn, 0.0)
+                                  : float3(0.0, 0.0, sgn);
+            }
+            if (t2 < tExit) tExit = t2;
+            if (tEnter > tExit) return false;
+        }
+        else if (-e - h > 0.0 || -e + h < 0.0)
+        {
+            return false;
+        }
+    }
+
+    return tExit > 0.0;
+}
+
+bool EvaluateMount(
+    int mountMode,
+    float3 ro, float3 rd,
+    float lx, float ly, float baseHalfT, float slabHalfT,
+    float3 nx, float3 ny, float3 n,
+    float3 dir, float2 screenUv,
+    out float mT, out float4 mCol, out float3 mNorm)
+{
+    mT = 1e30;
+    mCol = float4(0.0, 0.0, 0.0, 0.0);
+    mNorm = n;
+
+    float baseThick = 2.0 * baseHalfT;
+    float tubeBackZ = slabHalfT - baseThick;
+    float wallZ = -slabHalfT;
+
+    float invUx = 1.0 / max(Uv.x, 1e-4);
+    float invUy = 1.0 / max(Uv.y, 1e-4);
+    float bMinX = clamp(((MountBounds.x - 0.5) * invUx) * 2.0, -1.0, 1.0);
+    float bMaxX = clamp(((MountBounds.z - 0.5) * invUx) * 2.0, -1.0, 1.0);
+    float bMinY = clamp(((0.5 - MountBounds.w) * invUy) * 2.0, -1.0, 1.0);
+    float bMaxY = clamp(((0.5 - MountBounds.y) * invUy) * 2.0, -1.0, 1.0);
+    if (bMaxX <= bMinX || bMaxY <= bMinY)
+    {
+        bMinX = -1.0; bMaxX = 1.0; bMinY = -1.0; bMaxY = 1.0;
+    }
+
+    float midX = (bMinX + bMaxX) * 0.5 * lx;
+    float midY = (bMinY + bMaxY) * 0.5 * ly;
+    float halfSpanX = max((bMaxX - bMinX) * 0.5 * lx, 0.04);
+    float halfSpanY = max((bMaxY - bMinY) * 0.5 * ly, 0.04);
+
+    float mountW = clamp(MountParams.x, 0.15, 1.15);
+    float mountH = clamp(MountParams.y, 0.15, 1.15);
+    float angleRad = clamp(MountParams.z, -1.5707963, 1.5707963);
+    int rungCount = clamp((int)round(MountParams.w), 0, 6);
+
+    if (mountMode == 1)
+    {
+        float boxHalfW = max(halfSpanX * mountW, 0.03);
+        float boxHalfH = max(halfSpanY * mountH, 0.03);
+        float cA = cos(angleRad);
+        float sA = sin(angleRad);
+        float railHalfLen = sqrt((boxHalfW * cA) * (boxHalfW * cA) + (boxHalfH * sA) * (boxHalfH * sA));
+        float rungHalfSpan = sqrt((boxHalfW * sA) * (boxHalfW * sA) + (boxHalfH * cA) * (boxHalfH * cA));
+        float railSpread = max(rungHalfSpan * 0.72, 0.025);
+
+        float extX = railHalfLen * abs(cA) + railSpread * abs(sA);
+        float extY = railHalfLen * abs(sA) + railSpread * abs(cA);
+        float availX = max(lx * 0.98 - abs(midX), 0.02);
+        float availY = max(ly * 0.98 - abs(midY), 0.02);
+        float fitScale = min(1.0, min(availX / max(extX, 1e-4), availY / max(extY, 1e-4)));
+        railHalfLen *= fitScale;
+        railSpread *= fitScale;
+
+        float2 dRo = ro.xy - float2(midX, midY);
+        float3 mRo = float3(dRo.x * cA + dRo.y * sA, -dRo.x * sA + dRo.y * cA, ro.z);
+        float3 mRd = float3(rd.x * cA + rd.y * sA, -rd.x * sA + rd.y * cA, rd.z);
+
+        float rz = tubeBackZ + baseThick * 0.34;
+        float rBar = clamp(min(baseHalfT * 0.28, max(min(halfSpanX, halfSpanY), 0.08) * 0.065), 0.004, 0.014);
+        float rPost = rBar * 0.82;
+        float rVert = rBar * 0.85;
+        float postX = railHalfLen * 0.68;
+
+        float bestT = 1e30;
+        float3 bestN = float3(0.0, 0.0, 1.0);
+        IntersectCylX(mRo, mRd, -railHalfLen, railHalfLen,  railSpread, rz, rBar, bestT, bestN);
+        IntersectCylX(mRo, mRd, -railHalfLen, railHalfLen, -railSpread, rz, rBar, bestT, bestN);
+        float rungSpan = railHalfLen * 0.72;
+        [loop] for (int ri = 0; ri < rungCount; ri++)
+        {
+            float rx = (rungCount == 1) ? 0.0 : lerp(-rungSpan, rungSpan, (float)ri / (float)(rungCount - 1));
+            IntersectCylY(mRo, mRd, rx, -railSpread, railSpread, rz, rVert, bestT, bestN);
+        }
+        IntersectCylZ(mRo, mRd, -postX,  railSpread, rPost, wallZ, rz, bestT, bestN);
+        IntersectCylZ(mRo, mRd,  postX,  railSpread, rPost, wallZ, rz, bestT, bestN);
+        IntersectCylZ(mRo, mRd, -postX, -railSpread, rPost, wallZ, rz, bestT, bestN);
+        IntersectCylZ(mRo, mRd,  postX, -railSpread, rPost, wallZ, rz, bestT, bestN);
+
+        if (bestT >= 1e29) return false;
+
+        mT = bestT;
+        float3 panelN = float3(bestN.x * cA - bestN.y * sA, bestN.x * sA + bestN.y * cA, bestN.z);
+        mNorm = normalize(nx * panelN.x + ny * panelN.y + n * panelN.z);
+        float3 mHit = CamPos.xyz + dir * mT;
+        float3 hitLocal = ro + rd * mT;
+        float3 lit = EvaluateDynamicLighting(mHit, mNorm, screenUv);
+        float3 specH = normalize(-dir + float3(0.15, 0.65, 0.15));
+        float spec = pow(saturate(dot(mNorm, specH)), 18.0) * 0.42;
+
+        bool outM;
+        float4 neonTex = SamplePanelTex(float2(hitLocal.x / max(lx, 1e-4), hitLocal.y / max(ly, 1e-4)), outM);
+        float3 bounce = (!outM ? neonTex.rgb * neonTex.a : 0.0.xxx) * (0.28 + 0.22 * saturate(dot(mNorm, n)));
+
+        float3 steel = float3(0.24, 0.26, 0.30) * lit + spec.xxx + bounce;
+        mCol = float4(saturate(steel), 1.0);
+        return true;
+    }
+
+    if (mountMode == 2)
+    {
+        float sheetHalfW = clamp(halfSpanX * mountW, 0.03, lx * 0.99);
+        float sheetHalfH = clamp(halfSpanY * mountH, 0.03, ly * 0.99);
+        float sz0 = tubeBackZ + baseThick * 0.16;
+        float sz1 = tubeBackZ + baseThick * 0.34;
+        float boltX = max(sheetHalfW - 0.035, sheetHalfW * 0.72);
+        float boltY = max(sheetHalfH - 0.035, sheetHalfH * 0.72);
+        float boltZ1 = tubeBackZ + baseThick * 0.42;
+        float rBolt = clamp(min(baseHalfT * 0.30, min(sheetHalfW, sheetHalfH) * 0.09), 0.005, 0.015);
+
+        float boltT = 1e30;
+        float3 boltN = float3(0.0, 0.0, 1.0);
+        IntersectCylZ(ro, rd, midX - boltX, midY + boltY, rBolt, wallZ, boltZ1, boltT, boltN);
+        IntersectCylZ(ro, rd, midX + boltX, midY + boltY, rBolt, wallZ, boltZ1, boltT, boltN);
+        IntersectCylZ(ro, rd, midX - boltX, midY - boltY, rBolt, wallZ, boltZ1, boltT, boltN);
+        IntersectCylZ(ro, rd, midX + boltX, midY - boltY, rBolt, wallZ, boltZ1, boltT, boltN);
+
+        float sEnter, sExit;
+        float3 sNorm;
+        bool hitSheet = IntersectBoxLocal(
+            ro, rd,
+            float3(midX - sheetHalfW, midY - sheetHalfH, sz0),
+            float3(midX + sheetHalfW, midY + sheetHalfH, sz1),
+            sEnter, sExit, sNorm);
+        float sheetT = (hitSheet && sEnter > 0.0) ? sEnter : 1e30;
+
+        if (boltT >= 1e29 && sheetT >= 1e29) return false;
+
+        if (boltT < sheetT)
+        {
+            mT = boltT;
+            mNorm = normalize(nx * boltN.x + ny * boltN.y + n * boltN.z);
+            float3 mHit = CamPos.xyz + dir * mT;
+            float3 lit = EvaluateDynamicLighting(mHit, mNorm, screenUv);
+            float3 specH = normalize(-dir + float3(0.15, 0.65, 0.15));
+            float spec = pow(saturate(dot(mNorm, specH)), 22.0) * 0.55;
+            mCol = float4(saturate(float3(0.45, 0.48, 0.52) * lit + spec.xxx), 1.0);
+            return true;
+        }
+
+        mT = sheetT;
+        mNorm = normalize(nx * sNorm.x + ny * sNorm.y + n * sNorm.z);
+        float3 hitLocal = ro + rd * mT;
+        bool outM;
+        float4 neonTex = SamplePanelTex(float2(hitLocal.x / max(lx, 1e-4), hitLocal.y / max(ly, 1e-4)), outM);
+        float3 neonTint = !outM ? (neonTex.rgb * neonTex.a) : 0.0.xxx;
+
+        if (abs(sNorm.z) < 0.5)
+        {
+            float3 edgeCol = float3(0.58, 0.68, 0.78) * 0.65 + neonTint * 0.85;
+            mCol = float4(saturate(edgeCol), 0.58);
+        }
+        else
+        {
+            float fresnel = pow(1.0 - abs(dot(mNorm, -dir)), 3.0);
+            float edgeDist = min(sheetHalfW - abs(hitLocal.x - midX), sheetHalfH - abs(hitLocal.y - midY));
+            float rimBand = 1.0 - smoothstep(0.0, 0.012, edgeDist);
+            float alpha = saturate(0.10 + 0.20 * fresnel + 0.28 * rimBand);
+            float3 glass = lerp(float3(0.76, 0.84, 0.94) * (0.26 + 0.45 * fresnel), float3(0.84, 0.92, 1.0), rimBand * 0.65) + neonTint * 0.18;
+            mCol = float4(saturate(glass), alpha);
+        }
+        return true;
+    }
+
+    return false;
+}
+
 float4 PSMain(VSOut i) : SV_Target
 {
     // Rebuild the camera ray by unprojecting at mid-depth. Mid-depth so it comes out the
@@ -286,6 +708,8 @@ float4 PSMain(VSOut i) : SV_Target
     float halfT = Uv.z;
     float u, v, t;
     bool onFace = true;
+    bool hasExtruded = false;
+    float4 extrudedCol = float4(0.0, 0.0, 0.0, 0.0);
     float3 hitNormal = n;
 
     if (halfT < 0.0005)
@@ -311,15 +735,17 @@ float4 PSMain(VSOut i) : SV_Target
         // front face stays where a flat panel would be, and thickness never moves the image.
         float lx = length(ax), ly = length(ay);
         float3 nx = ax / lx, ny = ay / ly;
-        float3 c  = Center.xyz - n * halfT;
+        float extraStandoff = (AxisX.w >= 0.5 && AxisY.w >= 0.5 && Grade.w < 2.5) ? max(Uv.w, 0.0) : 0.0;
+        float slabHalfT = halfT + extraStandoff * 0.5;
+        float3 c  = Center.xyz - n * slabHalfT;
 
         float tmin = -1e30, tmax = 1e30;
         int axis = 2;
 
-        [unroll] for (int i = 0; i < 3; i++)
+        [unroll] for (int axisIdx = 0; axisIdx < 3; axisIdx++)
         {
-            float3 a = (i == 0) ? nx : ((i == 1) ? ny : n);
-            float  h = (i == 0) ? lx : ((i == 1) ? ly : halfT);
+            float3 a = (axisIdx == 0) ? nx : ((axisIdx == 1) ? ny : n);
+            float  h = (axisIdx == 0) ? lx : ((axisIdx == 1) ? ly : slabHalfT);
 
             float e = dot(a, c - CamPos.xyz);
             float f = dot(a, dir);
@@ -329,27 +755,294 @@ float4 PSMain(VSOut i) : SV_Target
                 float t1 = (e + h) / f;
                 float t2 = (e - h) / f;
                 if (t1 > t2) { float sw = t1; t1 = t2; t2 = sw; }
-                if (t1 > tmin) { tmin = t1; axis = i; }
+                if (t1 > tmin) { tmin = t1; axis = axisIdx; }
                 if (t2 < tmax) tmax = t2;
                 if (tmin > tmax) discard;
             }
             else if (-e - h > 0.0 || -e + h < 0.0) discard;
         }
 
-        if (tmin <= 0.0) discard;
-        t = tmin;
+        if (AxisX.w >= 0.5 && Grade.w < 2.5)
+        {
+            float tStart = max(tmin, 0.0);
+            float tEnd = tmax;
+            if (tEnd <= tStart) discard;
 
-        float3 local = (CamPos.xyz + dir * t) - c;
+            bool neonTubes  = (AxisX.w >= 1.5);
+            int mountMode   = (int)round(AxisY.w);
+            bool hasMount   = (mountMode > 0);
+            float baseThick = 2.0 * halfT;
+            float tubeBackZ = slabHalfT - baseThick;
 
-        // The picture is on the front face only: the slab hit on the normal axis, on the
-        // side facing out. Everything else is an edge.
-        onFace = (axis == 2) && (dot(local, n) > 0.0);
-        if (axis == 0)      hitNormal = (dot(local, nx) >= 0.0) ? nx : -nx;
-        else if (axis == 1) hitNormal = (dot(local, ny) >= 0.0) ? ny : -ny;
-        else                hitNormal = (dot(local, n)  >= 0.0) ? n  : -n;
+            float zS = dot((CamPos.xyz + dir * tStart) - c, n);
+            float zE = dot((CamPos.xyz + dir * tEnd) - c, n);
+            float tTubeStart = tStart;
+            float tTubeEnd = tEnd;
+            bool hasTubeBand = (zS >= tubeBackZ - 1e-4) || (zE >= tubeBackZ - 1e-4);
+            if (hasTubeBand)
+            {
+                if (zS < tubeBackZ)
+                    tTubeStart = lerp(tStart, tEnd, saturate((tubeBackZ - zS) / max(zE - zS, 1e-5)));
+                if (zE < tubeBackZ)
+                    tTubeEnd = lerp(tStart, tEnd, saturate((zS - tubeBackZ) / max(zS - zE, 1e-5)));
+                hasTubeBand = (tTubeEnd > tTubeStart);
+            }
 
-        u = dot(local, nx) / lx;
-        v = dot(local, ny) / ly;
+            bool hasTubeLayer = false;
+            float tubeT = 1e30;
+            float2 tubeUv = float2(0.0, 0.0);
+            float3 tubeNorm = n;
+            float4 tubeCol = float4(0.0, 0.0, 0.0, 0.0);
+
+            if (hasTubeBand)
+            {
+                float3 locStart = (CamPos.xyz + dir * tTubeStart) - c;
+                float3 locEnd   = (CamPos.xyz + dir * tTubeEnd)   - c;
+                float3 pStart   = float3(dot(locStart, nx) / lx, dot(locStart, ny) / ly, (dot(locStart, n) - tubeBackZ) / max(baseThick, 1e-4));
+                float3 pEnd     = float3(dot(locEnd,   nx) / lx, dot(locEnd,   ny) / ly, (dot(locEnd,   n) - tubeBackZ) / max(baseThick, 1e-4));
+
+                bool solidHit = false;
+                float hitFrac = 0.0;
+                float marchInvSteps = 0.04;
+                float3 hitP = pStart;
+                float4 hitTex = float4(0.0, 0.0, 0.0, 0.0);
+                float hitZBack = 0.0;
+                float hitZFront = 1.0;
+
+                bool out0;
+                float4 tex0 = SamplePanelTex(pStart.xy, out0);
+                float zb0, zf0;
+                if (!out0 && EvalTubeRange(tex0, neonTubes, hasMount, zb0, zf0) && pStart.z >= zb0 - 1e-4 && pStart.z <= zf0 + 1e-4)
+                {
+                    solidHit = true;
+                    hitFrac = 0.0;
+                    hitP = pStart;
+                    hitTex = tex0;
+                    hitZBack = zb0;
+                    hitZFront = zf0;
+                }
+                else
+                {
+                    float2 duv = (pEnd.xy - pStart.xy) * 0.5 * Uv.xy;
+                    int steps = clamp((int)ceil(length(duv) * 1600.0), 16, 64);
+                    float invSteps = 1.0 / (float)steps;
+                    marchInvSteps = invSteps;
+                    float prevFrac = 0.0;
+                    [loop] for (int stepIdx = 1; stepIdx <= steps; stepIdx++)
+                    {
+                        float frac = (float)stepIdx * invSteps;
+                        float3 sp = lerp(pStart, pEnd, frac);
+                        bool sout;
+                        float4 stex = SamplePanelTex(sp.xy, sout);
+                        float szb, szf;
+                        if (!sout && EvalTubeRange(stex, neonTubes, hasMount, szb, szf) && sp.z >= szb - 1e-4 && sp.z <= szf + 1e-4)
+                        {
+                            float lo = prevFrac;
+                            float hi = frac;
+                            hitP = sp;
+                            hitTex = stex;
+                            hitZBack = szb;
+                            hitZFront = szf;
+                            [unroll] for (int bStep = 0; bStep < 4; bStep++)
+                            {
+                                float mid = (lo + hi) * 0.5;
+                                float3 mp = lerp(pStart, pEnd, mid);
+                                bool mout;
+                                float4 mtex = SamplePanelTex(mp.xy, mout);
+                                float mzb, mzf;
+                                if (!mout && EvalTubeRange(mtex, neonTubes, hasMount, mzb, mzf) && mp.z >= mzb - 1e-4 && mp.z <= mzf + 1e-4)
+                                {
+                                    hi = mid;
+                                    hitP = mp;
+                                    hitTex = mtex;
+                                    hitZBack = mzb;
+                                    hitZFront = mzf;
+                                }
+                                else
+                                {
+                                    lo = mid;
+                                }
+                            }
+                            hitFrac = hi;
+                            solidHit = true;
+                            break;
+                        }
+                        prevFrac = frac;
+                    }
+                }
+
+                float4 haloTex = float4(0.0, 0.0, 0.0, 0.0);
+                float haloA = 0.0;
+                float haloFrac = 0.0;
+                float3 haloP = pStart;
+                bool hasHaloPlane = false;
+                float haloZ = neonTubes ? 0.76 : (hasMount ? 0.72 : 0.50);
+                float dz = pEnd.z - pStart.z;
+                if (abs(dz) > 1e-5)
+                {
+                    float hf = (haloZ - pStart.z) / dz;
+                    if (hf >= 0.0 && hf <= 1.0)
+                    {
+                        float3 hp = lerp(pStart, pEnd, hf);
+                        if (abs(hp.x) <= 1.0 && abs(hp.y) <= 1.0)
+                        {
+                            bool hout;
+                            haloTex = SamplePanelTex(hp.xy, hout);
+                            if (!hout)
+                            {
+                                hasHaloPlane = true;
+                                haloFrac = hf;
+                                haloP = hp;
+                                haloA = neonTubes
+                                    ? (haloTex.a * smoothstep(0.96, 0.84, haloTex.a))
+                                    : (haloTex.a * smoothstep(0.58, 0.44, haloTex.a));
+                            }
+                        }
+                    }
+                }
+
+                if (solidHit)
+                {
+                    tubeT = lerp(tTubeStart, tTubeEnd, hitFrac);
+                    tubeUv = hitP.xy;
+                    if (neonTubes && hitTex.a < 0.96)
+                    {
+                        float innerFrac = min(1.0, hitFrac + max(marchInvSteps * 0.75, 0.02));
+                        float3 innerP = lerp(pStart, pEnd, innerFrac);
+                        bool innerOut;
+                        float4 innerTex = SamplePanelTex(innerP.xy, innerOut);
+                        if (!innerOut && innerTex.a > hitTex.a)
+                        {
+                            float pull = saturate((innerTex.a - hitTex.a) / max(1.0 - hitTex.a, 0.05));
+                            hitTex.rgb = lerp(hitTex.rgb, innerTex.rgb, pull);
+                        }
+                    }
+
+                    bool isSideWall = (hitFrac > 0.001) && (hitP.z < hitZFront - 0.015) && (hitP.z > hitZBack + 0.01);
+                    tubeNorm = isSideWall
+                        ? normalize(lerp(n, -dir, 0.55))
+                        : ((hitP.z <= hitZBack + 0.02 && hitFrac > 0.001) ? -n : n);
+
+                    float3 solidRgb = GradePanelRgb(hitTex.rgb, CamPos.xyz + dir * tubeT, tubeNorm, i.uv);
+                    if (isSideWall)
+                    {
+                        float midSpan = max(hitZFront - hitZBack, 0.05);
+                        float along = saturate((hitP.z - hitZBack) / midSpan);
+                        float sideShade = neonTubes
+                            ? lerp(0.84, 1.00, along)
+                            : lerp(0.52, 0.84, along);
+                        solidRgb *= sideShade;
+                    }
+
+                    float solidA = (neonTubes || isSideWall || hitFrac > 0.001)
+                        ? 1.0
+                        : saturate((hitTex.a - 0.44) / 0.12);
+
+                    if (hasHaloPlane && haloA > 0.002)
+                    {
+                        float3 haloRgb = GradePanelRgb(haloTex.rgb, CamPos.xyz + dir * lerp(tTubeStart, tTubeEnd, haloFrac), n, i.uv);
+                        float outA = solidA + haloA * (1.0 - solidA);
+                        float3 outRgb = (outA > 1e-4)
+                            ? ((solidRgb * solidA + haloRgb * haloA * (1.0 - solidA)) / outA)
+                            : solidRgb;
+                        tubeCol = float4(outRgb, outA);
+                    }
+                    else
+                    {
+                        tubeCol = float4(solidRgb, solidA);
+                    }
+                    hasTubeLayer = tubeCol.a > 0.002;
+                }
+                else if (hasHaloPlane && haloA > 0.002)
+                {
+                    tubeT = lerp(tTubeStart, tTubeEnd, haloFrac);
+                    tubeUv = haloP.xy;
+                    tubeNorm = n;
+                    float3 haloRgb = GradePanelRgb(haloTex.rgb, CamPos.xyz + dir * tubeT, n, i.uv);
+                    tubeCol = float4(haloRgb, haloA);
+                    hasTubeLayer = true;
+                }
+            }
+
+            bool mountHit = false;
+            float mT = 1e30;
+            float4 mCol = float4(0.0, 0.0, 0.0, 0.0);
+            float3 mNorm = n;
+            if (hasMount)
+            {
+                float3 roLoc = float3(dot(CamPos.xyz - c, nx), dot(CamPos.xyz - c, ny), dot(CamPos.xyz - c, n));
+                float3 rdLoc = float3(dot(dir, nx), dot(dir, ny), dot(dir, n));
+                mountHit = EvaluateMount(mountMode, roLoc, rdLoc, lx, ly, halfT, slabHalfT, nx, ny, n, dir, i.uv, mT, mCol, mNorm);
+            }
+
+            if (!hasTubeLayer && !mountHit) discard;
+
+            if (hasTubeLayer && mountHit)
+            {
+                if (mT < tubeT)
+                {
+                    t = mT;
+                    float3 mLocal = (CamPos.xyz + dir * t) - c;
+                    u = dot(mLocal, nx) / lx;
+                    v = dot(mLocal, ny) / ly;
+                    hitNormal = mNorm;
+                    float outA = mCol.a + tubeCol.a * (1.0 - mCol.a);
+                    float3 outRgb = (outA > 1e-4)
+                        ? ((mCol.rgb * mCol.a + tubeCol.rgb * tubeCol.a * (1.0 - mCol.a)) / outA)
+                        : mCol.rgb;
+                    extrudedCol = float4(outRgb, outA);
+                }
+                else
+                {
+                    t = tubeT;
+                    u = tubeUv.x;
+                    v = tubeUv.y;
+                    hitNormal = tubeNorm;
+                    float outA = tubeCol.a + mCol.a * (1.0 - tubeCol.a);
+                    float3 outRgb = (outA > 1e-4)
+                        ? ((tubeCol.rgb * tubeCol.a + mCol.rgb * mCol.a * (1.0 - tubeCol.a)) / outA)
+                        : tubeCol.rgb;
+                    extrudedCol = float4(outRgb, outA);
+                }
+            }
+            else if (hasTubeLayer)
+            {
+                t = tubeT;
+                u = tubeUv.x;
+                v = tubeUv.y;
+                hitNormal = tubeNorm;
+                extrudedCol = tubeCol;
+            }
+            else
+            {
+                t = mT;
+                float3 mLocal = (CamPos.xyz + dir * t) - c;
+                u = dot(mLocal, nx) / lx;
+                v = dot(mLocal, ny) / ly;
+                hitNormal = mNorm;
+                extrudedCol = mCol;
+            }
+
+            onFace = true;
+            hasExtruded = true;
+        }
+        else
+        {
+            if (tmin <= 0.0) discard;
+            t = tmin;
+
+            float3 local = (CamPos.xyz + dir * t) - c;
+
+            // The picture is on the front face only: the slab hit on the normal axis, on the
+            // side facing out. Everything else is an edge.
+            onFace = (axis == 2) && (dot(local, n) > 0.0);
+            if (axis == 0)      hitNormal = (dot(local, nx) >= 0.0) ? nx : -nx;
+            else if (axis == 1) hitNormal = (dot(local, ny) >= 0.0) ? ny : -ny;
+            else                hitNormal = (dot(local, n)  >= 0.0) ? n  : -n;
+
+            u = dot(local, nx) / lx;
+            v = dot(local, ny) / ly;
+        }
     }
 
     float3 hit = CamPos.xyz + dir * t;
@@ -435,66 +1128,60 @@ float4 PSMain(VSOut i) : SV_Target
     }
     else
     {
-        // Fit the picture to a panel of a different shape. The scale is worked out on the CPU
-        // from the two aspect ratios: below 1 crops (fill), above 1 insets (letterbox), 1 is
-        // an untouched stretch.
-        float2 uv = (baseUv - 0.5) * Uv.xy + 0.5;
-
-        // Letterboxing leaves real emptiness unless solid black screen backing is requested.
-        bool outside = (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0);
-        // Grade.w: 0 = no clip, 1 = transparent letterbox (discard), 2 = solid black screen backing.
-        if (Grade.w > 0.5 && Grade.w < 1.5 && outside) discard;
-
-        c = (Grade.w >= 1.5 && outside)
-            ? float4(0.0, 0.0, 0.0, 1.0)
-            : Content.SampleLevel(LinearClamp, uv, 0);
-
-        // Blend into the next slide. Both are resident already so it costs one extra lookup.
-        // Progress comes off the wall clock, so everyone in the room crosses over together.
-        float progress = Change.x;
-        if (progress > 0.0)
+        if (hasExtruded)
         {
-            // The incoming picture gets its own fit, since an album's images are rarely all
-            // the same shape.
-            float2 nuv = (baseUv - 0.5) * Change.zw + 0.5;
-            bool nOutside = (nuv.x < 0.0 || nuv.x > 1.0 || nuv.y < 0.0 || nuv.y > 1.0);
-            float4 nx = (Grade.w >= 1.5 && nOutside)
+            c = extrudedCol;
+        }
+        else
+        {
+            // Fit the picture to a panel of a different shape. The scale is worked out on the CPU
+            // from the two aspect ratios: below 1 crops (fill), above 1 insets (letterbox), 1 is
+            // an untouched stretch.
+            float2 uv = (baseUv - 0.5) * Uv.xy + 0.5;
+
+            // Letterboxing leaves real emptiness unless solid black screen backing is requested.
+            bool outside = (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0);
+            // Grade.w: 0 = no clip, 1 = transparent letterbox (discard), 2 = solid black screen backing.
+            if (Grade.w > 0.5 && Grade.w < 1.5 && outside) discard;
+
+            c = (Grade.w >= 1.5 && outside)
                 ? float4(0.0, 0.0, 0.0, 1.0)
-                : NextContent.SampleLevel(LinearClamp, nuv, 0);
+                : Content.SampleLevel(LinearClamp, uv, 0);
 
-            int mode = (int)Change.y;
-            float mix = progress;
-
-            if (mode >= 2)
+            // Blend into the next slide. Both are resident already so it costs one extra lookup.
+            // Progress comes off the wall clock, so everyone in the room crosses over together.
+            float progress = Change.x;
+            if (progress > 0.0)
             {
-                // Wipes use a moving edge instead of a global fade. The soft band stops it
-                // looking like a hard line sweeping across.
-                float along = (mode == 2) ? (0.5 - v * 0.5)      // down
-                            : (mode == 3) ? (0.5 + v * 0.5)      // up
-                            : (mode == 4) ? (u * 0.5 + 0.5)      // right
-                                          : (0.5 - u * 0.5);     // left
+                // The incoming picture gets its own fit, since an album's images are rarely all
+                // the same shape.
+                float2 nuv = (baseUv - 0.5) * Change.zw + 0.5;
+                bool nOutside = (nuv.x < 0.0 || nuv.x > 1.0 || nuv.y < 0.0 || nuv.y > 1.0);
+                float4 nx = (Grade.w >= 1.5 && nOutside)
+                    ? float4(0.0, 0.0, 0.0, 1.0)
+                    : NextContent.SampleLevel(LinearClamp, nuv, 0);
 
-                float edge = progress * 1.2 - 0.1;
-                mix = smoothstep(edge - 0.08, edge + 0.08, 1.0 - along);
+                int mode = (int)Change.y;
+                float mix = progress;
+
+                if (mode >= 2)
+                {
+                    // Wipes use a moving edge instead of a global fade. The soft band stops it
+                    // looking like a hard line sweeping across.
+                    float along = (mode == 2) ? (0.5 - v * 0.5)      // down
+                                : (mode == 3) ? (0.5 + v * 0.5)      // up
+                                : (mode == 4) ? (u * 0.5 + 0.5)      // right
+                                              : (0.5 - u * 0.5);     // left
+
+                    float edge = progress * 1.2 - 0.1;
+                    mix = smoothstep(edge - 0.08, edge + 0.08, 1.0 - along);
+                }
+
+                c = lerp(c, nx, saturate(mix));
             }
 
-            c = lerp(c, nx, saturate(mix));
-        }
-
-        // Colour only. Scaling alpha too would make dimming and fading the same control.
-        c.rgb *= Flags2.y;
-        c.rgb *= Tint.rgb;
-        c.rgb = (c.rgb - 0.5) * Grade.x + 0.5;
-
-        // Rec. 709 luminance, so desaturating does not lighten or darken the picture.
-        float luma = dot(c.rgb, float3(0.2126, 0.7152, 0.0722));
-        c.rgb = lerp(luma.xxx, c.rgb, Grade.y);
-
-        c.rgb = saturate(c.rgb);
-
-        if (Tint.w > 0.5)
-        {
-            c.rgb = saturate(c.rgb * EvaluateDynamicLighting(hit, n, i.uv));
+            // Colour only. Scaling alpha too would make dimming and fading the same control.
+            c.rgb = GradePanelRgb(c.rgb, hit, hitNormal, i.uv);
         }
     }
 
@@ -1202,7 +1889,12 @@ float4 PSBeam(VSOut i) : SV_Target
         int FixtureMode = 0,
         float FixtureLevel = 1f,
         nint GlowSrv = 0,
-        float GlowStrength = 0f);
+        float GlowStrength = 0f,
+        int ExtrudeMode = 0,
+        int MountMode = 0,
+        Vector4 MountBounds = default,
+        Vector4 MountParams = default,
+        float MountStandoff = 0f);
 
     public bool Render(
         int width, int height,
@@ -1305,14 +1997,17 @@ float4 PSBeam(VSOut i) : SV_Target
                     var modeGradeW = panel.FixtureMode > 0
                         ? 4f
                         : (panel.Screensaver ? 3f : (panel.ClipOutside ? (panel.BlackBacking ? 2f : 1f) : 0f));
+                    var extraStandoff = panel.FixtureMode <= 0 && panel.ExtrudeMode > 0 && panel.MountMode > 0 && panel.Thickness > 0.0005f
+                        ? Math.Clamp(panel.MountStandoff, 0f, 0.30f)
+                        : 0f;
                     var p = new Params
                     {
                         ViewProj = cam.ViewProjection,
                         InvViewProj = cam.InverseViewProjection,
                         CamPos = new Vector4(cam.Position, 0f),
                         Center = new Vector4(panel.Center, Math.Clamp(panel.Opacity, 0f, 1f)),
-                        AxisX = new Vector4(panel.AxisX, 0f),
-                        AxisY = new Vector4(panel.AxisY, 0f),
+                        AxisX = new Vector4(panel.AxisX, panel.ExtrudeMode),
+                        AxisY = new Vector4(panel.AxisY, panel.MountMode),
                         Flags = new Vector4(
                             reverseDepth ? 1f : 0f,
                             disableOcclusion ? 1f : 0f,
@@ -1325,7 +2020,7 @@ float4 PSBeam(VSOut i) : SV_Target
                             Math.Clamp(panel.EdgeSoftness, 0f, 0.5f),
                             modeGradeW),
                         Tint = new Vector4(panel.Tint, panel.ReceiveLighting ? 1f : 0f),
-                        Uv = new Vector4(panel.UvScale, MathF.Max(panel.Thickness, 0f) * 0.5f, panel.FixtureLevel),
+                        Uv = new Vector4(panel.UvScale, MathF.Max(panel.Thickness, 0f) * 0.5f, panel.FixtureMode > 0 ? panel.FixtureLevel : extraStandoff),
                         Edge = new Vector4(panel.EdgeColour, panel.PowerAnim),
                         Change = new Vector4(
                             panel.NextSrv != 0 ? Math.Clamp(panel.ChangeProgress, 0f, 1f) : 0f,
@@ -1334,6 +2029,12 @@ float4 PSBeam(VSOut i) : SV_Target
                             panel.NextUvScale.Y),
                         Osd = panel.Osd,
                         LoadBar = panel.LoadBar,
+                        MountBounds = panel.MountBounds.Z > panel.MountBounds.X && panel.MountBounds.W > panel.MountBounds.Y
+                            ? panel.MountBounds
+                            : new Vector4(0f, 0f, 1f, 1f),
+                        MountParams = panel.MountParams.X > 0.01f
+                            ? panel.MountParams
+                            : new Vector4(0.85f, 0.85f, 0f, 2f),
                     };
 
                     if (!TryGetScissor(panel, cam, width, height, expandForGlow: false, out var sx, out var sy, out var sw, out var sh))
@@ -1404,6 +2105,7 @@ float4 PSBeam(VSOut i) : SV_Target
                             Flags2 = new Vector4(uiRectCount, MathF.Max(panel.Brightness, 0f), 0f, 0f),
                             Tint = new Vector4(panel.Tint, 0f),
                             Uv = new Vector4(panel.UvScale, 0f, 0f),
+                            MountBounds = new Vector4(0f, 0f, 1f, 1f),
                         };
 
                         if (!TryGetScissor(panel, cam, width, height, expandForGlow: true, out var sx, out var sy, out var sw, out var sh))
@@ -1525,7 +2227,11 @@ float4 PSBeam(VSOut i) : SV_Target
             ay *= expand;
         }
 
-        var back = Vector3.Normalize(Vector3.Cross(ax, ay)) * MathF.Max(panel.Thickness, 0f);
+        var totalDepth = MathF.Max(panel.Thickness, 0f)
+            + (panel.FixtureMode <= 0 && panel.ExtrudeMode > 0 && panel.MountMode > 0 && panel.Thickness > 0.0005f
+                ? Math.Clamp(panel.MountStandoff, 0f, 0.30f)
+                : 0f);
+        var back = Vector3.Normalize(Vector3.Cross(ax, ay)) * totalDepth;
 
         Span<Vector3> corners = stackalloc Vector3[8];
         corners[0] = c - ax + ay;

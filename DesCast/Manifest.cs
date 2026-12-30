@@ -46,6 +46,27 @@ public sealed class ManifestScreen
 
     [JsonProperty("edgeColour")] public float[]? EdgeColour { get; set; }
 
+    [JsonProperty("edgeStyle", NullValueHandling = NullValueHandling.Ignore)]
+    public string? EdgeStyle { get; set; }
+
+    [JsonProperty("mount", NullValueHandling = NullValueHandling.Ignore)]
+    public string? Mount { get; set; }
+
+    [JsonProperty("mountWidth", NullValueHandling = NullValueHandling.Ignore)]
+    public float? MountWidth { get; set; }
+
+    [JsonProperty("mountHeight", NullValueHandling = NullValueHandling.Ignore)]
+    public float? MountHeight { get; set; }
+
+    [JsonProperty("mountAngle", NullValueHandling = NullValueHandling.Ignore)]
+    public float? MountAngle { get; set; }
+
+    [JsonProperty("mountRungs", NullValueHandling = NullValueHandling.Ignore)]
+    public int? MountRungs { get; set; }
+
+    [JsonProperty("mountStandoff", NullValueHandling = NullValueHandling.Ignore)]
+    public float? MountStandoff { get; set; }
+
     [JsonProperty("tint")] public float[]? Tint { get; set; }
 
     [JsonProperty("fitting")] public string Fitting { get; set; } = "letterbox";
@@ -181,6 +202,7 @@ public sealed class ManifestScreen
         };
         var isInfo = parsedKind == ScreenPlacement.EmitterKind.Info;
         var isLegacyVideoFit = parsedKind == ScreenPlacement.EmitterKind.Video && SmartSize is null && Fit;
+        var parsedMount = ParseMountStyle(Mount);
 
         return new ScreenPlacement
         {
@@ -265,6 +287,13 @@ public sealed class ManifestScreen
             EdgeColour = EdgeColour is { Length: >= 3 } ec
                 ? new Vector3(ec[0], ec[1], ec[2])
                 : new Vector3(0.10f, 0.10f, 0.11f),
+            EdgeStyle = ParseThicknessStyle(EdgeStyle),
+            Mount = parsedMount,
+            MountWidth = MountWidth is { } mw ? Math.Clamp(mw, 0.15f, 1.15f) : (parsedMount == ScreenPlacement.MountStyle.AcrylicSheet ? 1.05f : 0.85f),
+            MountHeight = MountHeight is { } mh ? Math.Clamp(mh, 0.15f, 1.15f) : (parsedMount == ScreenPlacement.MountStyle.AcrylicSheet ? 1.05f : 0.85f),
+            MountAngle = MountAngle is { } ma ? Math.Clamp(ma, -90f, 90f) : 0f,
+            MountRungs = MountRungs is { } mr ? Math.Clamp(mr, 0, 6) : 2,
+            MountStandoff = MountStandoff is { } ms ? Math.Clamp(ms, 0f, 0.30f) : 0f,
             Tint = Tint is { Length: >= 3 } t ? new Vector3(t[0], t[1], t[2]) : Vector3.One,
             Fit = isLegacyVideoFit
                 ? ScreenPlacement.Fitting.Letterbox
@@ -290,6 +319,22 @@ public sealed class ManifestScreen
         };
     }
 
+    private static ScreenPlacement.ThicknessStyle ParseThicknessStyle(string? raw)
+        => raw?.Trim().ToLowerInvariant() switch
+        {
+            "cutout" => ScreenPlacement.ThicknessStyle.Cutout,
+            "neon" or "neonrelief" or "neontubes" => ScreenPlacement.ThicknessStyle.NeonRelief,
+            _ => ScreenPlacement.ThicknessStyle.Box,
+        };
+
+    private static ScreenPlacement.MountStyle ParseMountStyle(string? raw)
+        => raw?.Trim().ToLowerInvariant() switch
+        {
+            "rails" or "metalrails" => ScreenPlacement.MountStyle.MetalRails,
+            "acrylic" or "acrylicsheet" => ScreenPlacement.MountStyle.AcrylicSheet,
+            _ => ScreenPlacement.MountStyle.None,
+        };
+
     private static bool AllMusicSources(List<string> srcs)
     {
         if (srcs.Count == 0) return false;
@@ -305,6 +350,7 @@ public sealed class ManifestScreen
     {
         var hasAmbient = s.Kind is ScreenPlacement.EmitterKind.Video or ScreenPlacement.EmitterKind.Info && s.AmbientLight;
         var hasLight = s.Kind == ScreenPlacement.EmitterKind.HouseLight || hasAmbient;
+        var hasMount = s.Kind == ScreenPlacement.EmitterKind.Info && s.EdgeStyle != ScreenPlacement.ThicknessStyle.Box && s.Mount != ScreenPlacement.MountStyle.None;
         return new()
         {
             Id = Guid.NewGuid().ToString("N")[..8],
@@ -324,6 +370,17 @@ public sealed class ManifestScreen
             EdgeSoftness = s.EdgeSoftness,
             Thickness = s.Thickness,
             EdgeColour = new[] { s.EdgeColour.X, s.EdgeColour.Y, s.EdgeColour.Z },
+            EdgeStyle = s.Kind == ScreenPlacement.EmitterKind.Info && s.EdgeStyle != ScreenPlacement.ThicknessStyle.Box
+                ? (s.EdgeStyle == ScreenPlacement.ThicknessStyle.NeonRelief ? "neon" : "cutout")
+                : null,
+            Mount = hasMount
+                ? (s.Mount == ScreenPlacement.MountStyle.AcrylicSheet ? "acrylic" : "rails")
+                : null,
+            MountWidth = hasMount ? Math.Clamp(s.MountWidth, 0.15f, 1.15f) : null,
+            MountHeight = hasMount ? Math.Clamp(s.MountHeight, 0.15f, 1.15f) : null,
+            MountAngle = hasMount && s.Mount == ScreenPlacement.MountStyle.MetalRails ? Math.Clamp(s.MountAngle, -90f, 90f) : null,
+            MountRungs = hasMount && s.Mount == ScreenPlacement.MountStyle.MetalRails ? Math.Clamp(s.MountRungs, 0, 6) : null,
+            MountStandoff = hasMount && s.MountStandoff > 0.0005f ? Math.Clamp(s.MountStandoff, 0f, 0.30f) : null,
             Tint = s.Tint == Vector3.One ? null : new[] { s.Tint.X, s.Tint.Y, s.Tint.Z },
             Fitting = s.Fit.ToString().ToLowerInvariant(),
             Dwell = s.DwellSeconds,

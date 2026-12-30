@@ -320,4 +320,64 @@ internal static class ImageDecode
             return null;
         }
     }
+
+    public static Vector4 SampleBgraOpaqueBounds(byte[] bgra, int w, int h)
+    {
+        if (w <= 0 || h <= 0 || bgra.Length < w * h * 4)
+            return new Vector4(0f, 0f, 1f, 1f);
+
+        int minX = w, maxX = -1, minY = h, maxY = -1;
+        for (var y = 0; y < h; y++)
+        {
+            var rowOff = y * w * 4;
+            for (var x = 0; x < w; x++)
+            {
+                if (bgra[rowOff + x * 4 + 3] < 205) continue;
+                if (x < minX) minX = x;
+                if (x > maxX) maxX = x;
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+            }
+        }
+
+        if (maxX < minX || maxY < minY)
+            return new Vector4(0f, 0f, 1f, 1f);
+
+        var minU = Math.Clamp((float)minX / w, 0f, 1f);
+        var minV = Math.Clamp((float)minY / h, 0f, 1f);
+        var maxU = Math.Clamp((float)(maxX + 1) / w, 0f, 1f);
+        var maxV = Math.Clamp((float)(maxY + 1) / h, 0f, 1f);
+        if (maxU - minU < 0.02f || maxV - minV < 0.02f)
+            return new Vector4(0f, 0f, 1f, 1f);
+
+        return new Vector4(minU, minV, maxU, maxV);
+    }
+
+    public static Vector4 TrySampleOpaqueBounds(byte[] bytes)
+    {
+        if (bytes.Length == 0) return new Vector4(0f, 0f, 1f, 1f);
+        try
+        {
+            using var ms = new MemoryStream(bytes, writable: false);
+            using var image = Image.FromStream(ms, useEmbeddedColorManagement: false, validateImageData: false);
+            if (image.Width <= 0 || image.Height <= 0) return new Vector4(0f, 0f, 1f, 1f);
+
+            const int grid = 96;
+            using var bmp = new Bitmap(grid, grid, PixelFormat.Format32bppArgb);
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.InterpolationMode = InterpolationMode.Bilinear;
+                g.CompositingMode = CompositingMode.SourceCopy;
+                g.Clear(Color.Transparent);
+                g.DrawImage(image, new Rectangle(0, 0, grid, grid), new Rectangle(0, 0, image.Width, image.Height), GraphicsUnit.Pixel);
+            }
+
+            var bgra = ToBgra(bmp, grid, grid);
+            return SampleBgraOpaqueBounds(bgra, grid, grid);
+        }
+        catch
+        {
+            return new Vector4(0f, 0f, 1f, 1f);
+        }
+    }
 }

@@ -1153,7 +1153,7 @@ public sealed class BuildWindow : Window
             ImGui.TextColored(Neon.Dim, "Strength");
             var strength = s.DampenerStrength;
             ImGui.SetNextItemWidth(halfW);
-            if (ImGui.SliderFloat("##damp_str", ref strength, 0f, 100f, "%.0f%%"))
+            if (Chrome.SliderFloat("##damp_str", ref strength, 0f, 100f, "%.0f%%"))
             {
                 s.DampenerStrength = Math.Clamp(strength, 0f, 100f);
                 dirty = true;
@@ -1165,7 +1165,7 @@ public sealed class BuildWindow : Window
             ImGui.TextColored(Neon.Dim, "Aggression");
             var aggro = s.DampenerAggression;
             ImGui.SetNextItemWidth(halfW);
-            if (ImGui.SliderFloat("##damp_agg", ref aggro, 0f, 100f, "%.0f%%"))
+            if (Chrome.SliderFloat("##damp_agg", ref aggro, 0f, 100f, "%.0f%%"))
             {
                 s.DampenerAggression = Math.Clamp(aggro, 0f, 100f);
                 dirty = true;
@@ -1365,7 +1365,7 @@ public sealed class BuildWindow : Window
                 ImGui.TextColored(Neon.Dim, "Beam Range (m)");
                 var lRng = s.LightRange;
                 ImGui.SetNextItemWidth(halfW);
-                if (ImGui.SliderFloat("##hl_rng", ref lRng, 1.5f, 30.0f, "%.1f"))
+                if (Chrome.SliderFloat("##hl_rng", ref lRng, 1.5f, 30.0f, "%.1f"))
                 {
                     s.LightRange = lRng;
                     dirty = true;
@@ -1376,7 +1376,7 @@ public sealed class BuildWindow : Window
                 ImGui.TextColored(Neon.Dim, "Beam Density");
                 var bDens = s.LightBeamDensity;
                 ImGui.SetNextItemWidth(halfW);
-                if (ImGui.SliderFloat("##hl_vdens", ref bDens, 0.05f, 1.50f, "%.2f"))
+                if (Chrome.SliderFloat("##hl_vdens", ref bDens, 0.05f, 1.50f, "%.2f"))
                 {
                     s.LightBeamDensity = Math.Clamp(bDens, 0.05f, 1.50f);
                     dirty = true;
@@ -1391,7 +1391,7 @@ public sealed class BuildWindow : Window
                 var lInt = s.LightIntensity;
                 var minInt = s.LightShape == ScreenPlacement.HouseLightShape.Spot ? 0.1f : 0.0f;
                 ImGui.SetNextItemWidth(halfW);
-                if (ImGui.SliderFloat("##hl_int", ref lInt, minInt, 8.0f, "%.2f"))
+                if (Chrome.SliderFloat("##hl_int", ref lInt, minInt, 8.0f, "%.2f"))
                 {
                     s.LightIntensity = Math.Clamp(lInt, 0f, 8.0f);
                     if (s.LightIntensity > 0.05f) lastNonZeroLightIntensity = s.LightIntensity;
@@ -1403,7 +1403,7 @@ public sealed class BuildWindow : Window
                 ImGui.TextColored(Neon.Dim, "Range (m)");
                 var lRng = s.LightRange;
                 ImGui.SetNextItemWidth(halfW);
-                if (ImGui.SliderFloat("##hl_rng", ref lRng, 1.5f, 30.0f, "%.1f"))
+                if (Chrome.SliderFloat("##hl_rng", ref lRng, 1.5f, 30.0f, "%.1f"))
                 {
                     s.LightRange = lRng;
                     dirty = true;
@@ -1434,7 +1434,7 @@ public sealed class BuildWindow : Window
                 ImGui.TextColored(Neon.Dim, "BPM");
                 var bpm = s.LightEffectSpeed;
                 ImGui.SetNextItemWidth(halfW);
-                if (ImGui.SliderFloat("##hl_bpm", ref bpm, 20f, 240f, "%.0f BPM"))
+                if (Chrome.SliderFloat("##hl_bpm", ref bpm, 20f, 240f, "%.0f BPM"))
                 {
                     s.LightEffectSpeed = Math.Clamp(bpm, 20f, 240f);
                     dirty = true;
@@ -1450,7 +1450,7 @@ public sealed class BuildWindow : Window
                     ImGui.TextColored(Neon.Dim, "Phase Offset");
                     var phase = s.LightPhaseOffset;
                     ImGui.SetNextItemWidth(halfW);
-                    if (ImGui.SliderFloat("##hl_phase", ref phase, 0.0f, 1.0f, "%.2f"))
+                    if (Chrome.SliderFloat("##hl_phase", ref phase, 0.0f, 1.0f, "%.2f"))
                     {
                         s.LightPhaseOffset = Math.Clamp(phase, 0f, 1f);
                         dirty = true;
@@ -1462,7 +1462,7 @@ public sealed class BuildWindow : Window
                     ImGui.TextColored(Neon.Dim, "Sweep Angle");
                     var swp = s.LightSweepAngle;
                     ImGui.SetNextItemWidth(halfW);
-                    if (ImGui.SliderFloat("##hl_sweep", ref swp, 5f, 85f, "%.0f deg"))
+                    if (Chrome.SliderFloat("##hl_sweep", ref swp, 5f, 85f, "%.0f deg"))
                     {
                         s.LightSweepAngle = Math.Clamp(swp, 5f, 85f);
                         dirty = true;
@@ -1475,7 +1475,7 @@ public sealed class BuildWindow : Window
                     ImGui.TextColored(Neon.Dim, "Phase Offset");
                     var phase = s.LightPhaseOffset;
                     ImGui.SetNextItemWidth(halfW);
-                    if (ImGui.SliderFloat("##hl_phase", ref phase, 0.0f, 1.0f, "%.2f"))
+                    if (Chrome.SliderFloat("##hl_phase", ref phase, 0.0f, 1.0f, "%.2f"))
                     {
                         s.LightPhaseOffset = Math.Clamp(phase, 0f, 1f);
                         dirty = true;
@@ -1611,7 +1611,7 @@ public sealed class BuildWindow : Window
                     ImGui.TextColored(Neon.Dim, "Cone Angle");
                     var lAng = s.LightAngle;
                     ImGui.SetNextItemWidth(halfW);
-                    if (ImGui.SliderFloat("##hl_ang", ref lAng, 1f, 180f, "%.0f deg"))
+                    if (Chrome.SliderFloat("##hl_ang", ref lAng, 1f, 180f, "%.0f deg"))
                     {
                         s.LightAngle = Math.Clamp(lAng, 1f, 180f);
                         dirty = true;
@@ -1622,7 +1622,7 @@ public sealed class BuildWindow : Window
                     ImGui.TextColored(Neon.Dim, "Edge Softness");
                     var lSoft = s.LightSoftness;
                     ImGui.SetNextItemWidth(halfW);
-                    if (ImGui.SliderFloat("##hl_soft", ref lSoft, 0f, 180f, "%.0f deg"))
+                    if (Chrome.SliderFloat("##hl_soft", ref lSoft, 0f, 180f, "%.0f deg"))
                     {
                         s.LightSoftness = Math.Clamp(lSoft, 0f, 180f);
                         dirty = true;
@@ -1644,7 +1644,7 @@ public sealed class BuildWindow : Window
                     {
                         var bDens = s.LightBeamDensity;
                         ImGui.SetNextItemWidth(controlW);
-                        if (ImGui.SliderFloat("Beam Density##hl_vdens_adv", ref bDens, 0.05f, 1.50f, "%.2f"))
+                        if (Chrome.SliderFloat("Beam Density##hl_vdens_adv", ref bDens, 0.05f, 1.50f, "%.2f"))
                         {
                             s.LightBeamDensity = Math.Clamp(bDens, 0.05f, 1.50f);
                             dirty = true;
@@ -1658,7 +1658,7 @@ public sealed class BuildWindow : Window
                     ImGui.TextColored(Neon.Dim, "Beam Width (m)");
                     var lWid = s.LightWidth;
                     ImGui.SetNextItemWidth(halfW);
-                    if (ImGui.SliderFloat("##hl_bw", ref lWid, 0.2f, 20f, "%.2f"))
+                    if (Chrome.SliderFloat("##hl_bw", ref lWid, 0.2f, 20f, "%.2f"))
                     {
                         s.LightWidth = Math.Clamp(lWid, 0.2f, 20f);
                         dirty = true;
@@ -1669,7 +1669,7 @@ public sealed class BuildWindow : Window
                     ImGui.TextColored(Neon.Dim, "Beam Length (m)");
                     var lHgt = s.LightHeight;
                     ImGui.SetNextItemWidth(halfW);
-                    if (ImGui.SliderFloat("##hl_bh", ref lHgt, 0.2f, 20f, "%.2f"))
+                    if (Chrome.SliderFloat("##hl_bh", ref lHgt, 0.2f, 20f, "%.2f"))
                     {
                         s.LightHeight = Math.Clamp(lHgt, 0.2f, 20f);
                         dirty = true;
@@ -1679,7 +1679,7 @@ public sealed class BuildWindow : Window
 
                     var lSoft = s.LightSoftness;
                     ImGui.SetNextItemWidth(controlW);
-                    if (ImGui.SliderFloat("Edge Softness##hl_soft", ref lSoft, 0f, 180f, "%.0f deg"))
+                    if (Chrome.SliderFloat("Edge Softness##hl_soft", ref lSoft, 0f, 180f, "%.0f deg"))
                     {
                         s.LightSoftness = Math.Clamp(lSoft, 0f, 180f);
                         dirty = true;
@@ -1692,7 +1692,7 @@ public sealed class BuildWindow : Window
                 ImGui.TextColored(Neon.Dim, "Falloff");
                 var lFall = s.LightFalloff;
                 ImGui.SetNextItemWidth(halfW);
-                if (ImGui.SliderFloat("##hl_fall", ref lFall, 0.2f, 8.0f, "%.2f"))
+                if (Chrome.SliderFloat("##hl_fall", ref lFall, 0.2f, 8.0f, "%.2f"))
                 {
                     s.LightFalloff = Math.Clamp(lFall, 0.2f, 8.0f);
                     dirty = true;
@@ -1705,7 +1705,7 @@ public sealed class BuildWindow : Window
                 ImGui.TextColored(Neon.Dim, "Fade Up (s)");
                 var lFade = s.LightFadeSeconds;
                 ImGui.SetNextItemWidth(halfW);
-                if (ImGui.SliderFloat("##hl_fade", ref lFade, 0.5f, 5.0f, "%.1f"))
+                if (Chrome.SliderFloat("##hl_fade", ref lFade, 0.5f, 5.0f, "%.1f"))
                 {
                     s.LightFadeSeconds = lFade;
                     dirty = true;
@@ -1749,7 +1749,7 @@ public sealed class BuildWindow : Window
                 {
                     var fSize = s.LightFixtureSize;
                     ImGui.SetNextItemWidth(controlW);
-                    if (ImGui.SliderFloat("Fixture Size (m)##hl_fsize", ref fSize, 0.15f, 2.50f, "%.2f"))
+                    if (Chrome.SliderFloat("Fixture Size (m)##hl_fsize", ref fSize, 0.15f, 2.50f, "%.2f"))
                     {
                         s.LightFixtureSize = Math.Clamp(fSize, 0.15f, 2.50f);
                         dirty = true;
@@ -1960,7 +1960,7 @@ public sealed class BuildWindow : Window
                 {
                     var fade = s.ChangeSeconds;
                     ImGui.SetNextItemWidth(controlW);
-                    if (ImGui.SliderFloat("Duration (s)", ref fade, 0.1f, 5f, "%.1f"))
+                    if (Chrome.SliderFloat("Duration (s)", ref fade, 0.1f, 5f, "%.1f"))
                     {
                         s.ChangeSeconds = fade;
                         dirty = true;
@@ -1973,7 +1973,7 @@ public sealed class BuildWindow : Window
                 ImGui.Spacing();
                 var glowPct = Math.Clamp(s.NeonGlow * 100f, 0f, 100f);
                 ImGui.SetNextItemWidth(controlW);
-                if (ImGui.SliderFloat("Neon Glow##info_glow", ref glowPct, 0f, 100f, "%.0f%%"))
+                if (Chrome.SliderFloat("Neon Glow##info_glow", ref glowPct, 0f, 100f, "%.0f%%"))
                 {
                     s.NeonGlow = Math.Clamp(glowPct / 100f, 0f, 1f);
                     dirty = true;
@@ -2003,7 +2003,7 @@ public sealed class BuildWindow : Window
                     ImGui.TextColored(Neon.Dim, "Intensity");
                     var ambInt = s.LightIntensity;
                     ImGui.SetNextItemWidth(halfW);
-                    if (ImGui.SliderFloat("##amb_int", ref ambInt, 0.1f, 6.0f, "%.2f"))
+                    if (Chrome.SliderFloat("##amb_int", ref ambInt, 0.1f, 6.0f, "%.2f"))
                     {
                         s.LightIntensity = ambInt;
                         dirty = true;
@@ -2013,7 +2013,7 @@ public sealed class BuildWindow : Window
                     ImGui.TextColored(Neon.Dim, "Radius (m)");
                     var ambRng = s.LightRange;
                     ImGui.SetNextItemWidth(halfW);
-                    if (ImGui.SliderFloat("##amb_rng", ref ambRng, 2.0f, 25.0f, "%.1f"))
+                    if (Chrome.SliderFloat("##amb_rng", ref ambRng, 2.0f, 25.0f, "%.1f"))
                     {
                         s.LightRange = ambRng;
                         dirty = true;
@@ -2022,7 +2022,7 @@ public sealed class BuildWindow : Window
 
                     var ambOff = s.LightOffset;
                     ImGui.SetNextItemWidth(controlW);
-                    if (ImGui.SliderFloat("Front Offset (m)##amb_off", ref ambOff, 0.1f, 4.0f, "%.2f"))
+                    if (Chrome.SliderFloat("Front Offset (m)##amb_off", ref ambOff, 0.1f, 4.0f, "%.2f"))
                     {
                         s.LightOffset = ambOff;
                         dirty = true;
@@ -2255,7 +2255,7 @@ public sealed class BuildWindow : Window
         ImGui.SameLine(0f, 8f * scale);
         var stepSliderW = MathF.Min(110f * scale, MathF.Max(70f, innerW * 0.30f));
         ImGui.SetNextItemWidth(stepSliderW);
-        ImGui.SliderFloat("##pstep", ref posStep, 0.01f, 1.00f, "%.2f m");
+        Chrome.SliderFloat("##pstep", ref posStep, 0.01f, 1.00f, "%.2f m");
         posStep = Math.Clamp(posStep, 0.01f, 1.00f);
         for (var i = 0; i < PosStepPresets.Length; i++)
         {
@@ -2284,7 +2284,7 @@ public sealed class BuildWindow : Window
             ImGui.SetTooltip("Adjust step size for fine or coarse +/- nudging (hold Shift to force 0.25 deg)");
         ImGui.SameLine(0f, 8f * scale);
         ImGui.SetNextItemWidth(stepSliderW);
-        ImGui.SliderFloat("##rstep", ref rotStep, 0.5f, 45f, "%.1f deg");
+        Chrome.SliderFloat("##rstep", ref rotStep, 0.5f, 45f, "%.1f deg");
         rotStep = Math.Clamp(rotStep, 0.5f, 45f);
         for (var i = 0; i < RotStepPresets.Length; i++)
         {
@@ -2521,7 +2521,7 @@ public sealed class BuildWindow : Window
                 ImGui.TextColored(Neon.Dim, "Brightness");
                 var brightness = s.Brightness;
                 ImGui.SetNextItemWidth(halfW);
-                if (ImGui.SliderFloat("##app_bri", ref brightness, 0.05f, 2f, "%.2f"))
+                if (Chrome.SliderFloat("##app_bri", ref brightness, 0.05f, 2f, "%.2f"))
                 {
                     s.Brightness = brightness;
                     dirty = true;
@@ -2531,7 +2531,7 @@ public sealed class BuildWindow : Window
                 ImGui.TextColored(Neon.Dim, "Opacity");
                 var opacity = s.Opacity;
                 ImGui.SetNextItemWidth(halfW);
-                if (ImGui.SliderFloat("##app_opa", ref opacity, 0f, 1f, "%.2f"))
+                if (Chrome.SliderFloat("##app_opa", ref opacity, 0f, 1f, "%.2f"))
                 {
                     s.Opacity = opacity;
                     dirty = true;
@@ -2543,7 +2543,7 @@ public sealed class BuildWindow : Window
                 ImGui.TextColored(Neon.Dim, "Contrast");
                 var contrast = s.Contrast;
                 ImGui.SetNextItemWidth(halfW);
-                if (ImGui.SliderFloat("##app_con", ref contrast, 0f, 2f, "%.2f"))
+                if (Chrome.SliderFloat("##app_con", ref contrast, 0f, 2f, "%.2f"))
                 {
                     s.Contrast = contrast;
                     dirty = true;
@@ -2553,7 +2553,7 @@ public sealed class BuildWindow : Window
                 ImGui.TextColored(Neon.Dim, "Saturation");
                 var saturation = s.Saturation;
                 ImGui.SetNextItemWidth(halfW);
-                if (ImGui.SliderFloat("##app_sat", ref saturation, 0f, 2f, "%.2f"))
+                if (Chrome.SliderFloat("##app_sat", ref saturation, 0f, 2f, "%.2f"))
                 {
                     s.Saturation = saturation;
                     dirty = true;
@@ -2563,7 +2563,7 @@ public sealed class BuildWindow : Window
                 ImGui.Spacing();
                 var thickness = s.Thickness;
                 ImGui.SetNextItemWidth(controlW);
-                if (ImGui.SliderFloat("Thickness", ref thickness, 0f, 0.30f, "%.3f m"))
+                if (Chrome.SliderFloat("Thickness", ref thickness, 0f, 0.30f, "%.3f m"))
                 {
                     s.Thickness = thickness;
                     dirty = true;
@@ -2571,12 +2571,140 @@ public sealed class BuildWindow : Window
 
                 if (s.Thickness > 0.0005f)
                 {
-                    var edgeColour = s.EdgeColour;
-                    ImGui.SetNextItemWidth(controlW);
-                    if (ImGui.ColorEdit3("Edge Colour", ref edgeColour))
+                    if (s.Kind == ScreenPlacement.EmitterKind.Info)
                     {
-                        s.EdgeColour = edgeColour;
-                        dirty = true;
+                        var styleIdx = (int)s.EdgeStyle;
+                        ImGui.SetNextItemWidth(controlW);
+                        if (ImGui.Combo("Depth Style", ref styleIdx, "Canvas Box\0Cutout Extrude\0Neon Tubes\0"))
+                        {
+                            s.EdgeStyle = (ScreenPlacement.ThicknessStyle)styleIdx;
+                            dirty = true;
+                        }
+                        if (ImGui.IsItemHovered())
+                            ImGui.SetTooltip(
+                                "Canvas Box: solid rectangular frame around the panel.\n"
+                                + "Cutout Extrude: extrudes opaque pixels, ignoring transparency.\n"
+                                + "Neon Tubes: floats rounded glowing glass tubes off the wall (best with bar-free transparent neon PNGs).");
+
+                        if (s.EdgeStyle != ScreenPlacement.ThicknessStyle.Box)
+                        {
+                            var mountIdx = (int)s.Mount;
+                            ImGui.SetNextItemWidth(controlW);
+                            if (ImGui.Combo("Mount", ref mountIdx, "None\0Metal Rails\0Acrylic Sheet\0"))
+                            {
+                                var prevMount = s.Mount;
+                                s.Mount = (ScreenPlacement.MountStyle)mountIdx;
+                                if (s.Mount == ScreenPlacement.MountStyle.AcrylicSheet
+                                    && MathF.Abs(s.MountWidth - 0.85f) < 0.005f
+                                    && MathF.Abs(s.MountHeight - 0.85f) < 0.005f)
+                                {
+                                    s.MountWidth = 1.05f;
+                                    s.MountHeight = 1.05f;
+                                }
+                                else if (s.Mount == ScreenPlacement.MountStyle.MetalRails)
+                                {
+                                    if (MathF.Abs(s.MountWidth - 1.05f) < 0.005f
+                                        && MathF.Abs(s.MountHeight - 1.05f) < 0.005f)
+                                    {
+                                        s.MountWidth = 0.85f;
+                                        s.MountHeight = 0.85f;
+                                    }
+                                    if (prevMount == ScreenPlacement.MountStyle.None
+                                        && s.Height > s.Width * 1.1f
+                                        && MathF.Abs(s.MountAngle) < 0.1f)
+                                    {
+                                        s.MountAngle = 90f;
+                                    }
+                                }
+                                dirty = true;
+                            }
+                            if (ImGui.IsItemHovered())
+                                ImGui.SetTooltip(
+                                    "None: floating tubes/cutout only.\n"
+                                    + "Metal Rails: tunable welded steel ladder + 4 wall standoffs behind the sign.\n"
+                                    + "Acrylic Sheet: auto-fitted clear plexiglass backing + 4 metallic corner bolts.");
+
+                            if (s.Mount != ScreenPlacement.MountStyle.None)
+                            {
+                                BeginTwoCol("##mnt_sz", halfW, gap);
+                                ImGui.TextColored(Neon.Dim, "Mount Width");
+                                var mwPct = s.MountWidth * 100f;
+                                ImGui.SetNextItemWidth(halfW);
+                                if (Chrome.SliderFloat("##mnt_w", ref mwPct, 15f, 115f, "%.0f%%"))
+                                {
+                                    s.MountWidth = Math.Clamp(mwPct / 100f, 0.15f, 1.15f);
+                                    dirty = true;
+                                }
+
+                                NextTwoCol(halfW, gap);
+                                ImGui.TextColored(Neon.Dim, "Mount Height");
+                                var mhPct = s.MountHeight * 100f;
+                                ImGui.SetNextItemWidth(halfW);
+                                if (Chrome.SliderFloat("##mnt_h", ref mhPct, 15f, 115f, "%.0f%%"))
+                                {
+                                    s.MountHeight = Math.Clamp(mhPct / 100f, 0.15f, 1.15f);
+                                    dirty = true;
+                                }
+                                EndTwoCol();
+
+                                var mStandoff = s.MountStandoff;
+                                ImGui.SetNextItemWidth(controlW);
+                                if (Chrome.SliderFloat("Wall Standoff##mnt_standoff", ref mStandoff, 0f, 0.30f, "%.3f m"))
+                                {
+                                    s.MountStandoff = Math.Clamp(mStandoff, 0f, 0.30f);
+                                    dirty = true;
+                                }
+                                if (ImGui.IsItemHovered())
+                                    ImGui.SetTooltip("Extra length for the 4 wall standoff posts behind the sign without thickening the tubes.");
+
+                                if (s.Mount == ScreenPlacement.MountStyle.MetalRails)
+                                {
+                                    BeginTwoCol("##mnt_rails", halfW, gap);
+                                    ImGui.TextColored(Neon.Dim, "Angle");
+                                    var flipBtnW = ImGui.CalcTextSize("90 deg").X + 20f * scale;
+                                    var mAng = s.MountAngle;
+                                    ImGui.SetNextItemWidth(MathF.Max(40f * scale, halfW - flipBtnW - 4f * scale));
+                                    if (Chrome.SliderFloat("##mnt_ang", ref mAng, -90f, 90f, "%.0f deg"))
+                                    {
+                                        s.MountAngle = Math.Clamp(mAng, -90f, 90f);
+                                        dirty = true;
+                                    }
+                                    ImGui.SameLine(0f, 4f * scale);
+                                    if (Chrome.NeonButton("90 deg##mnt_flip", Neon.Accent))
+                                    {
+                                        var next = s.MountAngle + 90f;
+                                        if (next > 90f) next -= 180f;
+                                        if (MathF.Abs(next + 90f) < 0.01f) next = 90f;
+                                        s.MountAngle = next;
+                                        dirty = true;
+                                    }
+                                    if (ImGui.IsItemHovered())
+                                        ImGui.SetTooltip("Rotate rails 90 degrees");
+
+                                    NextTwoCol(halfW, gap);
+                                    ImGui.TextColored(Neon.Dim, "Rungs");
+                                    var mRungs = s.MountRungs;
+                                    ImGui.SetNextItemWidth(halfW);
+                                    if (Chrome.SliderInt("##mnt_rungs", ref mRungs, 0, 6))
+                                    {
+                                        s.MountRungs = Math.Clamp(mRungs, 0, 6);
+                                        dirty = true;
+                                    }
+                                    EndTwoCol();
+                                }
+                            }
+                        }
+                    }
+
+                    if (s.Kind != ScreenPlacement.EmitterKind.Info || s.EdgeStyle == ScreenPlacement.ThicknessStyle.Box)
+                    {
+                        var edgeColour = s.EdgeColour;
+                        ImGui.SetNextItemWidth(controlW);
+                        if (ImGui.ColorEdit3("Edge Colour", ref edgeColour))
+                        {
+                            s.EdgeColour = edgeColour;
+                            dirty = true;
+                        }
                     }
                 }
 
@@ -2590,7 +2718,7 @@ public sealed class BuildWindow : Window
 
                 var edge = s.EdgeSoftness;
                 ImGui.SetNextItemWidth(controlW);
-                if (ImGui.SliderFloat("Edge Feather", ref edge, 0f, 0.5f, "%.2f"))
+                if (Chrome.SliderFloat("Edge Feather", ref edge, 0f, 0.5f, "%.2f"))
                 {
                     s.EdgeSoftness = edge;
                     dirty = true;

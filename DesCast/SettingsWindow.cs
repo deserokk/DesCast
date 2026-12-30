@@ -334,14 +334,14 @@ public sealed class SettingsWindow : Window
 
         var masterVol = Math.Clamp(cfg.MasterVolumePercent, 0, 100);
         ImGui.SetNextItemWidth(MathF.Min(260f * Chrome.Scale, Chrome.CardInnerWidth));
-        if (ImGui.SliderInt("Room Device Volume##master-vol", ref masterVol, 0, 100, "%d%%"))
+        if (Chrome.SliderInt("Room Device Volume##master-vol", ref masterVol, 0, 100, "%d%%"))
             VolumeControl.SetMasterPercent(masterVol);
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip("Global local volume multiplier for all DesCast devices in the room (your ears only).");
 
         var defVol = Math.Clamp(cfg.VolumePercent, 0, 100);
         ImGui.SetNextItemWidth(MathF.Min(260f * Chrome.Scale, Chrome.CardInnerWidth));
-        if (ImGui.SliderInt("New Device Default##default-vol", ref defVol, 0, 100, "%d%%"))
+        if (Chrome.SliderInt("New Device Default##default-vol", ref defVol, 0, 100, "%d%%"))
             VolumeControl.SetDefaultPercent(defVol);
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip("Starting volume for newly placed screens and radios you haven't adjusted yet.");
@@ -597,10 +597,10 @@ public sealed class SettingsWindow : Window
 
         var scale = pendingScale ?? Math.Clamp(cfg.UiScale, 0.70f, 2.00f);
         ImGui.SetNextItemWidth(MathF.Min(240f * Chrome.Scale, Chrome.CardInnerWidth));
-        if (ImGui.SliderFloat("##ui-scale", ref scale, 0.70f, 2.00f, "%.2f x"))
+        if (Chrome.SliderFloat("##ui-scale", ref scale, 0.70f, 2.00f, "%.2f x"))
             pendingScale = scale;
 
-        if (ImGui.IsItemDeactivatedAfterEdit())
+        if (ImGui.IsItemDeactivatedAfterEdit() || Chrome.LastSliderStepped)
         {
             cfg.UiScale = Math.Clamp(pendingScale ?? scale, 0.70f, 2.00f);
             cfg.Save();
@@ -706,13 +706,13 @@ public sealed class SettingsWindow : Window
             ImGui.TextUnformatted("Hold Repeat");
             var seconds = Math.Max(50, cfg.VolumeUpKey.RepeatMs) / 1000f;
             ImGui.SetNextItemWidth(MathF.Min(220f * Chrome.Scale, Chrome.CardInnerWidth));
-            if (ImGui.SliderFloat("##vol-repeat", ref seconds, 0.05f, 1f, "%.2f s"))
+            if (Chrome.SliderFloat("##vol-repeat", ref seconds, 0.05f, 1f, "%.2f s"))
             {
                 var ms = (int)Math.Round(seconds * 1000f);
                 cfg.VolumeUpKey.RepeatMs = ms;
                 cfg.VolumeDownKey.RepeatMs = ms;
             }
-            if (ImGui.IsItemDeactivatedAfterEdit())
+            if (ImGui.IsItemDeactivatedAfterEdit() || Chrome.LastSliderStepped)
                 cfg.Save();
         }
         Chrome.EndCard();

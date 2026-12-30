@@ -50,6 +50,20 @@ public class ScreenPlacement
         Orbit = 5,
     }
 
+    public enum ThicknessStyle
+    {
+        Box = 0,
+        Cutout = 1,
+        NeonRelief = 2,
+    }
+
+    public enum MountStyle
+    {
+        None = 0,
+        MetalRails = 1,
+        AcrylicSheet = 2,
+    }
+
     public EmitterKind Kind { get; set; } = EmitterKind.Video;
 
     public IdleScreenMode IdleMode { get; set; } = IdleScreenMode.NoSource;
@@ -241,6 +255,20 @@ public class ScreenPlacement
     public float Thickness { get; set; } = 0f;
 
     public Vector3 EdgeColour { get; set; } = new(0.10f, 0.10f, 0.11f);
+
+    public ThicknessStyle EdgeStyle { get; set; } = ThicknessStyle.Box;
+
+    public MountStyle Mount { get; set; } = MountStyle.None;
+
+    public float MountWidth { get; set; } = 0.85f;
+
+    public float MountHeight { get; set; } = 0.85f;
+
+    public float MountAngle { get; set; } = 0f;
+
+    public int MountRungs { get; set; } = 2;
+
+    public float MountStandoff { get; set; } = 0f;
 
     public float EdgeSoftness { get; set; } = 0f;
 

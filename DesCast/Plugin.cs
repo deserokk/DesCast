@@ -135,6 +135,8 @@ public sealed class Plugin : IDalamudPlugin
 
         public Vector3? AmbientRgb;
 
+        public Vector4 OpaqueBounds = new(0f, 0f, 1f, 1f);
+
         public IDalamudTextureWrap? GlowWrap;
 
         public bool GlowRequested;
@@ -2467,7 +2469,10 @@ public sealed class Plugin : IDalamudPlugin
 
             if (s.Kind is ScreenPlacement.EmitterKind.Dampener or ScreenPlacement.EmitterKind.PropSwap) continue;
 
-            var receiveLight = s.Kind == ScreenPlacement.EmitterKind.Info && !s.AmbientLight && s.NeonGlow <= 0.001f;
+            var isNeonTubes = s.Kind == ScreenPlacement.EmitterKind.Info
+                && s.Thickness > 0.0005f
+                && s.EdgeStyle == ScreenPlacement.ThicknessStyle.NeonRelief;
+            var receiveLight = s.Kind == ScreenPlacement.EmitterKind.Info && !s.AmbientLight && s.NeonGlow <= 0.001f && !isNeonTubes;
 
             var powerAnimLevel = s.Powered ? 1f : 0f;
             if (s.Kind == ScreenPlacement.EmitterKind.Video && !buildWindow.IsOpen)
@@ -2727,7 +2732,18 @@ public sealed class Plugin : IDalamudPlugin
                 PowerAnim: onPowerAnim,
                 ReceiveLighting: receiveLight,
                 GlowSrv: glowSrv,
-                GlowStrength: glowStrength));
+                GlowStrength: glowStrength,
+                ExtrudeMode: s.Kind == ScreenPlacement.EmitterKind.Info && handle != cardHandle ? (int)s.EdgeStyle : 0,
+                MountMode: s.Kind == ScreenPlacement.EmitterKind.Info && handle != cardHandle && s.EdgeStyle != ScreenPlacement.ThicknessStyle.Box ? (int)s.Mount : 0,
+                MountBounds: s.Kind == ScreenPlacement.EmitterKind.Info && handle != cardHandle && s.EdgeStyle != ScreenPlacement.ThicknessStyle.Box && s.Mount != ScreenPlacement.MountStyle.None && activeSlide.Length > 0
+                    ? GetOpaqueBounds(activeSlide)
+                    : new Vector4(0f, 0f, 1f, 1f),
+                MountParams: new Vector4(
+                    Math.Clamp(s.MountWidth, 0.15f, 1.15f),
+                    Math.Clamp(s.MountHeight, 0.15f, 1.15f),
+                    Math.Clamp(s.MountAngle, -90f, 90f) * (MathF.PI / 180f),
+                    Math.Clamp(s.MountRungs, 0, 6)),
+                MountStandoff: Math.Clamp(s.MountStandoff, 0f, 0.30f)));
         }
 
         PublishLightRequests(location.Id, drawScreensScratch);
@@ -2860,6 +2876,13 @@ public sealed class Plugin : IDalamudPlugin
         if (DateTimeOffset.UtcNow - e.VideoRevivedAt < VideoRevivalFloor) return false;
 
         return e.Video is not { } v || v.Error is not null || !v.Running;
+    }
+
+    private Vector4 GetOpaqueBounds(string rawPath)
+    {
+        var path = NormalisePath(rawPath);
+        if (string.IsNullOrWhiteSpace(path)) return new Vector4(0f, 0f, 1f, 1f);
+        return content.TryGetValue(path, out var entry) ? entry.OpaqueBounds : new Vector4(0f, 0f, 1f, 1f);
     }
 
     private nint GetGlowHandle(string rawPath)
@@ -3051,6 +3074,7 @@ public sealed class Plugin : IDalamudPlugin
                     entry.Bytes = animation.Bytes;
                     entry.Note = animation.Compromise;
                     entry.AmbientRgb = ImageDecode.TrySampleAmbientRgb(bytes);
+                    entry.OpaqueBounds = ImageDecode.TrySampleOpaqueBounds(bytes);
                     entry.Animation = animation;
                     entry.Loading = false;
                 }
@@ -3064,6 +3088,7 @@ public sealed class Plugin : IDalamudPlugin
                     if (scaled != null)
                     {
                         entry.AmbientRgb = ImageDecode.SampleBgraAmbientRgb(scaled, sw, sh);
+                        entry.OpaqueBounds = ImageDecode.SampleBgraOpaqueBounds(scaled, sw, sh);
                         wrap = ImageDecode.Upload(scaled, sw, sh, $"DesCast {System.IO.Path.GetFileName(path)}");
                         entry.Note = $"Scaled from {ow}×{oh} to {sw}×{sh} — "
                                    + $"{(long)ow * oh * 4 / (1024 * 1024)} MB down to {(long)sw * sh * 4 / (1024 * 1024)} MB.";
@@ -3071,6 +3096,7 @@ public sealed class Plugin : IDalamudPlugin
                     else
                     {
                         entry.AmbientRgb = ImageDecode.TrySampleAmbientRgb(bytes);
+                        entry.OpaqueBounds = ImageDecode.TrySampleOpaqueBounds(bytes);
                         wrap = await Textures.CreateFromImageAsync(bytes).ConfigureAwait(false);
                     }
 
