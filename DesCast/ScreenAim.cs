@@ -32,6 +32,7 @@ internal static class ScreenAim
                     or ScreenPlacement.EmitterKind.Dampener
                     or ScreenPlacement.EmitterKind.HouseLight
                     or ScreenPlacement.EmitterKind.PropSwap
+                    or ScreenPlacement.EmitterKind.GlassPane
                 || Plugin.IsSilentSpeaker(s))
                 continue;
             var axisX = s.AxisX;

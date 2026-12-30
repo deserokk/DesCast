@@ -274,7 +274,8 @@ public sealed class RemoteWindow : Window
             && aimed.Kind is not (ScreenPlacement.EmitterKind.Info
                 or ScreenPlacement.EmitterKind.Dampener
                 or ScreenPlacement.EmitterKind.HouseLight
-                or ScreenPlacement.EmitterKind.PropSwap)
+                or ScreenPlacement.EmitterKind.PropSwap
+                or ScreenPlacement.EmitterKind.GlassPane)
             && !IsMusicDevice(aimed))
         {
             SelectDevice(aimed);
@@ -286,7 +287,8 @@ public sealed class RemoteWindow : Window
             && device.Kind is not (ScreenPlacement.EmitterKind.Info
                 or ScreenPlacement.EmitterKind.Dampener
                 or ScreenPlacement.EmitterKind.HouseLight
-                or ScreenPlacement.EmitterKind.PropSwap)
+                or ScreenPlacement.EmitterKind.PropSwap
+                or ScreenPlacement.EmitterKind.GlassPane)
             && !IsMusicDevice(device)
             && here.Matches(device))
         {
@@ -319,7 +321,8 @@ public sealed class RemoteWindow : Window
             if (s.Kind is ScreenPlacement.EmitterKind.Info
                     or ScreenPlacement.EmitterKind.Dampener
                     or ScreenPlacement.EmitterKind.HouseLight
-                    or ScreenPlacement.EmitterKind.PropSwap) continue;
+                    or ScreenPlacement.EmitterKind.PropSwap
+                    or ScreenPlacement.EmitterKind.GlassPane) continue;
             if (!includeMusic && IsMusicDevice(s)) continue;
 
             var dup = false;

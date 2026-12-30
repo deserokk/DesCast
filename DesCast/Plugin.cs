@@ -1117,7 +1117,8 @@ public sealed class Plugin : IDalamudPlugin
             if (s.Kind is ScreenPlacement.EmitterKind.Info
                     or ScreenPlacement.EmitterKind.Dampener
                     or ScreenPlacement.EmitterKind.HouseLight
-                    or ScreenPlacement.EmitterKind.PropSwap) continue;
+                    or ScreenPlacement.EmitterKind.PropSwap
+                    or ScreenPlacement.EmitterKind.GlassPane) continue;
 
             var ch = ScreenPlacement.NormaliseChannel(s.Channel);
             var cs = Casts.ForChannel(ch);
@@ -1159,7 +1160,8 @@ public sealed class Plugin : IDalamudPlugin
                 || s.Kind is ScreenPlacement.EmitterKind.Info
                     or ScreenPlacement.EmitterKind.Dampener
                     or ScreenPlacement.EmitterKind.HouseLight
-                    or ScreenPlacement.EmitterKind.PropSwap)
+                    or ScreenPlacement.EmitterKind.PropSwap
+                    or ScreenPlacement.EmitterKind.GlassPane)
             {
                 s.PriorityDucked = false;
                 s.PriorityGain = 1f;
@@ -1186,7 +1188,8 @@ public sealed class Plugin : IDalamudPlugin
             if (s.Kind is ScreenPlacement.EmitterKind.Info
                     or ScreenPlacement.EmitterKind.Dampener
                     or ScreenPlacement.EmitterKind.HouseLight
-                    or ScreenPlacement.EmitterKind.PropSwap) continue;
+                    or ScreenPlacement.EmitterKind.PropSwap
+                    or ScreenPlacement.EmitterKind.GlassPane) continue;
             if (!string.Equals(ScreenPlacement.NormaliseChannel(s.Channel), ch, StringComparison.Ordinal))
                 continue;
 
@@ -1561,7 +1564,8 @@ public sealed class Plugin : IDalamudPlugin
                     if (s.Kind is ScreenPlacement.EmitterKind.Music
                         or ScreenPlacement.EmitterKind.Dampener
                         or ScreenPlacement.EmitterKind.HouseLight
-                        or ScreenPlacement.EmitterKind.PropSwap) continue;
+                        or ScreenPlacement.EmitterKind.PropSwap
+                        or ScreenPlacement.EmitterKind.GlassPane) continue;
                     if (!p.MatchesHouseId(s.HouseId)) continue;
                     if (checkOwned && Rooms.HasOwnedRoomFor(s.HouseId.ToString())) continue;
 
@@ -2384,7 +2388,8 @@ public sealed class Plugin : IDalamudPlugin
             var ps = drawScreensScratch[i];
             if (ps.Kind is ScreenPlacement.EmitterKind.Dampener
                     or ScreenPlacement.EmitterKind.HouseLight
-                    or ScreenPlacement.EmitterKind.PropSwap) continue;
+                    or ScreenPlacement.EmitterKind.PropSwap
+                    or ScreenPlacement.EmitterKind.GlassPane) continue;
             ApplySyncedPower(ps);
         }
         RefreshVideoChannelIndex(drawScreensScratch);
@@ -2467,6 +2472,39 @@ public sealed class Plugin : IDalamudPlugin
                 continue;
             }
 
+            if (s.Kind == ScreenPlacement.EmitterKind.GlassPane)
+            {
+                if (!s.Powered) continue;
+                drawList.Add(new ScreenRenderer.Panel(
+                    s.Position,
+                    s.AxisX,
+                    s.AxisYFor(0f),
+                    s.Opacity * entryFade,
+                    1f, 1f, 1f,
+                    s.Tint,
+                    s.EdgeSoftness,
+                    Vector2.One,
+                    false,
+                    s.Thickness,
+                    s.EdgeColour,
+                    0,
+                    0,
+                    Vector2.One,
+                    0f,
+                    0,
+                    ReceiveLighting: true,
+                    FixtureMode: 2,
+                    MountParams: new Vector4(
+                        Math.Clamp(s.GlassClarity, 0f, 0.95f),
+                        Math.Clamp(s.GlassFrost, 0f, 1f),
+                        Math.Clamp(s.GlassReflect, 0f, 1.5f),
+                        Math.Clamp(s.GlassRain, 0f, 1f)),
+                    GlassRainSpeed: Math.Clamp(s.GlassRainSpeed, 0.1f, 3.0f),
+                    GlassRainSill: Math.Clamp(s.GlassRainSill, 0f, 0.5f)));
+                anyReceiveLightingThisFrame = true;
+                continue;
+            }
+
             if (s.Kind is ScreenPlacement.EmitterKind.Dampener or ScreenPlacement.EmitterKind.PropSwap) continue;
 
             var isNeonTubes = s.Kind == ScreenPlacement.EmitterKind.Info
@@ -2515,7 +2553,8 @@ public sealed class Plugin : IDalamudPlugin
                 var offPanelAspect = s.Width / MathF.Max(s.HeightFor(0f), 0.0001f);
                 var (offUv, offClip) = FitUv(s.Fit, offPanelAspect, 0f);
 
-                if (receiveLight) anyReceiveLightingThisFrame = true;
+                var offGlassSheen = s.Kind == ScreenPlacement.EmitterKind.Video && !buildWindow.IsOpen;
+                if (receiveLight || offGlassSheen) anyReceiveLightingThisFrame = true;
                 drawList.Add(new ScreenRenderer.Panel(
                     s.Position,
                     s.AxisX,
@@ -2532,7 +2571,8 @@ public sealed class Plugin : IDalamudPlugin
 
                     0, offUv, 0f, (int)ScreenPlacement.Transition.Cut,
                     PowerAnim: offPowerAnim,
-                    ReceiveLighting: receiveLight));
+                    ReceiveLighting: receiveLight,
+                    OffGlassSheen: offGlassSheen));
                 continue;
             }
 
@@ -4989,7 +5029,8 @@ public sealed class Plugin : IDalamudPlugin
                     if (s.Kind is ScreenPlacement.EmitterKind.Info
                             or ScreenPlacement.EmitterKind.Dampener
                             or ScreenPlacement.EmitterKind.HouseLight
-                            or ScreenPlacement.EmitterKind.PropSwap) continue;
+                            or ScreenPlacement.EmitterKind.PropSwap
+                            or ScreenPlacement.EmitterKind.GlassPane) continue;
                     if (s.Audio is not { Sampled: true } aim) continue;
 
                     var slides = ExpandSources(s);

@@ -67,6 +67,24 @@ public sealed class ManifestScreen
     [JsonProperty("mountStandoff", NullValueHandling = NullValueHandling.Ignore)]
     public float? MountStandoff { get; set; }
 
+    [JsonProperty("glassClarity", NullValueHandling = NullValueHandling.Ignore)]
+    public float? GlassClarity { get; set; }
+
+    [JsonProperty("glassFrost", NullValueHandling = NullValueHandling.Ignore)]
+    public float? GlassFrost { get; set; }
+
+    [JsonProperty("glassReflect", NullValueHandling = NullValueHandling.Ignore)]
+    public float? GlassReflect { get; set; }
+
+    [JsonProperty("glassRain", NullValueHandling = NullValueHandling.Ignore)]
+    public float? GlassRain { get; set; }
+
+    [JsonProperty("glassRainSpeed", NullValueHandling = NullValueHandling.Ignore)]
+    public float? GlassRainSpeed { get; set; }
+
+    [JsonProperty("glassRainSill", NullValueHandling = NullValueHandling.Ignore)]
+    public float? GlassRainSill { get; set; }
+
     [JsonProperty("tint")] public float[]? Tint { get; set; }
 
     [JsonProperty("fitting")] public string Fitting { get; set; } = "letterbox";
@@ -197,6 +215,7 @@ public sealed class ManifestScreen
             "dampener" => ScreenPlacement.EmitterKind.Dampener,
             "houselight" => ScreenPlacement.EmitterKind.HouseLight,
             "propswap" => ScreenPlacement.EmitterKind.PropSwap,
+            "glasspane" or "glass" => ScreenPlacement.EmitterKind.GlassPane,
             "video" => ScreenPlacement.EmitterKind.Video,
             _ => AllMusicSources(srcs) ? ScreenPlacement.EmitterKind.Music : ScreenPlacement.EmitterKind.Video,
         };
@@ -221,7 +240,7 @@ public sealed class ManifestScreen
             DampenerAggression = DampenerAggression is { } da ? Math.Clamp(da, 0f, 100f) : 50f,
             PriorityGroup = ScreenPlacement.NormaliseChannel(PriorityGroup),
             Priority = Priority ?? 0,
-            AmbientLight = parsedKind == ScreenPlacement.EmitterKind.PropSwap
+            AmbientLight = parsedKind is ScreenPlacement.EmitterKind.PropSwap or ScreenPlacement.EmitterKind.GlassPane
                 ? false
                 : (AmbientLight ?? (parsedKind == ScreenPlacement.EmitterKind.Video || (isInfo && Brightness >= 0.95f))),
             LightColor = LightColor is { Length: >= 3 } lc
@@ -294,6 +313,12 @@ public sealed class ManifestScreen
             MountAngle = MountAngle is { } ma ? Math.Clamp(ma, -90f, 90f) : 0f,
             MountRungs = MountRungs is { } mr ? Math.Clamp(mr, 0, 6) : 2,
             MountStandoff = MountStandoff is { } ms ? Math.Clamp(ms, 0f, 0.30f) : 0f,
+            GlassClarity = GlassClarity is { } gc ? Math.Clamp(gc, 0f, 0.95f) : 0.08f,
+            GlassFrost = GlassFrost is { } gf ? Math.Clamp(gf, 0f, 1f) : 0f,
+            GlassReflect = GlassReflect is { } gr ? Math.Clamp(gr, 0f, 1.5f) : 0.65f,
+            GlassRain = GlassRain is { } grn ? Math.Clamp(grn, 0f, 1f) : 0f,
+            GlassRainSpeed = GlassRainSpeed is { } grs ? Math.Clamp(grs, 0.1f, 3.0f) : 1.0f,
+            GlassRainSill = GlassRainSill is { } grl ? Math.Clamp(grl, 0f, 0.5f) : 0f,
             Tint = Tint is { Length: >= 3 } t ? new Vector3(t[0], t[1], t[2]) : Vector3.One,
             Fit = isLegacyVideoFit
                 ? ScreenPlacement.Fitting.Letterbox
@@ -381,6 +406,12 @@ public sealed class ManifestScreen
             MountAngle = hasMount && s.Mount == ScreenPlacement.MountStyle.MetalRails ? Math.Clamp(s.MountAngle, -90f, 90f) : null,
             MountRungs = hasMount && s.Mount == ScreenPlacement.MountStyle.MetalRails ? Math.Clamp(s.MountRungs, 0, 6) : null,
             MountStandoff = hasMount && s.MountStandoff > 0.0005f ? Math.Clamp(s.MountStandoff, 0f, 0.30f) : null,
+            GlassClarity = s.Kind == ScreenPlacement.EmitterKind.GlassPane ? Math.Clamp(s.GlassClarity, 0f, 0.95f) : null,
+            GlassFrost = s.Kind == ScreenPlacement.EmitterKind.GlassPane ? Math.Clamp(s.GlassFrost, 0f, 1f) : null,
+            GlassReflect = s.Kind == ScreenPlacement.EmitterKind.GlassPane ? Math.Clamp(s.GlassReflect, 0f, 1.5f) : null,
+            GlassRain = s.Kind == ScreenPlacement.EmitterKind.GlassPane ? Math.Clamp(s.GlassRain, 0f, 1f) : null,
+            GlassRainSpeed = s.Kind == ScreenPlacement.EmitterKind.GlassPane && s.GlassRain > 0.005f ? Math.Clamp(s.GlassRainSpeed, 0.1f, 3.0f) : null,
+            GlassRainSill = s.Kind == ScreenPlacement.EmitterKind.GlassPane && s.GlassRain > 0.005f && s.GlassRainSill > 0.0005f ? Math.Clamp(s.GlassRainSill, 0f, 0.5f) : null,
             Tint = s.Tint == Vector3.One ? null : new[] { s.Tint.X, s.Tint.Y, s.Tint.Z },
             Fitting = s.Fit.ToString().ToLowerInvariant(),
             Dwell = s.DwellSeconds,

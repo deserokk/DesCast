@@ -90,6 +90,7 @@ public sealed class BuildWindow : Window
         "Sound Dampener",
         "House Light",
         "Prop Swap",
+        "Glass Pane",
     };
 
     private static readonly (ScreenPlacement.EmitterKind Kind, string Label, string Description, string DefaultName)[]
@@ -101,6 +102,7 @@ public sealed class BuildWindow : Window
             (ScreenPlacement.EmitterKind.HouseLight, "House Light",    "Lamps, spotlights, lasers, and stage lights", "House Light"),
             (ScreenPlacement.EmitterKind.Dampener,   "Sound Dampener", "3D quiet zone box",                        "Sound Dampener"),
             (ScreenPlacement.EmitterKind.PropSwap,   "Prop Swap",      "Swap vanilla housing props (Everkeep Bell)", "Prop Swap"),
+            (ScreenPlacement.EmitterKind.GlassPane,  "Glass Pane",     "Clear, tinted, frosted, or rainy window glass", "Glass Pane"),
         };
 
     private static readonly float[] PosStepPresets = { 0.01f, 0.05f, 0.25f };
@@ -174,9 +176,10 @@ public sealed class BuildWindow : Window
         "Sound Dampeners",
         "House Lights",
         "Prop Swaps",
+        "Glass Panes",
     };
 
-    private readonly bool[] kindExpanded = new bool[6];
+    private readonly bool[] kindExpanded = new bool[7];
     private readonly List<int> groupIndicesScratch = new();
 
     private static readonly string[] PriorityLabels = { "Low", "Normal", "High", "Top" };
@@ -1050,7 +1053,7 @@ public sealed class BuildWindow : Window
             dirty = true;
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Video Screen: synced video + audio · Poster / Sign: images, neon & notices · Music Player: room audio · Sound Dampener: 3D quiet zone · House Light: dimmable room light & lasers · Prop Swap: replace vanilla housing props");
+            ImGui.SetTooltip("Video Screen: synced video + audio · Poster / Sign: images, neon & notices · Music Player: room audio · Sound Dampener: 3D quiet zone · House Light: dimmable room light & lasers · Prop Swap: replace vanilla housing props · Glass Pane: window and partition glass");
 
         ImGui.SameLine(0f, gap);
         var roomAtCap = isSharedDraft && draftScreens.Count >= RoomService.MaxScreensPerRoom;
@@ -1139,6 +1142,155 @@ public sealed class BuildWindow : Window
                 plugin.PropSwaps.RedrawPresets(activePreset.Id);
             if (ImGui.IsItemHovered())
                 ImGui.SetTooltip("Force matching indoor furniture to reload right now");
+
+            Chrome.EndCard();
+        }
+        else if (s.Kind == ScreenPlacement.EmitterKind.GlassPane)
+        {
+            Chrome.BeginCard();
+            Chrome.SectionLabel("Glass Pane");
+
+            var presetGap = 4f * scale;
+            if (Chrome.NeonButton("Clear##gl_pre_clr", Neon.Accent))
+            {
+                s.Tint = new Vector3(0.82f, 0.91f, 0.96f);
+                s.GlassClarity = 0.06f;
+                s.GlassFrost = 0f;
+                s.GlassReflect = 0.65f;
+                s.GlassRain = 0f;
+                dirty = true;
+            }
+            ImGui.SameLine(0f, presetGap);
+            if (Chrome.NeonButton("Tinted##gl_pre_tnt", Neon.Accent))
+            {
+                s.Tint = new Vector3(0.14f, 0.18f, 0.22f);
+                s.GlassClarity = 0.45f;
+                s.GlassFrost = 0f;
+                s.GlassReflect = 0.85f;
+                s.GlassRain = 0f;
+                dirty = true;
+            }
+            ImGui.SameLine(0f, presetGap);
+            if (Chrome.NeonButton("Frosted##gl_pre_frs", Neon.Accent))
+            {
+                s.Tint = new Vector3(0.84f, 0.90f, 0.94f);
+                s.GlassClarity = 0.18f;
+                s.GlassFrost = 0.75f;
+                s.GlassReflect = 0.45f;
+                s.GlassRain = 0f;
+                dirty = true;
+            }
+            ImGui.SameLine(0f, presetGap);
+            if (Chrome.NeonButton("Rainy##gl_pre_rn", Neon.Accent))
+            {
+                s.Tint = new Vector3(0.74f, 0.85f, 0.95f);
+                s.GlassClarity = 0.06f;
+                s.GlassFrost = 0.08f;
+                s.GlassReflect = 0.85f;
+                s.GlassRain = 0.85f;
+                s.GlassRainSpeed = 1.0f;
+                dirty = true;
+            }
+
+            ImGui.Spacing();
+            var glTint = s.Tint;
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.ColorEdit3("Tint##gl_tint", ref glTint))
+            {
+                s.Tint = glTint;
+                dirty = true;
+            }
+
+            ImGui.Spacing();
+            BeginTwoCol("##gl_row1", halfW, gap);
+            ImGui.TextColored(Neon.Dim, "Tint Opacity");
+            var glClar = s.GlassClarity * 100f;
+            ImGui.SetNextItemWidth(halfW);
+            if (Chrome.SliderFloat("##gl_clar", ref glClar, 0f, 95f, "%.0f%%"))
+            {
+                s.GlassClarity = Math.Clamp(glClar / 100f, 0f, 0.95f);
+                dirty = true;
+            }
+
+            NextTwoCol(halfW, gap);
+            ImGui.TextColored(Neon.Dim, "Frost (Blur)");
+            var glFrost = s.GlassFrost * 100f;
+            ImGui.SetNextItemWidth(halfW);
+            if (Chrome.SliderFloat("##gl_frost", ref glFrost, 0f, 100f, "%.0f%%"))
+            {
+                s.GlassFrost = Math.Clamp(glFrost / 100f, 0f, 1f);
+                dirty = true;
+            }
+            EndTwoCol();
+
+            BeginTwoCol("##gl_row2", halfW, gap);
+            ImGui.TextColored(Neon.Dim, "Reflection");
+            var glRefl = s.GlassReflect * 100f;
+            ImGui.SetNextItemWidth(halfW);
+            if (Chrome.SliderFloat("##gl_refl", ref glRefl, 0f, 150f, "%.0f%%"))
+            {
+                s.GlassReflect = Math.Clamp(glRefl / 100f, 0f, 1.5f);
+                dirty = true;
+            }
+
+            NextTwoCol(halfW, gap);
+            ImGui.TextColored(Neon.Dim, "Rain Streaks");
+            var glRain = s.GlassRain * 100f;
+            ImGui.SetNextItemWidth(halfW);
+            if (Chrome.SliderFloat("##gl_rain", ref glRain, 0f, 100f, "%.0f%%"))
+            {
+                s.GlassRain = Math.Clamp(glRain / 100f, 0f, 1f);
+                dirty = true;
+            }
+            EndTwoCol();
+
+            if (s.GlassRain > 0.005f)
+            {
+                BeginTwoCol("##gl_rain_extra", halfW, gap);
+                ImGui.TextColored(Neon.Dim, "Rain Speed");
+                var glSpeed = s.GlassRainSpeed;
+                ImGui.SetNextItemWidth(halfW);
+                if (Chrome.SliderFloat("##gl_rspd", ref glSpeed, 0.10f, 3.00f, "%.2fx"))
+                {
+                    s.GlassRainSpeed = Math.Clamp(glSpeed, 0.10f, 3.00f);
+                    dirty = true;
+                }
+
+                NextTwoCol(halfW, gap);
+                ImGui.TextColored(Neon.Dim, "Sill Pool");
+                var sillPct = s.GlassRainSill * 100f;
+                var sillFmt = sillPct <= 0.05f ? "Off" : "%.1f%%";
+                ImGui.SetNextItemWidth(halfW);
+                if (Chrome.SliderFloat("##gl_rsill", ref sillPct, 0f, 50f, sillFmt))
+                {
+                    s.GlassRainSill = sillPct <= 0.05f ? 0f : Math.Clamp(sillPct / 100f, 0.001f, 0.5f);
+                    dirty = true;
+                }
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Height from the bottom edge where rain pools along a windowsill (0 = off).");
+                EndTwoCol();
+            }
+
+            BeginTwoCol("##gl_row3", halfW, gap);
+            ImGui.TextColored(Neon.Dim, "Thickness");
+            var glThick = s.Thickness;
+            ImGui.SetNextItemWidth(halfW);
+            if (Chrome.SliderFloat("##gl_thick", ref glThick, 0f, 0.15f, "%.3f m"))
+            {
+                s.Thickness = Math.Clamp(glThick, 0f, 0.15f);
+                dirty = true;
+            }
+
+            NextTwoCol(halfW, gap);
+            ImGui.TextColored(Neon.Dim, "Opacity");
+            var glOpa = s.Opacity * 100f;
+            ImGui.SetNextItemWidth(halfW);
+            if (Chrome.SliderFloat("##gl_opa", ref glOpa, 0f, 100f, "%.0f%%"))
+            {
+                s.Opacity = Math.Clamp(glOpa / 100f, 0f, 1f);
+                dirty = true;
+            }
+            EndTwoCol();
 
             Chrome.EndCard();
         }
@@ -2164,6 +2316,30 @@ public sealed class BuildWindow : Window
                 dirty = true;
             }
         }
+        else if (s.Kind == ScreenPlacement.EmitterKind.GlassPane)
+        {
+            ImGui.Spacing();
+            BeginTwoCol("##glass_wh", halfW, gap);
+            ImGui.TextColored(Neon.Dim, "Width (m)");
+            var gw = s.Width;
+            ImGui.SetNextItemWidth(halfW);
+            if (ImGui.DragFloat("##glw", ref gw, 0.02f, 0.1f, 30f, "%.2f"))
+            {
+                s.Width = Math.Clamp(gw, 0.1f, 30f);
+                dirty = true;
+            }
+
+            NextTwoCol(halfW, gap);
+            ImGui.TextColored(Neon.Dim, "Height (m)");
+            var gh = s.Height;
+            ImGui.SetNextItemWidth(halfW);
+            if (ImGui.DragFloat("##glh", ref gh, 0.02f, 0.1f, 30f, "%.2f"))
+            {
+                s.Height = Math.Clamp(gh, 0.1f, 30f);
+                dirty = true;
+            }
+            EndTwoCol();
+        }
         else if (s.Kind is ScreenPlacement.EmitterKind.Video or ScreenPlacement.EmitterKind.Info)
         {
             ImGui.Spacing();
@@ -2816,6 +2992,11 @@ public sealed class BuildWindow : Window
         if (!s.Powered) return ("Off", Neon.Dim);
         return s.Kind switch
         {
+            ScreenPlacement.EmitterKind.GlassPane =>
+                s.GlassRain > 0.05f ? ("Rainy Glass", Neon.Dim)
+                : s.GlassFrost > 0.05f ? ("Frosted Glass", Neon.Dim)
+                : s.GlassClarity > 0.18f ? ("Tinted Glass", Neon.Dim)
+                : ("Clear Glass", Neon.Dim),
             ScreenPlacement.EmitterKind.PropSwap =>
                 (plugin.PropSwaps.Error is not null || !plugin.PropSwaps.IsPresetAvailable(s.PropSwapId))
                     ? ("Unavailable", Neon.Amber)
@@ -2921,6 +3102,24 @@ public sealed class BuildWindow : Window
             s.FitToImage = false;
             s.Fit = ScreenPlacement.Fitting.Letterbox;
             s.AmbientLight = true;
+        }
+        else if (nextKind == ScreenPlacement.EmitterKind.GlassPane && prevKind != ScreenPlacement.EmitterKind.GlassPane)
+        {
+            s.AmbientLight = false;
+            s.FitToImage = false;
+            s.Tint = new Vector3(0.82f, 0.91f, 0.96f);
+            s.Thickness = 0.015f;
+            s.GlassClarity = 0.08f;
+            s.GlassFrost = 0f;
+            s.GlassReflect = 0.65f;
+            s.GlassRain = 0f;
+            s.GlassRainSpeed = 1.0f;
+            s.GlassRainSill = 0f;
+            if (MathF.Abs(s.Width - 3.0f) < 0.01f && MathF.Abs(s.Height - 1.6875f) < 0.01f)
+            {
+                s.Width = 2.0f;
+                s.Height = 2.0f;
+            }
         }
         else if (nextKind == ScreenPlacement.EmitterKind.PropSwap)
         {

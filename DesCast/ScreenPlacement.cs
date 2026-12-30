@@ -19,6 +19,7 @@ public class ScreenPlacement
         Dampener = 3,
         HouseLight = 4,
         PropSwap = 5,
+        GlassPane = 6,
     }
 
     public enum IdleScreenMode
@@ -269,6 +270,18 @@ public class ScreenPlacement
     public int MountRungs { get; set; } = 2;
 
     public float MountStandoff { get; set; } = 0f;
+
+    public float GlassClarity { get; set; } = 0.08f;
+
+    public float GlassFrost { get; set; } = 0f;
+
+    public float GlassReflect { get; set; } = 0.65f;
+
+    public float GlassRain { get; set; } = 0f;
+
+    public float GlassRainSpeed { get; set; } = 1.0f;
+
+    public float GlassRainSill { get; set; } = 0f;
 
     public float EdgeSoftness { get; set; } = 0f;
 
