@@ -285,6 +285,8 @@ public class ScreenPlacement
 
     public float CurveDegrees { get; set; } = 0f;
 
+    public bool Collision { get; set; } = false;
+
     public float EdgeSoftness { get; set; } = 0f;
 
     public float Brightness { get; set; } = 1.0f;

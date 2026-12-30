@@ -649,6 +649,95 @@ public sealed class Plugin : IDalamudPlugin
             return;
         }
 
+        if (args.Trim().StartsWith("collprobe", StringComparison.OrdinalIgnoreCase))
+        {
+            var cpTrimmed = args.Trim();
+            var cpSub = cpTrimmed.Length > "collprobe".Length
+                ? cpTrimmed["collprobe".Length..].Trim()
+                : string.Empty;
+            var parts = cpSub.Length > 0
+                ? cpSub.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+                : Array.Empty<string>();
+            var verb = parts.Length > 0 ? parts[0].ToLowerInvariant() : "dump";
+
+            var cpPath = System.IO.Path.Combine(PluginInterface.ConfigDirectory.FullName, "collprobe.log");
+
+            if (verb == "clear")
+            {
+                Collisions.ClearProbe();
+                var clearMsg = $"[{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss zzz}] clear (managedActive={Collisions.ActiveManagedCount})";
+                try
+                {
+                    if (!PluginInterface.ConfigDirectory.Exists) PluginInterface.ConfigDirectory.Create();
+                    System.IO.File.AppendAllText(cpPath, clearMsg + Environment.NewLine);
+                }
+                catch { }
+                Log.Information("[collprobe] " + clearMsg);
+                Chat.Print("DesCast: collprobe cleared.");
+                return;
+            }
+
+            if (verb == "test")
+            {
+                var lp = Objects.LocalPlayer;
+                if (lp is null)
+                {
+                    Chat.Print("DesCast: collprobe test requires a loaded character.");
+                    return;
+                }
+
+                var useBox = parts.Length >= 2 && parts[1].Equals("box", StringComparison.OrdinalIgnoreCase);
+                ulong? overrideLayer = null;
+                if (parts.Length >= 3)
+                {
+                    var rawHex = parts[2].StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+                        ? parts[2][2..]
+                        : parts[2];
+                    if (ulong.TryParse(rawHex, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out var parsed))
+                        overrideLayer = parsed;
+                }
+
+                var msg = Collisions.SpawnProbeWall(lp.Position, lp.Rotation, useBox, overrideLayer, null, null);
+                var logLine = $"[{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss zzz}] test: {msg}";
+                try
+                {
+                    if (!PluginInterface.ConfigDirectory.Exists) PluginInterface.ConfigDirectory.Create();
+                    System.IO.File.AppendAllText(cpPath, LogScrub.Clean(logLine) + Environment.NewLine);
+                }
+                catch { }
+                Log.Information("[collprobe] " + msg);
+                Chat.Print("DesCast: collprobe " + msg);
+                return;
+            }
+
+            var cam = Game.GetCamera();
+            Vector3? camFwd = null;
+            if (cam is { } c)
+            {
+                var mid = Vector4.Transform(new Vector4(0f, 0f, 0.5f, 1f), c.InverseViewProjection);
+                if (MathF.Abs(mid.W) > 1e-6f && float.IsFinite(mid.W))
+                    camFwd = new Vector3(mid.X, mid.Y, mid.Z) / mid.W - c.Position;
+            }
+
+            var dumpText = Collisions.DumpProbe(
+                cam?.Position,
+                camFwd,
+                Objects.LocalPlayer?.Position,
+                Objects.LocalPlayer?.Rotation);
+            Log.Information(dumpText.TrimEnd());
+            try
+            {
+                if (!PluginInterface.ConfigDirectory.Exists) PluginInterface.ConfigDirectory.Create();
+                System.IO.File.AppendAllText(cpPath, LogScrub.Clean(dumpText) + Environment.NewLine);
+                Chat.Print($"DesCast: collprobe dump saved to {cpPath}");
+            }
+            catch (Exception ex)
+            {
+                Chat.Print($"DesCast: collprobe logged to dalamud.log; file write failed: {ex.Message}");
+            }
+            return;
+        }
+
         if (args.Trim().Equals("ui", StringComparison.OrdinalIgnoreCase))
         {
             var size = ImGui.GetMainViewport().Size;
@@ -1376,6 +1465,7 @@ public sealed class Plugin : IDalamudPlugin
         TickDynamicLights();
         TickYardPrefetch();
         SyncPropSwaps();
+        SyncCollisions();
 
         if (System.Threading.Volatile.Read(ref videosWithAudio) == 0) return;
 
@@ -1672,6 +1762,8 @@ public sealed class Plugin : IDalamudPlugin
 
     internal readonly SpatialAudio Spatial = new();
     internal readonly WorldLightManager Lights = new();
+    internal readonly CollisionManager Collisions = new();
+    private readonly List<ScreenPlacement> collisionScreensScratch = new(32);
 
     private readonly object lightRequestsLock = new();
     private readonly List<WorldLightManager.LightRequest> lightRequestsStaging = new(WorldLightManager.MaxLights);
@@ -1687,9 +1779,29 @@ public sealed class Plugin : IDalamudPlugin
     private int glowLoadsInFlight;
     private long nextGlowLoadTicks;
 
+    private void SyncCollisions()
+    {
+        if (!Dormancy.Awake || !Config.Enabled || !ClientState.IsLoggedIn
+            || Condition[ConditionFlag.BetweenAreas] || Condition[ConditionFlag.BetweenAreas51])
+        {
+            Collisions.ClearAll();
+            return;
+        }
+
+        if (Game.GetLocation() is not { } loc)
+        {
+            Collisions.ClearAll();
+            return;
+        }
+
+        FillScreensHere(loc, collisionScreensScratch, poweredOnly: true);
+        Collisions.Sync(collisionScreensScratch, buildWindow.IsOpen ? buildWindow.SelectedScreen : null);
+    }
+
     private void OnTerritoryChanged(uint _)
     {
         Lights.ClearAll();
+        Collisions.ClearAll();
         activeEntryHouseId = 0;
         houseEnteredAtTicks = 0;
     }
@@ -1697,14 +1809,23 @@ public sealed class Plugin : IDalamudPlugin
     private void OnLogout(int _, int __)
     {
         Lights.ClearAll();
+        Collisions.ClearAll();
         activeEntryHouseId = 0;
         houseEnteredAtTicks = 0;
     }
 
     private void TickDynamicLights()
     {
-        if (!Dormancy.Awake || !Config.Enabled || !Config.EnableDynamicLights || !ClientState.IsLoggedIn
+        if (!Dormancy.Awake || !Config.Enabled || !ClientState.IsLoggedIn
             || Condition[ConditionFlag.BetweenAreas] || Condition[ConditionFlag.BetweenAreas51])
+        {
+            Lights.ClearAll();
+            Collisions.ClearAll();
+            lastLightTickStamp = 0;
+            return;
+        }
+
+        if (!Config.EnableDynamicLights)
         {
             Lights.ClearAll();
             lastLightTickStamp = 0;
@@ -1715,6 +1836,7 @@ public sealed class Plugin : IDalamudPlugin
         if (loc is not { } here)
         {
             Lights.ClearAll();
+            Collisions.ClearAll();
             lastLightTickStamp = 0;
             return;
         }
@@ -5515,6 +5637,7 @@ public sealed class Plugin : IDalamudPlugin
         ClientState.TerritoryChanged -= OnTerritoryChanged;
         ClientState.Logout -= OnLogout;
         try { Lights.ClearAll(); } catch { }
+        try { Collisions.Dispose(); } catch { }
         preUi.ClearFrameAndDeactivate();
         preUi.Dispose();
         propSwap.Dispose();

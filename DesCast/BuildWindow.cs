@@ -1303,6 +1303,9 @@ public sealed class BuildWindow : Window
             if (ImGui.IsItemHovered())
                 ImGui.SetTooltip("Bend horizontally into a cylinder (-180 to +180 deg). Positive curves edges toward the viewer (curved TV or wrap-around window backdrop); negative curves away.");
 
+            ImGui.Spacing();
+            DrawCollisionToggle(s, "##gl_coll", scale, ref dirty);
+
             Chrome.EndCard();
         }
         else if (s.Kind == ScreenPlacement.EmitterKind.Dampener)
@@ -2910,6 +2913,12 @@ public sealed class BuildWindow : Window
                         ImGui.SetTooltip("Bend horizontally into a cylinder (-180 to +180 deg). Positive curves edges toward the viewer (curved TV or wrap-around window backdrop); negative curves away.");
                 }
 
+                if (s.Kind is ScreenPlacement.EmitterKind.Video or ScreenPlacement.EmitterKind.Info)
+                {
+                    ImGui.Spacing();
+                    DrawCollisionToggle(s, "##app_coll", scale, ref dirty);
+                }
+
                 var tint = s.Tint;
                 ImGui.SetNextItemWidth(controlW);
                 if (ImGui.ColorEdit3("Tint", ref tint))
@@ -3165,6 +3174,26 @@ public sealed class BuildWindow : Window
                 if (MathF.Abs(s.LightOffset - 0.5f) < 0.05f) s.LightOffset = 0.35f;
             }
         }
+    }
+
+    private static void DrawCollisionToggle(ScreenPlacement s, string id, float scale, ref bool dirty)
+    {
+        var rowY = ImGui.GetCursorPosY();
+        var lineH = MathF.Max(20f * Chrome.TextScale, ImGui.GetTextLineHeight());
+        var textOffY = (lineH - ImGui.GetTextLineHeight()) * 0.5f;
+        var coll = s.Collision;
+        if (Chrome.Toggle(id, ref coll))
+        {
+            s.Collision = coll;
+            dirty = true;
+        }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Blocks horizontal movement and camera through this panel (upright panels only — never creates walkable floors). Paused for the selected device while Edit Devices is open.");
+        ImGui.SameLine(0f, 6f * scale);
+        ImGui.SetCursorPosY(rowY + textOffY);
+        ImGui.TextUnformatted("Solid Wall (Collision)");
+        if (s.Collision && MathF.Abs(s.Normal.Y) > 0.45f)
+            ImGui.TextColored(Neon.Amber, "Panel is tilted too flat — tilt upright to enable horizontal collision.");
     }
 
     private static bool AxisRow(string id, string label, float value, float step, float dragSpeed, out float next)
