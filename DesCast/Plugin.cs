@@ -30,6 +30,7 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService] internal static ICondition Condition { get; private set; } = null!;
     [PluginService] internal static IGameInteropProvider GameInterop { get; private set; } = null!;
     [PluginService] internal static ISigScanner SigScanner { get; private set; } = null!;
+    [PluginService] internal static IGameConfig GameConfig { get; private set; } = null!;
 
     [PluginService] internal static IKeyState Keys { get; private set; } = null!;
 
@@ -295,6 +296,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly PreUiComposite preUi;
     private readonly PropSwapManager propSwap;
     private readonly SkyManager skyManager;
+    private bool lastFocusMuted;
     internal PropSwapManager PropSwaps => propSwap;
     internal SkyManager Skies => skyManager;
     private readonly List<string> propSwapIdsScratch = new(4);
@@ -1523,6 +1525,7 @@ public sealed class Plugin : IDalamudPlugin
 
         TickDynamicLights();
         TickYardPrefetch();
+        UpdateFocusMute();
         SyncPropSwaps();
         SyncHouseSky();
         SyncCollisions();
@@ -1653,6 +1656,33 @@ public sealed class Plugin : IDalamudPlugin
         }
 
         propSwap.SyncHouseSwaps(here.Id, propSwapIdsScratch, keepHooksArmed: hasAnyKnown);
+    }
+
+    private unsafe bool ShouldMuteUnfocused()
+    {
+        if (Config.UnfocusedAudio == Configuration.UnfocusedAudioMode.KeepPlaying)
+            return false;
+
+        var fw = FFXIVClientStructs.FFXIV.Client.System.Framework.Framework.Instance();
+        if (fw == null || !fw->WindowInactive)
+            return false;
+
+        if (Config.UnfocusedAudio == Configuration.UnfocusedAudioMode.AlwaysMute)
+            return true;
+
+        var playInBg = GameConfig.System.TryGetBool(nameof(Dalamud.Game.Config.SystemConfigOption.IsSoundAlways), out var a) && a;
+        var bgmInBg = GameConfig.System.TryGetBool(nameof(Dalamud.Game.Config.SystemConfigOption.IsSoundBgmAlways), out var b) && b;
+        return !(playInBg && bgmInBg);
+    }
+
+    private void UpdateFocusMute()
+    {
+        var muted = ShouldMuteUnfocused();
+        VolumeControl.SetFocusMuted(muted);
+        if (muted == lastFocusMuted) return;
+        lastFocusMuted = muted;
+        foreach (var e in content.Values)
+            e.Video?.SetFocusMuted(muted);
     }
 
     private void SyncHouseSky()
@@ -5261,7 +5291,7 @@ public sealed class Plugin : IDalamudPlugin
         var bestGain = 0f;
         var bestMuffle = 1f;
         var bestDull = 1f;
-        var bestUserGain = VolumeControl.Gain * VolumeControl.MasterGain;
+        var bestUserGain = VolumeControl.FocusMuted ? 0f : VolumeControl.Gain * VolumeControl.MasterGain;
         var found = false;
 
         try

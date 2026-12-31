@@ -35,6 +35,9 @@ internal static class VolumeControl
 
     internal static volatile float Gain = 1f;
     internal static volatile float MasterGain = 1f;
+    internal static volatile bool FocusMuted;
+
+    internal static void SetFocusMuted(bool muted) => FocusMuted = muted;
 
     internal const int Step = 5;
 
@@ -169,7 +172,9 @@ internal static class VolumeControl
     internal static int SegmentsFor(ScreenPlacement s) => PercentFor(s) / Step;
 
     internal static float GainFor(ScreenPlacement s)
-        => (Levels.TryGetValue(KeyFor(s), out var level) ? Amplitude(level.SlideDb) : Gain) * MasterGain;
+        => FocusMuted
+            ? 0f
+            : (Levels.TryGetValue(KeyFor(s), out var level) ? Amplitude(level.SlideDb) : Gain) * MasterGain;
 
     internal static void SetMasterPercent(int percent)
     {

@@ -144,6 +144,8 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
 
     private int appliedVolume = -1;
 
+    private volatile bool focusMuted = VolumeControl.FocusMuted;
+
     private bool volumeSyncedPlaying;
 
     private Equalizer? eq;
@@ -557,14 +559,14 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
                 InstallEqualizer(player);
                 var (initVol, initPreampDb, initBoostDb) = ComputeAudioMix(
                     init.Gain, init.UserGain, init.TrimDb, eqInstalled);
-                if (!init.Primed) initVol = 0;
+                if (!init.Primed || focusMuted || VolumeControl.FocusMuted) initVol = 0;
                 player.Volume = initVol;
                 appliedVolume = initVol;
                 ApplyEqualizer(player, initPreampDb, initBoostDb);
             }
             else
             {
-                var startVol = volumePercent <= 0 ? 0 : Math.Clamp(volumePercent, 0, BaselineVolume);
+                var startVol = (volumePercent <= 0 || focusMuted || VolumeControl.FocusMuted) ? 0 : Math.Clamp(volumePercent, 0, BaselineVolume);
                 player.Volume = startVol;
                 appliedVolume = startVol;
                 InstallEqualizer(player);
@@ -885,6 +887,28 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
         }
     }
 
+    public void SetFocusMuted(bool muted)
+    {
+        if (focusMuted == muted) return;
+        focusMuted = muted;
+        if (stopping) return;
+        var p = player;
+        if (p is null) return;
+        try
+        {
+            if (muted)
+            {
+                appliedVolume = 0;
+                p.Volume = 0;
+            }
+            else
+            {
+                appliedVolume = -1;
+            }
+        }
+        catch { }
+    }
+
     public void SetWatched(bool watched)
     {
         isWatched = watched;
@@ -1156,7 +1180,7 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
         {
 
             var (volume, preampDb, extraBoostDb) = ComputeAudioMix(
-                spatialGain, aimUserGain, appliedTrimDb, eqInstalled);
+                spatialGain, (focusMuted || VolumeControl.FocusMuted) ? 0f : aimUserGain, appliedTrimDb, eqInstalled);
 
             var baseline = volume;
 

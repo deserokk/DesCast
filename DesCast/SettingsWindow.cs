@@ -346,6 +346,18 @@ public sealed class SettingsWindow : Window
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip("Starting volume for newly placed screens and radios you haven't adjusted yet.");
 
+        ImGui.Spacing();
+        var unfocusedIdx = (int)cfg.UnfocusedAudio;
+        string[] unfocusedLabels = { "Follow FFXIV (BGM)", "Always Mute", "Keep Playing" };
+        ImGui.SetNextItemWidth(MathF.Min(260f * Chrome.Scale, Chrome.CardInnerWidth));
+        if (ImGui.Combo("When Unfocused##unfocused-audio", ref unfocusedIdx, unfocusedLabels, unfocusedLabels.Length))
+        {
+            cfg.UnfocusedAudio = (Configuration.UnfocusedAudioMode)Math.Clamp(unfocusedIdx, 0, unfocusedLabels.Length - 1);
+            cfg.Save();
+        }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Controls DesCast video and music audio when FFXIV is not the active window. Follow FFXIV obeys System Configuration -> Play sounds when window is not active -> BGM.");
+
         Chrome.EndCard();
 
         Chrome.BeginCard();

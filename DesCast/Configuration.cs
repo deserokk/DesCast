@@ -49,7 +49,16 @@ public class Configuration : IPluginConfiguration
 
     public int VolumePercent { get; set; } = 25;
 
+    public enum UnfocusedAudioMode
+    {
+        FollowGame = 0,
+        AlwaysMute = 1,
+        KeepPlaying = 2,
+    }
+
     public int MasterVolumePercent { get; set; } = 100;
+
+    public UnfocusedAudioMode UnfocusedAudio { get; set; } = UnfocusedAudioMode.FollowGame;
 
     public int VolumeCurveVersion { get; set; }
 
