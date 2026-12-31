@@ -102,7 +102,7 @@ internal sealed class SpatialAudio
 
     private const double RadioLosIntervalMs = 80.0;
 
-    private readonly System.Collections.Generic.List<ScreenPlacement> activeDampenersScratch = new(8);
+    private readonly System.Collections.Generic.List<ScreenPlacement> allDampenersScratch = new(8);
     private long lastTickAt;
 
     private readonly Stopwatch clock = Stopwatch.StartNew();
@@ -148,14 +148,18 @@ internal sealed class SpatialAudio
         var budget = MaxProbesPerTick;
         var any = false;
 
-        activeDampenersScratch.Clear();
+        allDampenersScratch.Clear();
         for (var i = 0; i < screens.Count; i++)
         {
             var s = screens[i];
             if (s.Kind != ScreenPlacement.EmitterKind.Dampener) continue;
-            var inside = s.Enabled && s.Powered && s.ContainsPoint(ear);
-            s.DampenerContainsEar = inside;
-            if (inside) activeDampenersScratch.Add(s);
+            if (!s.Enabled || !s.Powered)
+            {
+                s.DampenerContainsEar = false;
+                continue;
+            }
+            s.DampenerContainsEar = s.ContainsPoint(ear);
+            allDampenersScratch.Add(s);
         }
 
         for (var i = 0; i < screens.Count; i++)
@@ -178,30 +182,50 @@ internal sealed class SpatialAudio
 
             var targetMult = 1f;
             var targetExtraMuffle = 0f;
-            if (activeDampenersScratch.Count > 0)
+            if (allDampenersScratch.Count > 0)
             {
                 var devName = s.Name.Trim();
-                var whitelisted = false;
-                ScreenPlacement? strongest = null;
-                for (var d = 0; d < activeDampenersScratch.Count; d++)
+                var earWhitelisted = false;
+                for (var d = 0; d < allDampenersScratch.Count; d++)
                 {
-                    var zone = activeDampenersScratch[d];
-                    for (var a = 0; a < zone.AllowedDevices.Count; a++)
+                    var zone = allDampenersScratch[d];
+                    if (!zone.DampenerContainsEar) continue;
+                    if (IsAllowedInZone(zone, devName))
                     {
-                        if (string.Equals(zone.AllowedDevices[a].Trim(), devName, StringComparison.OrdinalIgnoreCase))
-                        {
-                            whitelisted = true;
-                            aim.LastDampenerAggression = zone.DampenerAggression;
-                            break;
-                        }
+                        earWhitelisted = true;
+                        aim.LastDampenerAggression = zone.DampenerAggression;
+                        break;
                     }
-                    if (whitelisted) break;
-
-                    if (strongest is null || zone.DampenerStrength > strongest.DampenerStrength)
-                        strongest = zone;
                 }
 
-                if (!whitelisted && strongest is not null)
+                ScreenPlacement? strongest = null;
+                for (var d = 0; d < allDampenersScratch.Count; d++)
+                {
+                    var zone = allDampenersScratch[d];
+                    if (zone.DampenerContainsEar)
+                    {
+                        if (earWhitelisted) continue;
+                        if (zone.DampenerContainInside && zone.ContainsPoint(s.Position))
+                        {
+                            aim.LastDampenerAggression = zone.DampenerAggression;
+                            continue;
+                        }
+                        if (strongest is null || zone.DampenerStrength > strongest.DampenerStrength)
+                            strongest = zone;
+                    }
+                    else if (zone.DampenerContainInside && zone.ContainsPoint(s.Position))
+                    {
+                        if (IsAllowedInZone(zone, devName))
+                        {
+                            aim.LastDampenerAggression = zone.DampenerAggression;
+                            continue;
+                        }
+                        if (strongest is null || zone.DampenerStrength > strongest.DampenerStrength)
+                            strongest = zone;
+                    }
+                }
+
+                if (strongest is not null)
                 {
                     var strength = Math.Clamp(strongest.DampenerStrength / 100f, 0f, 1f);
                     targetMult = strength >= 0.999f ? 0f : MathF.Pow(1f - strength, 2.0f);
@@ -297,6 +321,16 @@ internal sealed class SpatialAudio
         var spent = clock.ElapsedTicks - started;
         Elapsed += spent;
         if (spent > WorstTick) WorstTick = spent;
+    }
+
+    private static bool IsAllowedInZone(ScreenPlacement zone, string devName)
+    {
+        for (var a = 0; a < zone.AllowedDevices.Count; a++)
+        {
+            if (string.Equals(zone.AllowedDevices[a].Trim(), devName, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
     }
 
     private static float Approach(float current, float target, float step)

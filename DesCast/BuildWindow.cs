@@ -1433,7 +1433,9 @@ public sealed class BuildWindow : Window
         {
             Chrome.BeginCard();
             Chrome.SectionLabel("Quiet Zone");
-            ImGui.TextWrapped("When your ears are inside this box, non-whitelisted audio fades down smoothly.");
+            ImGui.TextWrapped(s.DampenerContainInside
+                ? "2-way acoustic room: outside audio fades out when you enter, and speakers placed inside stay contained here."
+                : "1-way quiet zone: when your ears are inside this box, non-whitelisted audio fades down smoothly.");
             ImGui.Spacing();
 
             BeginTwoCol("##damp_sliders", halfW, gap);
@@ -1468,6 +1470,20 @@ public sealed class BuildWindow : Window
                               s.DampenerContainsEar ? "Listener INSIDE" : "Listener outside");
             ImGui.Spacing();
 
+            var containRowY = ImGui.GetCursorPosY();
+            var contain = s.DampenerContainInside;
+            if (Chrome.Toggle("##damp_contain", ref contain))
+            {
+                s.DampenerContainInside = contain;
+                dirty = true;
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("When ON, speakers physically inside this box automatically play inside without manual whitelisting, and fade to silence outside so room music does not bleed into the rest of the house.");
+            ImGui.SameLine(0f, 6f * scale);
+            ImGui.SetCursorPosY(containRowY + textOffsetY);
+            ImGui.TextUnformatted("Keep Inside Sounds In (2-Way Room)");
+            ImGui.Spacing();
+
             var candidates = new List<ScreenPlacement>();
             if (isSharedDraft)
             {
@@ -1487,11 +1503,27 @@ public sealed class BuildWindow : Window
                 }
             }
 
+            if (s.DampenerContainInside)
+            {
+                var insideNames = new List<string>();
+                for (var i = 0; i < candidates.Count; i++)
+                {
+                    if (s.ContainsPoint(candidates[i].Position))
+                        insideNames.Add(candidates[i].Name);
+                }
+                ImGui.PushStyleColor(ImGuiCol.Text, Neon.Dim);
+                ImGui.TextWrapped(insideNames.Count > 0
+                    ? $"Inside this room: {string.Join(", ", insideNames)}"
+                    : "Inside this room: none (move a speaker inside this box)");
+                ImGui.PopStyleColor();
+                ImGui.Spacing();
+            }
+
             var previewText = s.AllowedDevices.Count == 0
-                ? "None (mutes all)"
+                ? (s.DampenerContainInside ? "Auto (inside speakers only)" : "None (mutes all)")
                 : Ui.Count(s.AllowedDevices.Count, "device") + " allowed";
 
-            ImGui.TextColored(Neon.Dim, "Allowed Devices");
+            ImGui.TextColored(Neon.Dim, s.DampenerContainInside ? "Extra Allowed Devices (Overrides)" : "Allowed Devices");
             ImGui.SetNextItemWidth(innerW);
             if (ImGui.BeginCombo("##damp_whitelist", previewText))
             {
@@ -3244,6 +3276,7 @@ public sealed class BuildWindow : Window
                 s.Height = 4.0f;
                 s.Depth = 6.0f;
             }
+            s.DampenerContainInside = true;
         }
         else if (nextKind == ScreenPlacement.EmitterKind.HouseLight && prevKind != ScreenPlacement.EmitterKind.HouseLight)
         {

@@ -119,6 +119,9 @@ public sealed class ManifestScreen
     [JsonProperty("dampAggression", NullValueHandling = NullValueHandling.Ignore)]
     public float? DampenerAggression { get; set; }
 
+    [JsonProperty("dampContain", NullValueHandling = NullValueHandling.Ignore)]
+    public bool? DampenerContain { get; set; }
+
     [JsonProperty("priorityGroup", NullValueHandling = NullValueHandling.Ignore)]
     public string? PriorityGroup { get; set; }
 
@@ -263,6 +266,7 @@ public sealed class ManifestScreen
             AllowedDevices = AllowedDevices is not null ? new List<string>(AllowedDevices) : new List<string>(),
             DampenerStrength = DampenerStrength is { } ds ? Math.Clamp(ds, 0f, 100f) : 100f,
             DampenerAggression = DampenerAggression is { } da ? Math.Clamp(da, 0f, 100f) : 50f,
+            DampenerContainInside = DampenerContain ?? false,
             PriorityGroup = ScreenPlacement.NormaliseChannel(PriorityGroup),
             Priority = Priority ?? 0,
             AmbientLight = parsedKind is ScreenPlacement.EmitterKind.PropSwap
@@ -474,6 +478,7 @@ public sealed class ManifestScreen
                 : null,
             DampenerStrength = s.Kind == ScreenPlacement.EmitterKind.Dampener ? s.DampenerStrength : null,
             DampenerAggression = s.Kind == ScreenPlacement.EmitterKind.Dampener ? s.DampenerAggression : null,
+            DampenerContain = s.Kind == ScreenPlacement.EmitterKind.Dampener && s.DampenerContainInside ? true : null,
             PriorityGroup = s.PriorityGroup.Length > 0 ? s.PriorityGroup : null,
             Priority = s.Priority != 0 ? s.Priority : null,
             AmbientLight = s.Kind is ScreenPlacement.EmitterKind.Video or ScreenPlacement.EmitterKind.Info

@@ -131,6 +131,8 @@ public class ScreenPlacement
 
     public float DampenerAggression { get; set; } = 50f;
 
+    public bool DampenerContainInside { get; set; } = false;
+
     public static float DampenerRampSeconds(float aggression)
     {
         var a = Math.Clamp(aggression / 100f, 0f, 1f);
