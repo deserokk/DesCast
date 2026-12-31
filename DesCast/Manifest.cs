@@ -206,6 +206,24 @@ public sealed class ManifestScreen
     [JsonProperty("propSwap", NullValueHandling = NullValueHandling.Ignore)]
     public string? PropSwap { get; set; }
 
+    [JsonProperty("skyPreset", NullValueHandling = NullValueHandling.Ignore)]
+    public string? SkyPreset { get; set; }
+
+    [JsonProperty("skyTimeLocked", NullValueHandling = NullValueHandling.Ignore)]
+    public bool? SkyTimeLocked { get; set; }
+
+    [JsonProperty("skyTimeHour", NullValueHandling = NullValueHandling.Ignore)]
+    public float? SkyTimeHour { get; set; }
+
+    [JsonProperty("skyBrightness", NullValueHandling = NullValueHandling.Ignore)]
+    public float? SkyBrightness { get; set; }
+
+    [JsonProperty("skyLight", NullValueHandling = NullValueHandling.Ignore)]
+    public float? SkyLight { get; set; }
+
+    [JsonProperty("skyFog", NullValueHandling = NullValueHandling.Ignore)]
+    public float? SkyFog { get; set; }
+
     [JsonProperty("sources", ObjectCreationHandling = ObjectCreationHandling.Replace)]
     public List<string> Sources { get; set; } = new();
 
@@ -222,6 +240,7 @@ public sealed class ManifestScreen
             "houselight" => ScreenPlacement.EmitterKind.HouseLight,
             "propswap" => ScreenPlacement.EmitterKind.PropSwap,
             "glasspane" or "glass" => ScreenPlacement.EmitterKind.GlassPane,
+            "skyswap" or "sky" => ScreenPlacement.EmitterKind.SkySwap,
             "video" => ScreenPlacement.EmitterKind.Video,
             _ => AllMusicSources(srcs) ? ScreenPlacement.EmitterKind.Music : ScreenPlacement.EmitterKind.Video,
         };
@@ -246,7 +265,9 @@ public sealed class ManifestScreen
             DampenerAggression = DampenerAggression is { } da ? Math.Clamp(da, 0f, 100f) : 50f,
             PriorityGroup = ScreenPlacement.NormaliseChannel(PriorityGroup),
             Priority = Priority ?? 0,
-            AmbientLight = parsedKind is ScreenPlacement.EmitterKind.PropSwap or ScreenPlacement.EmitterKind.GlassPane
+            AmbientLight = parsedKind is ScreenPlacement.EmitterKind.PropSwap
+                or ScreenPlacement.EmitterKind.GlassPane
+                or ScreenPlacement.EmitterKind.SkySwap
                 ? false
                 : (AmbientLight ?? (parsedKind == ScreenPlacement.EmitterKind.Video || (isInfo && Brightness >= 0.95f))),
             LightColor = LightColor is { Length: >= 3 } lc
@@ -297,6 +318,14 @@ public sealed class ManifestScreen
             PropSwapId = !string.IsNullOrWhiteSpace(PropSwap)
                 ? PropSwap.Trim().ToLowerInvariant()
                 : PropSwapManager.DefaultPresetId,
+            SkyPresetId = !string.IsNullOrWhiteSpace(SkyPreset)
+                ? SkyPreset.Trim().ToLowerInvariant()
+                : SkyManager.DefaultPresetId,
+            SkyTimeLocked = SkyTimeLocked ?? false,
+            SkyTimeHour = SkyTimeHour is { } sth ? Math.Clamp(sth, 0f, 24f) : 21.0f,
+            SkyBrightness = SkyBrightness is { } sb ? Math.Clamp(sb, 0f, 1.5f) : 1.0f,
+            SkyLightBlend = SkyLight is { } sl ? Math.Clamp(sl, 0f, 1f) : 0f,
+            SkyFogBlend = SkyFog is { } sf ? Math.Clamp(sf, 0f, 1f) : 0f,
             HouseId = houseId,
             Position = new Vector3(At(Pos, 0), At(Pos, 1), At(Pos, 2)),
             RotationDegrees = new Vector3(At(Rot, 0), At(Rot, 1), At(Rot, 2)),
@@ -491,6 +520,22 @@ public sealed class ManifestScreen
             NeonGlow = s.Kind == ScreenPlacement.EmitterKind.Info && s.NeonGlow > 0.001f ? Math.Clamp(s.NeonGlow, 0f, 1f) : null,
             PropSwap = s.Kind == ScreenPlacement.EmitterKind.PropSwap
                 ? (string.IsNullOrWhiteSpace(s.PropSwapId) ? PropSwapManager.DefaultPresetId : s.PropSwapId.Trim().ToLowerInvariant())
+                : null,
+            SkyPreset = s.Kind == ScreenPlacement.EmitterKind.SkySwap
+                ? (string.IsNullOrWhiteSpace(s.SkyPresetId) ? SkyManager.DefaultPresetId : s.SkyPresetId.Trim().ToLowerInvariant())
+                : null,
+            SkyTimeLocked = s.Kind == ScreenPlacement.EmitterKind.SkySwap && s.SkyTimeLocked ? true : null,
+            SkyTimeHour = s.Kind == ScreenPlacement.EmitterKind.SkySwap && s.SkyTimeLocked
+                ? Math.Clamp(s.SkyTimeHour, 0f, 24f)
+                : null,
+            SkyBrightness = s.Kind == ScreenPlacement.EmitterKind.SkySwap && MathF.Abs(s.SkyBrightness - 1f) > 0.005f
+                ? Math.Clamp(s.SkyBrightness, 0f, 1.5f)
+                : null,
+            SkyLight = s.Kind == ScreenPlacement.EmitterKind.SkySwap && s.SkyLightBlend > 0.001f
+                ? Math.Clamp(s.SkyLightBlend, 0f, 1f)
+                : null,
+            SkyFog = s.Kind == ScreenPlacement.EmitterKind.SkySwap && s.SkyFogBlend > 0.001f
+                ? Math.Clamp(s.SkyFogBlend, 0f, 1f)
                 : null,
             Sources = new List<string>(s.Sources),
         };

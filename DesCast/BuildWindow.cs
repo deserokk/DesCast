@@ -91,6 +91,7 @@ public sealed class BuildWindow : Window
         "House Light",
         "Prop Swap",
         "Glass Pane",
+        "Exterior Sky",
     };
 
     private static readonly (ScreenPlacement.EmitterKind Kind, string Label, string Description, string DefaultName)[]
@@ -103,6 +104,7 @@ public sealed class BuildWindow : Window
             (ScreenPlacement.EmitterKind.Dampener,   "Sound Dampener", "3D quiet zone box",                        "Sound Dampener"),
             (ScreenPlacement.EmitterKind.PropSwap,   "Prop Swap",      "Swap vanilla housing props (Everkeep Bell)", "Prop Swap"),
             (ScreenPlacement.EmitterKind.GlassPane,  "Glass Pane",     "Clear, tinted, frosted, or rainy window glass", "Glass Pane"),
+            (ScreenPlacement.EmitterKind.SkySwap,    "Exterior Sky",   "Live vanilla skybox outside your windows", "Exterior Sky"),
         };
 
     private static readonly float[] PosStepPresets = { 0.01f, 0.05f, 0.25f };
@@ -177,9 +179,10 @@ public sealed class BuildWindow : Window
         "House Lights",
         "Prop Swaps",
         "Glass Panes",
+        "Exterior Skies",
     };
 
-    private readonly bool[] kindExpanded = new bool[7];
+    private readonly bool[] kindExpanded = new bool[8];
     private readonly List<int> groupIndicesScratch = new();
 
     private static readonly string[] PriorityLabels = { "Low", "Normal", "High", "Top" };
@@ -281,7 +284,7 @@ public sealed class BuildWindow : Window
     internal void DrawGizmo()
     {
         if (!IsOpen || Minimized || SelectedScreen is not { } s) { gizmo.Reset(); return; }
-        if (s.Kind == ScreenPlacement.EmitterKind.PropSwap) { gizmo.Reset(); return; }
+        if (s.Kind is ScreenPlacement.EmitterKind.PropSwap or ScreenPlacement.EmitterKind.SkySwap) { gizmo.Reset(); return; }
         if (plugin.Game.GetLocation() is not { } loc || !loc.Matches(s) || !plugin.Game.CanPlaceHere())
         {
             gizmo.Reset();
@@ -1142,6 +1145,124 @@ public sealed class BuildWindow : Window
                 plugin.PropSwaps.RedrawPresets(activePreset.Id);
             if (ImGui.IsItemHovered())
                 ImGui.SetTooltip("Force matching indoor furniture to reload right now");
+
+            Chrome.EndCard();
+        }
+        else if (s.Kind == ScreenPlacement.EmitterKind.SkySwap)
+        {
+            Chrome.BeginCard();
+            Chrome.SectionLabel("Exterior Sky");
+
+            var presets = SkyManager.Presets;
+            var presetLabels = new string[presets.Length];
+            for (var i = 0; i < presets.Length; i++) presetLabels[i] = presets[i].Label;
+            var presetIdx = Math.Max(0, SkyManager.PresetIndexOf(s.SkyPresetId));
+
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.Combo("Preset##sky_swap_preset", ref presetIdx, presetLabels, presetLabels.Length))
+            {
+                s.SkyPresetId = presets[presetIdx].Id;
+                dirty = true;
+            }
+
+            var activePreset = presets[presetIdx];
+            ImGui.Spacing();
+            ImGui.PushTextWrapPos(0f);
+            ImGui.TextColored(Neon.Dim, activePreset.Description);
+            ImGui.PopTextWrapPos();
+
+            if (plugin.Skies.Error is { } skyErr)
+            {
+                ImGui.Spacing();
+                ImGui.PushTextWrapPos(0f);
+                ImGui.TextColored(Neon.Amber, $"Exterior sky hook unavailable: {skyErr}");
+                ImGui.PopTextWrapPos();
+            }
+            else if (!plugin.Skies.IsPresetAvailable(activePreset.Id))
+            {
+                ImGui.Spacing();
+                ImGui.PushTextWrapPos(0f);
+                ImGui.TextColored(Neon.Amber, "Target vanilla sky asset is missing on this client install.");
+                ImGui.PopTextWrapPos();
+            }
+
+            ImGui.Spacing();
+            var skyRowY = ImGui.GetCursorPosY();
+            var skyLock = s.SkyTimeLocked;
+            if (Chrome.Toggle("##sky_lock_time", ref skyLock))
+            {
+                s.SkyTimeLocked = skyLock;
+                dirty = true;
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Hold the sky at a fixed Eorzea hour instead of following the live 24-hour cycle.");
+            ImGui.SameLine(0f, 6f * scale);
+            ImGui.SetCursorPosY(skyRowY + textOffsetY);
+            ImGui.TextUnformatted("Lock Sky Time");
+
+            if (s.SkyTimeLocked)
+            {
+                ImGui.Spacing();
+                var timeGap = 4f * scale;
+                if (Chrome.NeonButton("Dawn##sky_t_dawn", Neon.Accent)) { s.SkyTimeHour = 5.25f; dirty = true; }
+                ImGui.SameLine(0f, timeGap);
+                if (Chrome.NeonButton("Noon##sky_t_noon", Neon.Accent)) { s.SkyTimeHour = 12.0f; dirty = true; }
+                ImGui.SameLine(0f, timeGap);
+                if (Chrome.NeonButton("Dusk##sky_t_dusk", Neon.Accent)) { s.SkyTimeHour = 18.25f; dirty = true; }
+                ImGui.SameLine(0f, timeGap);
+                if (Chrome.NeonButton("Night##sky_t_night", Neon.Accent)) { s.SkyTimeHour = 22.0f; dirty = true; }
+
+                ImGui.Spacing();
+                var totalMins = (int)MathF.Round(((s.SkyTimeHour % 24f) + 24f) % 24f * 60f) % 1440;
+                var hh = totalMins / 60;
+                var mm = totalMins % 60;
+                ImGui.TextColored(Neon.Dim, $"Locked Hour ({hh:00}:{mm:00} ET)");
+                var skyHr = Math.Clamp(s.SkyTimeHour, 0f, 24f);
+                ImGui.SetNextItemWidth(controlW);
+                if (Chrome.SliderFloat("##sky_hour", ref skyHr, 0f, 24f, $"{hh:00}:{mm:00}"))
+                {
+                    s.SkyTimeHour = Math.Clamp(skyHr, 0f, 24f);
+                    dirty = true;
+                }
+            }
+
+            ImGui.Spacing();
+            BeginTwoCol("##sky_row1", halfW, gap);
+            ImGui.TextColored(Neon.Dim, "Sky Brightness");
+            var skyBr = s.SkyBrightness * 100f;
+            ImGui.SetNextItemWidth(halfW);
+            if (Chrome.SliderFloat("##sky_bright", ref skyBr, 0f, 150f, "%.0f%%"))
+            {
+                s.SkyBrightness = Math.Clamp(skyBr / 100f, 0f, 1.5f);
+                dirty = true;
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Dim the sky dome, clouds, and stars without fogging the room.");
+
+            NextTwoCol(halfW, gap);
+            ImGui.TextColored(Neon.Dim, "Room Light");
+            var skyLt = s.SkyLightBlend * 100f;
+            ImGui.SetNextItemWidth(halfW);
+            if (Chrome.SliderFloat("##sky_light", ref skyLt, 0f, 100f, "%.0f%%"))
+            {
+                s.SkyLightBlend = Math.Clamp(skyLt / 100f, 0f, 1f);
+                dirty = true;
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("0% keeps vanilla indoor lighting untouched; raise to blend outdoor sun/moonlight into the room.");
+            EndTwoCol();
+
+            ImGui.Spacing();
+            ImGui.TextColored(Neon.Dim, "Room Haze");
+            var skyFog = s.SkyFogBlend * 100f;
+            ImGui.SetNextItemWidth(controlW);
+            if (Chrome.SliderFloat("##sky_fog", ref skyFog, 0f, 100f, "%.0f%%"))
+            {
+                s.SkyFogBlend = Math.Clamp(skyFog / 100f, 0f, 1f);
+                dirty = true;
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("0% keeps indoor air clear; raise to blend outdoor atmospheric fog into the room.");
 
             Chrome.EndCard();
         }
@@ -2199,7 +2320,7 @@ public sealed class BuildWindow : Window
             Chrome.EndCard();
         }
 
-        if (s.Kind != ScreenPlacement.EmitterKind.PropSwap)
+        if (s.Kind is not (ScreenPlacement.EmitterKind.PropSwap or ScreenPlacement.EmitterKind.SkySwap))
         {
         Chrome.BeginCard();
         Chrome.SectionLabel(s.Kind is ScreenPlacement.EmitterKind.Music or ScreenPlacement.EmitterKind.HouseLight
@@ -3036,6 +3157,10 @@ public sealed class BuildWindow : Window
                 (plugin.PropSwaps.Error is not null || !plugin.PropSwaps.IsPresetAvailable(s.PropSwapId))
                     ? ("Unavailable", Neon.Amber)
                     : (PropSwapManager.FindPreset(s.PropSwapId)?.ShortLabel ?? "Prop Swap", Neon.Green),
+            ScreenPlacement.EmitterKind.SkySwap =>
+                (plugin.Skies.Error is not null || !plugin.Skies.IsPresetAvailable(s.SkyPresetId))
+                    ? ("Unavailable", Neon.Amber)
+                    : (SkyManager.FindPreset(s.SkyPresetId)?.ShortLabel ?? "Exterior Sky", Neon.Green),
             ScreenPlacement.EmitterKind.HouseLight =>
                 s.LightIntensity <= 0.001f
                     ? (s.LightVolumetric && s.LightShape == ScreenPlacement.HouseLightShape.Spot
@@ -3161,6 +3286,12 @@ public sealed class BuildWindow : Window
             s.AmbientLight = false;
             if (PropSwapManager.PresetIndexOf(s.PropSwapId) < 0)
                 s.PropSwapId = PropSwapManager.DefaultPresetId;
+        }
+        else if (nextKind == ScreenPlacement.EmitterKind.SkySwap)
+        {
+            s.AmbientLight = false;
+            if (SkyManager.PresetIndexOf(s.SkyPresetId) < 0)
+                s.SkyPresetId = SkyManager.DefaultPresetId;
         }
         else if (nextKind == ScreenPlacement.EmitterKind.Info && prevKind != ScreenPlacement.EmitterKind.Info)
         {

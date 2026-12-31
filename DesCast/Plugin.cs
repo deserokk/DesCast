@@ -29,6 +29,7 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService] internal static IChatGui Chat { get; private set; } = null!;
     [PluginService] internal static ICondition Condition { get; private set; } = null!;
     [PluginService] internal static IGameInteropProvider GameInterop { get; private set; } = null!;
+    [PluginService] internal static ISigScanner SigScanner { get; private set; } = null!;
 
     [PluginService] internal static IKeyState Keys { get; private set; } = null!;
 
@@ -293,7 +294,9 @@ public sealed class Plugin : IDalamudPlugin
     private readonly List<WorldLightManager.ActiveLightSnapshot> activeLightsScratch = new(WorldLightManager.MaxLights);
     private readonly PreUiComposite preUi;
     private readonly PropSwapManager propSwap;
+    private readonly SkyManager skyManager;
     internal PropSwapManager PropSwaps => propSwap;
+    internal SkyManager Skies => skyManager;
     private readonly List<string> propSwapIdsScratch = new(4);
     private readonly Dictionary<ulong, uint> propSwapHouseMasksScratch = new(4);
     private readonly List<ScreenRenderer.SceneLightData> sceneLightsScratch = new(WorldLightManager.MaxLights);
@@ -385,6 +388,7 @@ public sealed class Plugin : IDalamudPlugin
         Probe = new VideoProbe(Game, PluginInterface.ConfigDirectory.FullName);
         preUi = new PreUiComposite(GameInterop, Game, Renderer);
         propSwap = new PropSwapManager(GameInterop, Data);
+        skyManager = new SkyManager(SigScanner, GameInterop, Data);
 
         try { MediaFetch.TidyAtStartup(VideoCacheDirectory, LogVideo); } catch { }
         Deps = new Dependencies(PluginInterface.ConfigDirectory);
@@ -736,6 +740,58 @@ public sealed class Plugin : IDalamudPlugin
                 Chat.Print($"DesCast: collprobe logged to dalamud.log; file write failed: {ex.Message}");
             }
             return;
+        }
+
+        if (args.Trim().StartsWith("skyprobe", StringComparison.OrdinalIgnoreCase))
+        {
+            var spTrimmed = args.Trim();
+            var spSub = spTrimmed.Length > "skyprobe".Length
+                ? spTrimmed["skyprobe".Length..].Trim()
+                : string.Empty;
+            var parts = spSub.Length > 0
+                ? spSub.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+                : Array.Empty<string>();
+            var verb = parts.Length > 0 ? parts[0].ToLowerInvariant() : "dump";
+            var spPath = System.IO.Path.Combine(PluginInterface.ConfigDirectory.FullName, "skyprobe.log");
+
+            switch (verb)
+            {
+                case "time":
+                {
+                    if (parts.Length < 2
+                        || !float.TryParse(parts[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var hour))
+                    {
+                        Chat.Print("DesCast: skyprobe usage: /descast skyprobe time <0..24>");
+                        return;
+                    }
+                    var msg = SkyProbe.SetTimeHours(hour);
+                    try
+                    {
+                        if (!PluginInterface.ConfigDirectory.Exists) PluginInterface.ConfigDirectory.Create();
+                        System.IO.File.AppendAllText(spPath, $"[{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss zzz}] {msg}" + Environment.NewLine);
+                    }
+                    catch { }
+                    Log.Information("[skyprobe] " + msg);
+                    Chat.Print("DesCast: skyprobe " + msg);
+                    return;
+                }
+                default:
+                {
+                    var dumpText = SkyProbe.Dump(Data, ClientState.TerritoryType, Game.GetLocation(), skyManager, out var summary);
+                    Log.Information(dumpText.TrimEnd());
+                    try
+                    {
+                        if (!PluginInterface.ConfigDirectory.Exists) PluginInterface.ConfigDirectory.Create();
+                        System.IO.File.AppendAllText(spPath, LogScrub.Clean(dumpText) + Environment.NewLine);
+                        Chat.Print($"DesCast: skyprobe {summary} | saved to {spPath}");
+                    }
+                    catch (Exception ex)
+                    {
+                        Chat.Print($"DesCast: skyprobe {summary} | file write failed: {ex.Message}");
+                    }
+                    return;
+                }
+            }
         }
 
         if (args.Trim().Equals("ui", StringComparison.OrdinalIgnoreCase))
@@ -1207,7 +1263,8 @@ public sealed class Plugin : IDalamudPlugin
                     or ScreenPlacement.EmitterKind.Dampener
                     or ScreenPlacement.EmitterKind.HouseLight
                     or ScreenPlacement.EmitterKind.PropSwap
-                    or ScreenPlacement.EmitterKind.GlassPane) continue;
+                    or ScreenPlacement.EmitterKind.GlassPane
+                    or ScreenPlacement.EmitterKind.SkySwap) continue;
 
             var ch = ScreenPlacement.NormaliseChannel(s.Channel);
             var cs = Casts.ForChannel(ch);
@@ -1250,7 +1307,8 @@ public sealed class Plugin : IDalamudPlugin
                     or ScreenPlacement.EmitterKind.Dampener
                     or ScreenPlacement.EmitterKind.HouseLight
                     or ScreenPlacement.EmitterKind.PropSwap
-                    or ScreenPlacement.EmitterKind.GlassPane)
+                    or ScreenPlacement.EmitterKind.GlassPane
+                    or ScreenPlacement.EmitterKind.SkySwap)
             {
                 s.PriorityDucked = false;
                 s.PriorityGain = 1f;
@@ -1278,7 +1336,8 @@ public sealed class Plugin : IDalamudPlugin
                     or ScreenPlacement.EmitterKind.Dampener
                     or ScreenPlacement.EmitterKind.HouseLight
                     or ScreenPlacement.EmitterKind.PropSwap
-                    or ScreenPlacement.EmitterKind.GlassPane) continue;
+                    or ScreenPlacement.EmitterKind.GlassPane
+                    or ScreenPlacement.EmitterKind.SkySwap) continue;
             if (!string.Equals(ScreenPlacement.NormaliseChannel(s.Channel), ch, StringComparison.Ordinal))
                 continue;
 
@@ -1465,6 +1524,7 @@ public sealed class Plugin : IDalamudPlugin
         TickDynamicLights();
         TickYardPrefetch();
         SyncPropSwaps();
+        SyncHouseSky();
         SyncCollisions();
 
         if (System.Threading.Volatile.Read(ref videosWithAudio) == 0) return;
@@ -1595,6 +1655,59 @@ public sealed class Plugin : IDalamudPlugin
         propSwap.SyncHouseSwaps(here.Id, propSwapIdsScratch, keepHooksArmed: hasAnyKnown);
     }
 
+    private void SyncHouseSky()
+    {
+        if (!Config.Enabled || !ClientState.IsLoggedIn)
+        {
+            skyManager.SyncHouseSky(false, null, false, 21f, 1f, 0f, 0f);
+            return;
+        }
+
+        var loc = Game.GetLocation();
+        if (loc is null)
+        {
+            skyManager.SyncHouseSky(false, null, false, 21f, 1f, 0f, 0f);
+            return;
+        }
+
+        var here = loc.Value;
+        ScreenPlacement? active = null;
+        void Consider(IReadOnlyList<ScreenPlacement> list)
+        {
+            for (var i = 0; i < list.Count; i++)
+            {
+                var s = list[i];
+                if (!s.Enabled || !s.Powered || s.Kind != ScreenPlacement.EmitterKind.SkySwap || !here.Matches(s))
+                    continue;
+                if (active is null || s.Priority > active.Priority)
+                    active = s;
+            }
+        }
+
+        if (buildWindow.ActiveSharedDraftHouseId == here.Id)
+        {
+            Consider(buildWindow.ActiveSharedDraftScreens);
+        }
+        else
+        {
+            if (!Rooms.HasOwnedRoomFor(here.Id.ToString()))
+                Consider(Config.Screens);
+            Consider(Rooms.Screens);
+        }
+
+        if (active is null)
+            skyManager.SyncHouseSky(false, null, false, 21f, 1f, 0f, 0f);
+        else
+            skyManager.SyncHouseSky(
+                true,
+                active.SkyPresetId,
+                active.SkyTimeLocked,
+                active.SkyTimeHour,
+                active.SkyBrightness,
+                active.SkyLightBlend,
+                active.SkyFogBlend);
+    }
+
     private void CancelYardPrefetch()
     {
         var cts = yardPrefetchCts;
@@ -1655,7 +1768,8 @@ public sealed class Plugin : IDalamudPlugin
                         or ScreenPlacement.EmitterKind.Dampener
                         or ScreenPlacement.EmitterKind.HouseLight
                         or ScreenPlacement.EmitterKind.PropSwap
-                        or ScreenPlacement.EmitterKind.GlassPane) continue;
+                        or ScreenPlacement.EmitterKind.GlassPane
+                        or ScreenPlacement.EmitterKind.SkySwap) continue;
                     if (!p.MatchesHouseId(s.HouseId)) continue;
                     if (checkOwned && Rooms.HasOwnedRoomFor(s.HouseId.ToString())) continue;
 
@@ -2511,7 +2625,8 @@ public sealed class Plugin : IDalamudPlugin
             if (ps.Kind is ScreenPlacement.EmitterKind.Dampener
                     or ScreenPlacement.EmitterKind.HouseLight
                     or ScreenPlacement.EmitterKind.PropSwap
-                    or ScreenPlacement.EmitterKind.GlassPane) continue;
+                    or ScreenPlacement.EmitterKind.GlassPane
+                    or ScreenPlacement.EmitterKind.SkySwap) continue;
             ApplySyncedPower(ps);
         }
         RefreshVideoChannelIndex(drawScreensScratch);
@@ -2628,7 +2743,7 @@ public sealed class Plugin : IDalamudPlugin
                 continue;
             }
 
-            if (s.Kind is ScreenPlacement.EmitterKind.Dampener or ScreenPlacement.EmitterKind.PropSwap) continue;
+            if (s.Kind is ScreenPlacement.EmitterKind.Dampener or ScreenPlacement.EmitterKind.PropSwap or ScreenPlacement.EmitterKind.SkySwap) continue;
 
             var isNeonTubes = s.Kind == ScreenPlacement.EmitterKind.Info
                 && s.Thickness > 0.0005f
@@ -5640,6 +5755,7 @@ public sealed class Plugin : IDalamudPlugin
         try { Collisions.Dispose(); } catch { }
         preUi.ClearFrameAndDeactivate();
         preUi.Dispose();
+        skyManager.Dispose();
         propSwap.Dispose();
 
         PluginInterface.UiBuilder.Draw -= OnDraw;

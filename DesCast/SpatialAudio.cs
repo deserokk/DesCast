@@ -165,7 +165,8 @@ internal sealed class SpatialAudio
                     or ScreenPlacement.EmitterKind.Info
                     or ScreenPlacement.EmitterKind.HouseLight
                     or ScreenPlacement.EmitterKind.PropSwap
-                    or ScreenPlacement.EmitterKind.GlassPane)
+                    or ScreenPlacement.EmitterKind.GlassPane
+                    or ScreenPlacement.EmitterKind.SkySwap)
                 continue;
 
             any = true;

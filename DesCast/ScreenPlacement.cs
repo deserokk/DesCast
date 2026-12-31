@@ -20,6 +20,7 @@ public class ScreenPlacement
         HouseLight = 4,
         PropSwap = 5,
         GlassPane = 6,
+        SkySwap = 7,
     }
 
     public enum IdleScreenMode
@@ -194,6 +195,18 @@ public class ScreenPlacement
     public float NeonGlow { get; set; } = 0f;
 
     public string PropSwapId { get; set; } = PropSwapManager.DefaultPresetId;
+
+    public string SkyPresetId { get; set; } = SkyManager.DefaultPresetId;
+
+    public bool SkyTimeLocked { get; set; } = false;
+
+    public float SkyTimeHour { get; set; } = 21.0f;
+
+    public float SkyBrightness { get; set; } = 1.0f;
+
+    public float SkyLightBlend { get; set; } = 0f;
+
+    public float SkyFogBlend { get; set; } = 0f;
 
     [NonSerialized] internal float LastFade = 1f;
     [NonSerialized] internal bool LightDimmed;
