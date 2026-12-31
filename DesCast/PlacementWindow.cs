@@ -11,7 +11,7 @@ namespace DesCast;
 public sealed class PlacementWindow : Window
 {
     private readonly Plugin plugin;
-    private readonly Chrome.WindowScaler scaler = new(new Vector2(390, 320), new Vector2(430, 520), new Vector2(720, 1100));
+    private readonly Chrome.WindowScaler scaler = new(new Vector2(390, 320), new Vector2(430, 520), new Vector2(720, 1100), persistKey: "main");
 
     internal bool Minimized { get; set; }
 

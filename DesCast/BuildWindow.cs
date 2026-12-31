@@ -13,7 +13,7 @@ public sealed class BuildWindow : Window
 {
     private readonly Plugin plugin;
     private readonly ScreenGizmo gizmo = new();
-    private readonly Chrome.WindowScaler scaler = new(new Vector2(410, 420), new Vector2(460, 720), new Vector2(760, 1200));
+    private readonly Chrome.WindowScaler scaler = new(new Vector2(410, 420), new Vector2(460, 720), new Vector2(960, 1400), persistKey: "build");
     private int selected = -1;
     private bool showAppearance;
     private bool showChannelAdvanced;

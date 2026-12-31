@@ -13,7 +13,7 @@ namespace DesCast;
 public sealed class SettingsWindow : Window
 {
     private readonly Plugin plugin;
-    private readonly Chrome.WindowScaler scaler = new(new Vector2(640, 420), new Vector2(720, 540), new Vector2(1100, 1200));
+    private readonly Chrome.WindowScaler scaler = new(new Vector2(640, 420), new Vector2(720, 540), new Vector2(1100, 1200), persistKey: "settings");
     private Section section = Section.General;
     private string restoreBuffer = string.Empty;
     private string creatorBuffer = string.Empty;

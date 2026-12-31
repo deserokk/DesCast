@@ -40,6 +40,9 @@ public class Configuration : IPluginConfiguration
     [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
     public List<LightingPreset> LightingPresets { get; set; } = new();
 
+    [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
+    public Dictionary<string, Vector2> WindowSizes { get; set; } = new();
+
     public bool PrefetchYardImages { get; set; } = true;
 
     public int MaxImageEdge { get; set; } = ImageDecode.DefaultMaxEdge;

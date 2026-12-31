@@ -55,16 +55,20 @@ internal static class Chrome
         private readonly Vector2 default1x;
         private readonly Vector2 max1x;
         private readonly float initialUserScale;
+        private readonly string? persistKey;
+        private Vector2 persisted1x;
+        private bool sawSavedOnInit;
         private float lastScale;
         private Vector2 lastSize;
         private Vector2 expandedSize;
         private bool wasMinimized;
 
-        public WindowScaler(Vector2 min1x, Vector2 default1x, Vector2 max1x)
+        public WindowScaler(Vector2 min1x, Vector2 default1x, Vector2 max1x, string? persistKey = null)
         {
             this.min1x = min1x;
             this.default1x = default1x;
             this.max1x = max1x;
+            this.persistKey = persistKey;
             initialUserScale = UserScale;
         }
 
@@ -75,6 +79,19 @@ internal static class Chrome
             var cap = new Vector2(MathF.Max(320f, vp.X * 0.94f), MathF.Max(260f, vp.Y * 0.94f));
             var min = Vector2.Min(min1x * scale, cap);
             var max = Vector2.Max(Vector2.Min(max1x * scale, cap), min);
+
+            var initLoadedSaved = false;
+            if (lastScale <= 0f && !string.IsNullOrEmpty(persistKey)
+                && Plugin.UiConfig?.WindowSizes is { } map
+                && map.TryGetValue(persistKey, out var saved1x)
+                && saved1x.X > 1f && saved1x.Y > 1f)
+            {
+                saved1x = Vector2.Clamp(saved1x, min1x, max1x);
+                persisted1x = saved1x;
+                sawSavedOnInit = true;
+                expandedSize = Vector2.Clamp(saved1x * scale, min, max);
+                initLoadedSaved = true;
+            }
 
             if (minimized)
             {
@@ -110,11 +127,18 @@ internal static class Chrome
             }
             else if (lastScale <= 0f)
             {
-                var initial = Vector2.Clamp(default1x * scale, min, max);
-                var cond = MathF.Abs(UserScale - initialUserScale) >= 0.01f
-                    ? ImGuiCond.Always
-                    : ImGuiCond.FirstUseEver;
-                ImGui.SetNextWindowSize(initial, cond);
+                if (initLoadedSaved)
+                {
+                    ImGui.SetNextWindowSize(expandedSize, ImGuiCond.Always);
+                }
+                else
+                {
+                    var initial = Vector2.Clamp(default1x * scale, min, max);
+                    var cond = MathF.Abs(UserScale - initialUserScale) >= 0.01f
+                        ? ImGuiCond.Always
+                        : ImGuiCond.FirstUseEver;
+                    ImGui.SetNextWindowSize(initial, cond);
+                }
                 lastScale = scale;
             }
             else if (MathF.Abs(scale - lastScale) >= 0.01f)
@@ -131,6 +155,26 @@ internal static class Chrome
         {
             lastSize = size;
             if (!minimized) expandedSize = size;
+
+            if (!minimized && !wasMinimized
+                && !string.IsNullOrEmpty(persistKey)
+                && Plugin.UiConfig is { } cfg
+                && !ImGui.IsMouseDown(ImGuiMouseButton.Left)
+                && size.X > 1f && size.Y > 1f)
+            {
+                var norm = Vector2.Clamp(size / MathF.Max(Scale, 0.1f), min1x, max1x);
+                var matchesDefault = !sawSavedOnInit && persisted1x.X <= 1f
+                    && MathF.Abs(norm.X - default1x.X) < 2f
+                    && MathF.Abs(norm.Y - default1x.Y) < 2f;
+                if (!matchesDefault
+                    && (MathF.Abs(norm.X - persisted1x.X) >= 2f || MathF.Abs(norm.Y - persisted1x.Y) >= 2f))
+                {
+                    cfg.WindowSizes[persistKey] = norm;
+                    persisted1x = norm;
+                    sawSavedOnInit = true;
+                    cfg.Save();
+                }
+            }
         }
     }
 

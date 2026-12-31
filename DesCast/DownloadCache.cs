@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Net.Http;
@@ -12,9 +13,11 @@ internal sealed class DownloadCache
 {
     private readonly DirectoryInfo root;
 
-    private const long MaxBytes = 512L * 1024 * 1024;
+    private const long MaxBytes = 2L * 1024 * 1024 * 1024;
 
-    private static readonly TimeSpan Freshness = TimeSpan.FromHours(6);
+    private static readonly TimeSpan Freshness = TimeSpan.FromHours(24);
+
+    private readonly ConcurrentDictionary<string, byte> revalidating = new(StringComparer.Ordinal);
 
     private sealed class Meta
     {
@@ -79,31 +82,48 @@ internal sealed class DownloadCache
             }
         }
 
-        if (cached != null && meta != null && DateTimeOffset.UtcNow - meta.CheckedAt < Freshness)
+        if (cached != null && meta != null)
         {
             Touch(body);
-            return cached;
-        }
 
-        var (fresh, etag, lastModified) = await fetch(
-            cached != null ? meta?.ETag : null,
-            cached != null ? meta?.LastModified : null).ConfigureAwait(false);
-
-        if (fresh == null)
-        {
-            if (cached == null)
-                throw new InvalidOperationException(
-                    "The server reported no change, but nothing was cached to show.");
-
-            if (meta != null)
+            if (DateTimeOffset.UtcNow - meta.CheckedAt >= Freshness && revalidating.TryAdd(key, 0))
             {
-                meta.CheckedAt = DateTimeOffset.UtcNow;
-                WriteMeta(key, meta);
+                var capturedMeta = meta;
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        var (bgFresh, bgEtag, bgLastModified) = await fetch(
+                            capturedMeta.ETag,
+                            capturedMeta.LastModified).ConfigureAwait(false);
+                        if (bgFresh == null)
+                        {
+                            capturedMeta.CheckedAt = DateTimeOffset.UtcNow;
+                            WriteMeta(key, capturedMeta);
+                        }
+                        else
+                        {
+                            Store(key, url, bgFresh, bgEtag, bgLastModified);
+                        }
+                    }
+                    catch
+                    {
+                    }
+                    finally
+                    {
+                        revalidating.TryRemove(key, out _);
+                    }
+                });
             }
 
-            Touch(body);
             return cached;
         }
+
+        var (fresh, etag, lastModified) = await fetch(null, null).ConfigureAwait(false);
+
+        if (fresh == null)
+            throw new InvalidOperationException(
+                "The server reported no change, but nothing was cached to show.");
 
         Store(key, url, fresh, etag, lastModified);
         return fresh;
