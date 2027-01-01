@@ -3,7 +3,7 @@
     "Author": "deserokk",
     "Name": "DesHome",
     "InternalName": "DesCast",
-    "AssemblyVersion": "0.7.40.0",
+    "AssemblyVersion": "0.7.41.0",
     "Description": "World-space screens, signage, frosted/rainy glass, interactive sliding and swinging doors, volumetric lighting, skybox overrides, acoustic rooms, and synced video/audio for FFXIV housing — hidden cleanly behind walls and players with automatic room sharing.",
     "ApplicableVersion": "any",
     "RepoUrl": "https://github.com/deserokk/DesCast",

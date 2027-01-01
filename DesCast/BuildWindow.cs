@@ -1438,6 +1438,114 @@ public sealed class BuildWindow : Window
                 ImGui.SetTooltip("Bend horizontally into a cylinder (-180 to +180 deg). Positive curves edges toward the viewer (curved TV or wrap-around window backdrop); negative curves away.");
 
             ImGui.Spacing();
+            ImGui.TextColored(Neon.Dim, "Frame / Border");
+            var fSides = s.GlassFrameSides & 15;
+            var fGap = 4f * scale;
+            if (Chrome.NeonButton("Top##gl_ft", (fSides & 1) != 0 ? Neon.Accent : Neon.Dim, primary: (fSides & 1) != 0))
+            {
+                s.GlassFrameSides = fSides ^ 1;
+                dirty = true;
+            }
+            ImGui.SameLine(0f, fGap);
+            if (Chrome.NeonButton("Bottom##gl_fb", (fSides & 2) != 0 ? Neon.Accent : Neon.Dim, primary: (fSides & 2) != 0))
+            {
+                s.GlassFrameSides = fSides ^ 2;
+                dirty = true;
+            }
+            ImGui.SameLine(0f, fGap);
+            if (Chrome.NeonButton("Left##gl_fl", (fSides & 4) != 0 ? Neon.Accent : Neon.Dim, primary: (fSides & 4) != 0))
+            {
+                s.GlassFrameSides = fSides ^ 4;
+                dirty = true;
+            }
+            ImGui.SameLine(0f, fGap);
+            if (Chrome.NeonButton("Right##gl_fr", (fSides & 8) != 0 ? Neon.Accent : Neon.Dim, primary: (fSides & 8) != 0))
+            {
+                s.GlassFrameSides = fSides ^ 8;
+                dirty = true;
+            }
+            ImGui.SameLine(0f, fGap * 2f);
+            if (Chrome.NeonButton("All##gl_fall", fSides == 15 ? Neon.Green : Neon.Dim))
+            {
+                s.GlassFrameSides = 15;
+                dirty = true;
+            }
+            ImGui.SameLine(0f, fGap);
+            if (Chrome.NeonButton("None##gl_fnone", fSides == 0 ? Neon.Dim : Neon.Red))
+            {
+                s.GlassFrameSides = 0;
+                dirty = true;
+            }
+
+            if ((s.GlassFrameSides & 15) != 0)
+            {
+                ImGui.Spacing();
+                BeginTwoCol("##gl_frame_row", halfW, gap);
+                ImGui.TextColored(Neon.Dim, "Material");
+                var isMetal = s.GlassFrameStyle == ScreenPlacement.GlassFrameMaterial.Metal;
+                if (Chrome.NeonButton("Metal##gl_fmet", isMetal ? Neon.Accent : Neon.Dim, primary: isMetal))
+                {
+                    s.GlassFrameStyle = ScreenPlacement.GlassFrameMaterial.Metal;
+                    dirty = true;
+                }
+                ImGui.SameLine(0f, fGap);
+                if (Chrome.NeonButton("Wood##gl_fwod", !isMetal ? Neon.Accent : Neon.Dim, primary: !isMetal))
+                {
+                    s.GlassFrameStyle = ScreenPlacement.GlassFrameMaterial.Wood;
+                    dirty = true;
+                }
+
+                NextTwoCol(halfW, gap);
+                ImGui.TextColored(Neon.Dim, "Width");
+                var glFwCm = s.GlassFrameWidth * 100f;
+                ImGui.SetNextItemWidth(halfW);
+                if (Chrome.SliderFloat("##gl_fw", ref glFwCm, 1.0f, 12.0f, "%.1f cm"))
+                {
+                    s.GlassFrameWidth = Math.Clamp(glFwCm / 100f, 0.01f, 0.15f);
+                    dirty = true;
+                }
+                EndTwoCol();
+
+                var glFCol = s.GlassFrameColor;
+                ImGui.SetNextItemWidth(controlW);
+                if (ImGui.ColorEdit3("Frame Color##gl_fcol", ref glFCol))
+                {
+                    s.GlassFrameColor = new Vector3(
+                        Math.Clamp(glFCol.X, 0f, 1f),
+                        Math.Clamp(glFCol.Y, 0f, 1f),
+                        Math.Clamp(glFCol.Z, 0f, 1f));
+                    dirty = true;
+                }
+                if (Chrome.NeonButton("Black##gl_fp_blk", Neon.Dim))
+                {
+                    s.GlassFrameStyle = ScreenPlacement.GlassFrameMaterial.Metal;
+                    s.GlassFrameColor = new Vector3(0.08f, 0.08f, 0.09f);
+                    dirty = true;
+                }
+                ImGui.SameLine(0f, fGap);
+                if (Chrome.NeonButton("Steel##gl_fp_stl", Neon.Dim))
+                {
+                    s.GlassFrameStyle = ScreenPlacement.GlassFrameMaterial.Metal;
+                    s.GlassFrameColor = new Vector3(0.58f, 0.60f, 0.63f);
+                    dirty = true;
+                }
+                ImGui.SameLine(0f, fGap);
+                if (Chrome.NeonButton("Bronze##gl_fp_brz", Neon.Dim))
+                {
+                    s.GlassFrameStyle = ScreenPlacement.GlassFrameMaterial.Metal;
+                    s.GlassFrameColor = new Vector3(0.46f, 0.34f, 0.21f);
+                    dirty = true;
+                }
+                ImGui.SameLine(0f, fGap);
+                if (Chrome.NeonButton("Oak##gl_fp_oak", Neon.Dim))
+                {
+                    s.GlassFrameStyle = ScreenPlacement.GlassFrameMaterial.Wood;
+                    s.GlassFrameColor = new Vector3(0.36f, 0.23f, 0.13f);
+                    dirty = true;
+                }
+            }
+
+            ImGui.Spacing();
             DrawCollisionToggle(s, "##gl_coll", scale, ref dirty);
 
             DrawDoorSection(s, "gl", halfW, controlW, gap, scale, ref dirty);
@@ -3326,6 +3434,10 @@ public sealed class BuildWindow : Window
             s.GlassRainSpeed = 1.0f;
             s.GlassRainSill = 0f;
             s.GlassRainStatic = 0.35f;
+            s.GlassFrameSides = 0;
+            s.GlassFrameWidth = 0.035f;
+            s.GlassFrameStyle = ScreenPlacement.GlassFrameMaterial.Metal;
+            s.GlassFrameColor = new Vector3(0.16f, 0.17f, 0.19f);
             if (MathF.Abs(s.Width - 3.0f) < 0.01f && MathF.Abs(s.Height - 1.6875f) < 0.01f)
             {
                 s.Width = 2.0f;

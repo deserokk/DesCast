@@ -420,6 +420,10 @@ public sealed unsafe class GameView : IDisposable
         view.M44 = 1f;
 
         var proj = rc->ProjectionMatrix;
+
+        if (MathF.Abs(proj.M31) < 0.005f) proj.M31 = 0f;
+        if (MathF.Abs(proj.M32) < 0.005f) proj.M32 = 0f;
+
         var viewProj = view * proj;
 
         if (!Matrix4x4.Invert(viewProj, out var inv)) return null;

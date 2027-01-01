@@ -88,6 +88,18 @@ public sealed class ManifestScreen
     [JsonProperty("glassRainStatic", NullValueHandling = NullValueHandling.Ignore)]
     public float? GlassRainStatic { get; set; }
 
+    [JsonProperty("glassFrameSides", NullValueHandling = NullValueHandling.Ignore)]
+    public int? GlassFrameSides { get; set; }
+
+    [JsonProperty("glassFrameWidth", NullValueHandling = NullValueHandling.Ignore)]
+    public float? GlassFrameWidth { get; set; }
+
+    [JsonProperty("glassFrameStyle", NullValueHandling = NullValueHandling.Ignore)]
+    public string? GlassFrameStyle { get; set; }
+
+    [JsonProperty("glassFrameColor", NullValueHandling = NullValueHandling.Ignore)]
+    public float[]? GlassFrameColor { get; set; }
+
     [JsonProperty("curve", NullValueHandling = NullValueHandling.Ignore)]
     public float? Curve { get; set; }
 
@@ -410,6 +422,14 @@ public sealed class ManifestScreen
             GlassRainSpeed = GlassRainSpeed is { } grs ? Math.Clamp(grs, 0.1f, 3.0f) : 1.0f,
             GlassRainSill = GlassRainSill is { } grl ? Math.Clamp(grl, 0f, 0.5f) : 0f,
             GlassRainStatic = GlassRainStatic is { } grst ? Math.Clamp(grst, 0f, 1f) : 0.35f,
+            GlassFrameSides = GlassFrameSides is { } gfs ? (gfs & 15) : 0,
+            GlassFrameWidth = GlassFrameWidth is { } gfw ? Math.Clamp(gfw, 0.01f, 0.15f) : 0.035f,
+            GlassFrameStyle = GlassFrameStyle?.Trim().ToLowerInvariant() == "wood"
+                ? ScreenPlacement.GlassFrameMaterial.Wood
+                : ScreenPlacement.GlassFrameMaterial.Metal,
+            GlassFrameColor = GlassFrameColor is { Length: >= 3 } gfc
+                ? new Vector3(Math.Clamp(gfc[0], 0f, 1f), Math.Clamp(gfc[1], 0f, 1f), Math.Clamp(gfc[2], 0f, 1f))
+                : new Vector3(0.16f, 0.17f, 0.19f),
             CurveDegrees = Curve is { } cv ? Math.Clamp(cv, -180f, 180f) : 0f,
             Collision = Collision ?? false,
             DoorMode = DoorMode?.Trim().ToLowerInvariant() switch
@@ -547,6 +567,14 @@ public sealed class ManifestScreen
             GlassRainSpeed = s.Kind == ScreenPlacement.EmitterKind.GlassPane && s.GlassRain > 0.005f ? Math.Clamp(s.GlassRainSpeed, 0.1f, 3.0f) : null,
             GlassRainSill = s.Kind == ScreenPlacement.EmitterKind.GlassPane && s.GlassRain > 0.005f && s.GlassRainSill > 0.0005f ? Math.Clamp(s.GlassRainSill, 0f, 0.5f) : null,
             GlassRainStatic = s.Kind == ScreenPlacement.EmitterKind.GlassPane && s.GlassRain > 0.005f ? Math.Clamp(s.GlassRainStatic, 0f, 1f) : null,
+            GlassFrameSides = s.Kind == ScreenPlacement.EmitterKind.GlassPane && (s.GlassFrameSides & 15) != 0 ? (s.GlassFrameSides & 15) : null,
+            GlassFrameWidth = s.Kind == ScreenPlacement.EmitterKind.GlassPane && (s.GlassFrameSides & 15) != 0 ? Math.Clamp(s.GlassFrameWidth, 0.01f, 0.15f) : null,
+            GlassFrameStyle = s.Kind == ScreenPlacement.EmitterKind.GlassPane && (s.GlassFrameSides & 15) != 0
+                ? (s.GlassFrameStyle == ScreenPlacement.GlassFrameMaterial.Wood ? "wood" : "metal")
+                : null,
+            GlassFrameColor = s.Kind == ScreenPlacement.EmitterKind.GlassPane && (s.GlassFrameSides & 15) != 0
+                ? new[] { Math.Clamp(s.GlassFrameColor.X, 0f, 1f), Math.Clamp(s.GlassFrameColor.Y, 0f, 1f), Math.Clamp(s.GlassFrameColor.Z, 0f, 1f) }
+                : null,
             Curve = s.Kind is ScreenPlacement.EmitterKind.Video or ScreenPlacement.EmitterKind.Info or ScreenPlacement.EmitterKind.GlassPane
                 && MathF.Abs(s.CurveDegrees) > 0.05f
                 ? Math.Clamp(s.CurveDegrees, -180f, 180f)

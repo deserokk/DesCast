@@ -755,6 +755,101 @@ float4 SamplePanelTex(float2 pu, out bool outside)
     return Content.SampleLevel(LinearClamp, uv, 0);
 }
 
+float4 SampleContentAA(Texture2D tex, float2 uv, float2 dUvX, float2 dUvY)
+{
+    uint tw = 1, th = 1;
+    tex.GetDimensions(tw, th);
+    float2 texSz = float2((float)tw, (float)th);
+    float foot = max(length(dUvX * texSz), length(dUvY * texSz));
+
+    if (foot <= 1.25)
+        return tex.SampleLevel(LinearClamp, uv, 0);
+
+    if (foot <= 2.6)
+    {
+        float2 o1 = dUvX * 0.375 + dUvY * 0.125;
+        float2 o2 = -dUvX * 0.125 + dUvY * 0.375;
+        float4 t0 = tex.SampleLevel(LinearClamp, uv + o1, 0);
+        float4 t1 = tex.SampleLevel(LinearClamp, uv - o1, 0);
+        float4 t2 = tex.SampleLevel(LinearClamp, uv + o2, 0);
+        float4 t3 = tex.SampleLevel(LinearClamp, uv - o2, 0);
+        float3 rgbSum = t0.rgb * t0.a + t1.rgb * t1.a + t2.rgb * t2.a + t3.rgb * t3.a;
+        float aSum = t0.a + t1.a + t2.a + t3.a;
+        return float4(aSum > 1e-4 ? (rgbSum / aSum) : float3(0.0, 0.0, 0.0), aSum * 0.25);
+    }
+
+    float2 dx = dUvX;
+    float2 dy = dUvY;
+    if (foot > 10.0)
+    {
+        float sc = 10.0 / foot;
+        dx *= sc;
+        dy *= sc;
+    }
+
+    static const float kTap[4] = { -0.375, -0.125, 0.125, 0.375 };
+    static const float kW[4]   = {  0.75,   1.25,  1.25,  0.75 };
+    float3 rgbSum = float3(0.0, 0.0, 0.0);
+    float aSum = 0.0;
+    float wSum = 0.0;
+    [unroll] for (int iy = 0; iy < 4; iy++)
+    {
+        [unroll] for (int ix = 0; ix < 4; ix++)
+        {
+            float w = kW[ix] * kW[iy];
+            float4 s = tex.SampleLevel(LinearClamp, uv + dx * kTap[ix] + dy * kTap[iy], 0);
+            rgbSum += s.rgb * (s.a * w);
+            aSum += s.a * w;
+            wSum += w;
+        }
+    }
+    return float4(aSum > 1e-4 ? (rgbSum / aSum) : float3(0.0, 0.0, 0.0), aSum / wSum);
+}
+
+float3 ShadeGlassFrame(
+    float3 hitPos, float3 frameN, float3 dir, float2 screenUv,
+    float3 baseCol, bool isWood, float alongM, float acrossM,
+    float miterDim, float pxSizeM)
+{
+    float3 litEnv = EvaluateDynamicLighting(hitPos, frameN, screenUv);
+    float3 sceneSpec = EvaluateGlassSpecular(hitPos, frameN, dir);
+    float3 V = -dir;
+    float ndv = saturate(dot(frameN, V));
+    float3 R = reflect(dir, frameN);
+    float detailFade = 1.0 - smoothstep(0.004, 0.012, pxSizeM);
+
+    if (isWood)
+    {
+        float gWarp = sin(alongM * 5.2 + acrossM * 22.0) * 0.45 + sin(alongM * 13.7 - acrossM * 9.0) * 0.25;
+        float rings = sin((acrossM * 95.0 + gWarp * 3.8));
+        float fibers = sin(acrossM * 260.0 + alongM * 3.5) * 0.5 + 0.5;
+        float grain = (rings * 0.11 + (fibers - 0.5) * 0.07) * detailFade;
+        float3 woodCol = saturate(baseCol * (1.0 + grain)) * miterDim;
+        float fres = 0.04 + 0.18 * pow(1.0 - ndv, 4.0);
+        float3 env = lerp(float3(0.05, 0.05, 0.055), float3(0.24, 0.24, 0.26), smoothstep(0.10, 0.85, R.y)) * litEnv;
+        return saturate(woodCol * litEnv * 0.92 + fres * (env + sceneSpec * 0.45));
+    }
+
+    float brush = (sin(acrossM * 310.0 + sin(alongM * 8.0) * 0.6) * 0.045) * detailFade;
+    float3 metalCol = saturate(baseCol * (1.0 + brush)) * miterDim;
+    float luma = dot(metalCol, float3(0.2126, 0.7152, 0.0722));
+    float metallic = lerp(0.55, 0.92, smoothstep(0.08, 0.55, luma));
+    float gloss = lerp(0.32, 0.78, smoothstep(0.08, 0.55, luma));
+    float3 F0 = lerp(float3(0.05, 0.05, 0.05), metalCol, metallic);
+    float3 F = F0 + (1.0 - F0) * pow(1.0 - ndv, 4.0);
+
+    float ceilBand = smoothstep(0.12, 0.85, R.y);
+    float wallBand = 1.0 - abs(R.y);
+    float3 envBase = lerp(float3(0.04, 0.045, 0.055), float3(0.40, 0.41, 0.44), ceilBand)
+                   + float3(0.06, 0.065, 0.075) * wallBand * wallBand;
+    float3 keyDir = normalize(float3(0.32, 0.72, 0.62));
+    float keyGlint = pow(saturate(dot(R, keyDir)), lerp(10.0, 48.0, gloss)) * (0.24 + 0.42 * gloss);
+    float3 envRefl = (envBase + keyGlint) * litEnv;
+    float3 diff = metalCol * (1.0 - metallic * 0.82) * litEnv * 0.62;
+    float3 refl = F * (envRefl + sceneSpec * (0.55 + 0.55 * gloss));
+    return saturate(diff + refl);
+}
+
 float3 GradePanelRgb(float3 rgb, float3 hitPos, float3 hitN, float2 screenUv)
 {
     rgb *= Flags2.y;
@@ -1149,6 +1244,8 @@ float4 PSMain(VSOut i) : SV_Target
     float4 p = mul(float4(ndc, 0.5, 1.0), InvViewProj);
     p /= p.w;
     float3 dir = normalize(p.xyz - CamPos.xyz);
+    float3 dDirX = ddx(dir);
+    float3 dDirY = ddy(dir);
 
     float3 ax = AxisX.xyz;
     float3 ay = AxisY.xyz;
@@ -1740,6 +1837,23 @@ float4 PSMain(VSOut i) : SV_Target
 
     float3 hit = CamPos.xyz + dir * t;
 
+    float panelLx = max(length(ax), 1e-4);
+    float panelLy = max(length(ay), 1e-4);
+    float3 panelNy = ay / panelLy;
+    float pxSizeM = t * max(length(dDirX), length(dDirY));
+    float dirDotN = dot(dir, hitNormal);
+    float safeDotN = (abs(dirDotN) < 0.15) ? ((dirDotN >= 0.0) ? 0.15 : -0.15) : dirDotN;
+    float3 dHitX = t * (dDirX - dir * (dot(dDirX, hitNormal) / safeDotN));
+    float3 dHitY = t * (dDirY - dir * (dot(dDirY, hitNormal) / safeDotN));
+    float duX = dot(dHitX, surfNx) / panelLx;
+    float duY = dot(dHitY, surfNx) / panelLx;
+    float dvX = dot(dHitX, panelNy) / panelLy;
+    float dvY = dot(dHitY, panelNy) / panelLy;
+    float duPx = max(length(float2(duX, duY)), 1e-5);
+    float dvPx = max(length(float2(dvX, dvY)), 1e-5);
+    float2 dBaseUvX = float2(duX * 0.5, -dvX * 0.5);
+    float2 dBaseUvY = float2(duY * 0.5, -dvY * 0.5);
+
     // Occlusion. The hit point is projected with the game's own view-projection, so its
     // depth is directly comparable with the depth buffer without any linearisation.
     if (Flags.y < 0.5)
@@ -1747,12 +1861,28 @@ float4 PSMain(VSOut i) : SV_Target
         float4 clip = mul(float4(hit, 1.0), ViewProj);
         float ndcZ = clip.z / clip.w;
 
-        int2 dcoord = int2(i.uv * float2(Flags.z, Flags.w));
+        int2 maxD = int2((int)Flags.z - 1, (int)Flags.w - 1);
+        int2 dcoord = clamp(int2(i.uv * float2(Flags.z, Flags.w)), int2(0, 0), maxD);
         float scene = SceneDepth.Load(int3(dcoord, 0));
 
         // With reversed depth, nearer geometry holds the larger value.
-        bool occluded = (Flags.x > 0.5) ? (ndcZ < scene) : (ndcZ > scene);
+        bool rev = (Flags.x > 0.5);
+        bool occluded = rev ? (ndcZ < scene) : (ndcZ > scene);
         if (occluded) discard;
+
+        // Glass panes composite after TAA/DLAA against single-frame jittered SceneDepth.
+        // Guard thin foreground geometry (poles, mullions, frames) from strobing under
+        // sub-pixel depth jitter by yielding whenever an immediate cardinal neighbor is nearer.
+        if (Grade.w >= 4.5 && Grade.w < 5.5)
+        {
+            float sL = SceneDepth.Load(int3(clamp(dcoord + int2(-1,  0), int2(0, 0), maxD), 0));
+            float sR = SceneDepth.Load(int3(clamp(dcoord + int2( 1,  0), int2(0, 0), maxD), 0));
+            float sU = SceneDepth.Load(int3(clamp(dcoord + int2( 0, -1), int2(0, 0), maxD), 0));
+            float sD = SceneDepth.Load(int3(clamp(dcoord + int2( 0,  1), int2(0, 0), maxD), 0));
+            float nearN = rev ? max(max(sL, sR), max(sU, sD)) : min(min(sL, sR), min(sU, sD));
+            bool nOcc = rev ? (ndcZ < nearN) : (ndcZ > nearN);
+            if (nOcc) discard;
+        }
     }
 
     // Do not paint over the game UI. Bounding boxes not outlines, so it takes a rectangle
@@ -1802,18 +1932,90 @@ float4 PSMain(VSOut i) : SV_Target
         float rainAmt = clamp(MountParams.w, 0.0, 1.0);
         bool isGlassEdge = (halfT >= 0.0005) && (axis != 2);
 
+        float frameW = MountBounds.z;
+        int frameMask = (int)round(MountBounds.w);
+        bool hasFrame = (frameMask != 0) && (frameW > 0.001);
+        bool fTop = hasFrame && ((frameMask & 1) != 0);
+        bool fBot = hasFrame && ((frameMask & 2) != 0);
+        bool fLeft = hasFrame && ((frameMask & 4) != 0);
+        bool fRight = hasFrame && ((frameMask & 8) != 0);
+        bool isWood = (Curve.y > 0.5);
+        float3 frameBaseCol = Edge.rgb;
+
+        float dLeft = (1.0 + u) * panelLx;
+        float dRight = (1.0 - u) * panelLx;
+        float dBot = (1.0 + v) * panelLy;
+        float dTop = (1.0 - v) * panelLy;
+        float dT = fTop ? dTop : 1e6;
+        float dB = fBot ? dBot : 1e6;
+        float dL = fLeft ? dLeft : 1e6;
+        float dR = fRight ? dRight : 1e6;
+        float dHoriz = min(dT, dB);
+        float dVert = min(dL, dR);
+        float dEdge = min(dHoriz, dVert);
+        bool railHoriz = (dHoriz < dVert);
+
         if (isGlassEdge)
         {
+            bool sideFramed = hasFrame && (
+                ((axis == 0) && ((u < 0.0 && fLeft) || (u >= 0.0 && fRight) || dHoriz < frameW)) ||
+                ((axis == 1) && ((v >= 0.0 && fTop) || (v < 0.0 && fBot) || dVert < frameW)));
+            if (sideFramed)
+            {
+                float alongCap = (axis == 0) ? (v * panelLy) : (u * panelLx);
+                float3 capCol = ShadeGlassFrame(hit, hitNormal, dir, i.uv, frameBaseCol, isWood, alongCap, 0.0, 1.0, pxSizeM);
+                return float4(capCol, Center.w);
+            }
+
+            float edgeProjPx = (2.0 * halfT * abs(dot(hitNormal, -dir))) / max(pxSizeM, 1e-5);
+            float edgeVis = smoothstep(0.20, 1.80, edgeProjPx);
             float3 edgeLit = EvaluateDynamicLighting(hit, hitNormal, i.uv);
-            float3 edgeCol = Tint.rgb * (0.48 + 0.52 * edgeLit) + float3(0.14, 0.22, 0.22) * (0.4 + 0.6 * reflectAmt);
-            return float4(saturate(edgeCol), saturate(0.58 + clarity * 0.32) * Center.w);
+            float3 edgeCol = Tint.rgb * (0.48 + 0.52 * edgeLit)
+                           + float3(0.14, 0.22, 0.22) * ((0.4 + 0.6 * reflectAmt) * edgeVis);
+            if (edgeVis < 0.999 && (frost > 0.005 || rainAmt > 0.005) && LightMeta.y > 0.5)
+            {
+                float3 bg = SampleFrostedScene(i.uv, frost, float2(0.0, 0.0));
+                float3 calmBg = lerp(bg, bg * Tint.rgb + Tint.rgb * (0.10 * frost), saturate(clarity + frost * 0.18));
+                edgeCol = lerp(calmBg, edgeCol, edgeVis);
+                return float4(saturate(edgeCol), lerp(1.0, saturate(0.58 + clarity * 0.32), edgeVis) * Center.w);
+            }
+            return float4(saturate(edgeCol), saturate(lerp(clarity * 0.5, 0.58 + clarity * 0.32, edgeVis)) * Center.w);
         }
 
         float3 faceN = (dot(hitNormal, -dir) >= 0.0) ? hitNormal : -hitNormal;
-        float lx = max(length(ax), 1e-4);
-        float ly = max(length(ay), 1e-4);
+        float lx = panelLx;
+        float ly = panelLy;
         float3 nx = surfNx;
-        float3 ny = ay / ly;
+        float3 ny = panelNy;
+
+        float frameCov = 0.0;
+        float3 frameRgb = float3(0.0, 0.0, 0.0);
+        if (hasFrame)
+        {
+            float lipM = frameW - dEdge;
+            frameCov = smoothstep(-0.65, 0.65, lipM / max(pxSizeM, 1e-5));
+            if (frameCov > 0.001)
+            {
+                float3 railInDir = railHoriz
+                    ? ((dT < dB) ? -ny : ny)
+                    : ((dL < dR) ? nx : -nx);
+                float bevelW = min(frameW * 0.24, 0.007);
+                float inBevel = (1.0 - smoothstep(0.0, max(bevelW, 1e-4), max(lipM, 0.0))) * 0.42;
+                float outBevel = (1.0 - smoothstep(0.0, max(bevelW * 0.65, 1e-4), max(dEdge, 0.0))) * 0.28;
+                float3 frameN = normalize(faceN + railInDir * (inBevel - outBevel));
+                float detailFade = 1.0 - smoothstep(0.004, 0.012, pxSizeM);
+                float miterDim = 1.0;
+                if (dHoriz < frameW && dVert < frameW)
+                {
+                    float mDist = abs(dHoriz - dVert);
+                    miterDim = 1.0 - (1.0 - smoothstep(0.0005, 0.0025, mDist)) * 0.32 * detailFade;
+                }
+                float alongM = railHoriz ? (u * lx) : (v * ly);
+                frameRgb = ShadeGlassFrame(hit, frameN, dir, i.uv, frameBaseCol, isWood, alongM, dEdge, miterDim, pxSizeM);
+                if (frameCov >= 0.999)
+                    return float4(frameRgb, Center.w);
+            }
+        }
 
         float2 rainOff = float2(0.0, 0.0);
         float dropMask = 0.0;
@@ -1868,6 +2070,11 @@ float4 PSMain(VSOut i) : SV_Target
             }
         }
 
+        float rainDistFade = 1.0 - smoothstep(0.0045, 0.012, pxSizeM);
+        rainOff *= rainDistFade;
+        rainCaustic *= rainDistFade;
+        rainTopShade *= rainDistFade;
+
         float3 surfN = normalize(faceN + nx * (rainOff.x * 1.35) + ny * (rainOff.y * 1.35));
         float ndv = saturate(dot(surfN, -dir));
         float fresnel = pow(1.0 - ndv, 3.0);
@@ -1876,8 +2083,17 @@ float4 PSMain(VSOut i) : SV_Target
         float3 spec = EvaluateGlassSpecular(hit, surfN, dir) * reflectAmt;
         float3 sceneRefl = SampleSceneReflection(hit, reflDir, i.uv) * ((0.10 + 0.48 * fresnel) * reflectAmt);
         float envSheen = (0.04 + 0.16 * fresnel) * (0.45 + 0.55 * saturate(reflDir.y * 0.65 + 0.45)) * reflectAmt;
-        float rimDist = min(1.0 - abs(u), 1.0 - abs(v));
-        float rim = (1.0 - smoothstep(0.0, 0.016, rimDist)) * (0.24 + 0.30 * reflectAmt);
+        float rimPxX = max(0.0, 1.0 - abs(u)) / duPx;
+        float rimPxY = max(0.0, 1.0 - abs(v)) / dvPx;
+        float physRimX = 0.016 / duPx;
+        float physRimY = 0.016 / dvPx;
+        float effRimX = max(physRimX, 1.6);
+        float effRimY = max(physRimY, 1.6);
+        float rimX = (1.0 - smoothstep(0.0, effRimX, rimPxX)) * saturate(physRimX / effRimX)
+                   * (((u < 0.0 && fLeft) || (u >= 0.0 && fRight)) ? 0.0 : 1.0);
+        float rimY = (1.0 - smoothstep(0.0, effRimY, rimPxY)) * saturate(physRimY / effRimY)
+                   * (((v >= 0.0 && fTop) || (v < 0.0 && fBot)) ? 0.0 : 1.0);
+        float rim = max(rimX, rimY) * (0.24 + 0.30 * reflectAmt);
 
         float3 dropPop = (Tint.rgb * 0.35 + float3(0.65, 0.72, 0.80))
             * (rainCaustic * (0.28 + 0.28 * reflectAmt));
@@ -1928,6 +2144,9 @@ float4 PSMain(VSOut i) : SV_Target
             float edge = 1.0 - max(abs(u), abs(v));
             outCol.a *= smoothstep(0.0, Grade.z, edge);
         }
+
+        if (frameCov > 0.001)
+            outCol = lerp(outCol, float4(frameRgb, 1.0), frameCov);
 
         outCol.a *= Center.w;
         return outCol;
@@ -2007,7 +2226,7 @@ float4 PSMain(VSOut i) : SV_Target
 
             c = (Grade.w >= 1.5 && outside)
                 ? float4(0.0, 0.0, 0.0, 1.0)
-                : Content.SampleLevel(LinearClamp, uv, 0);
+                : SampleContentAA(Content, uv, dBaseUvX * Uv.xy, dBaseUvY * Uv.xy);
 
             // Blend into the next slide. Both are resident already so it costs one extra lookup.
             // Progress comes off the wall clock, so everyone in the room crosses over together.
@@ -2020,7 +2239,7 @@ float4 PSMain(VSOut i) : SV_Target
                 bool nOutside = (nuv.x < 0.0 || nuv.x > 1.0 || nuv.y < 0.0 || nuv.y > 1.0);
                 float4 nx = (Grade.w >= 1.5 && nOutside)
                     ? float4(0.0, 0.0, 0.0, 1.0)
-                    : NextContent.SampleLevel(LinearClamp, nuv, 0);
+                    : SampleContentAA(NextContent, nuv, dBaseUvX * Change.zw, dBaseUvY * Change.zw);
 
                 int mode = (int)Change.y;
                 float mix = progress;
@@ -2250,6 +2469,12 @@ float4 PSMain(VSOut i) : SV_Target
     {
         float edge = 1.0 - max(abs(u), abs(v));
         c.a *= smoothstep(0.0, Grade.z, edge);
+    }
+
+    if (halfT < 0.0005 && !hasExtruded)
+    {
+        float silPx = min(max(0.0, 1.0 - abs(u)) / duPx, max(0.0, 1.0 - abs(v)) / dvPx);
+        c.a *= smoothstep(0.0, 1.0, silPx);
     }
 
     c.a *= Center.w;
@@ -2854,6 +3079,9 @@ float4 PSBeam(VSOut i) : SV_Target
         float GlassRainSpeed = 1f,
         float GlassRainSill = 0f,
         float GlassRainStatic = 0.35f,
+        int GlassFrameSides = 0,
+        float GlassFrameWidth = 0.035f,
+        int GlassFrameStyle = 0,
         float CurveDegrees = 0f);
 
     public bool Render(
@@ -3049,14 +3277,18 @@ float4 PSBeam(VSOut i) : SV_Target
                         Osd = panel.Osd,
                         LoadBar = panel.LoadBar,
                         MountBounds = panel.FixtureMode == 2
-                            ? new Vector4(Math.Clamp(panel.GlassRainSill, 0f, 0.5f), Math.Clamp(panel.GlassRainStatic, 0f, 1f), 1f, 1f)
+                            ? new Vector4(
+                                Math.Clamp(panel.GlassRainSill, 0f, 0.5f),
+                                Math.Clamp(panel.GlassRainStatic, 0f, 1f),
+                                (panel.GlassFrameSides & 15) != 0 ? Math.Clamp(panel.GlassFrameWidth, 0.01f, 0.15f) : 0f,
+                                panel.GlassFrameSides & 15)
                             : (panel.MountBounds.Z > panel.MountBounds.X && panel.MountBounds.W > panel.MountBounds.Y
                                 ? panel.MountBounds
                                 : new Vector4(0f, 0f, 1f, 1f)),
                         MountParams = (panel.FixtureMode >= 2 || panel.MountParams.X > 0.01f)
                             ? panel.MountParams
                             : new Vector4(0.85f, 0.85f, 0f, 2f),
-                        Curve = new Vector4(effectiveCurveRad, 0f, 0f, 0f),
+                        Curve = new Vector4(effectiveCurveRad, panel.FixtureMode == 2 ? panel.GlassFrameStyle : 0f, 0f, 0f),
                     };
 
                     if (!TryGetScissor(panel, cam, width, height, expandForGlow: false, out var sx, out var sy, out var sw, out var sh))

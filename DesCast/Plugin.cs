@@ -2777,7 +2777,7 @@ public sealed class Plugin : IDalamudPlugin
                     Vector2.One,
                     false,
                     s.Thickness,
-                    s.EdgeColour,
+                    s.GlassFrameColor,
                     0,
                     0,
                     Vector2.One,
@@ -2793,6 +2793,9 @@ public sealed class Plugin : IDalamudPlugin
                     GlassRainSpeed: Math.Clamp(s.GlassRainSpeed, 0.1f, 3.0f),
                     GlassRainSill: Math.Clamp(s.GlassRainSill, 0f, 0.5f),
                     GlassRainStatic: Math.Clamp(s.GlassRainStatic, 0f, 1f),
+                    GlassFrameSides: s.GlassFrameSides & 15,
+                    GlassFrameWidth: Math.Clamp(s.GlassFrameWidth, 0.01f, 0.15f),
+                    GlassFrameStyle: (int)s.GlassFrameStyle,
                     CurveDegrees: Math.Clamp(s.CurveDegrees, -180f, 180f)));
                 DoorManager.AppendHandlePanels(s, gdPos, gdAx, gdAy, entryFade, drawList);
                 anyReceiveLightingThisFrame = true;

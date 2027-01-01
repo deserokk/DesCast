@@ -335,6 +335,16 @@ public class ScreenPlacement
 
     public float GlassRainStatic { get; set; } = 0.35f;
 
+    public enum GlassFrameMaterial { Metal = 0, Wood = 1 }
+
+    public int GlassFrameSides { get; set; } = 0;
+
+    public float GlassFrameWidth { get; set; } = 0.035f;
+
+    public GlassFrameMaterial GlassFrameStyle { get; set; } = GlassFrameMaterial.Metal;
+
+    public Vector3 GlassFrameColor { get; set; } = new(0.16f, 0.17f, 0.19f);
+
     public float CurveDegrees { get; set; } = 0f;
 
     public bool Collision { get; set; } = false;
