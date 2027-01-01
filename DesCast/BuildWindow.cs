@@ -2371,6 +2371,14 @@ public sealed class BuildWindow : Window
                     ImGui.SetTooltip(NoticeTooltip);
             }
 
+            ImGui.SameLine(0f, 8f * scale);
+            if (Chrome.IconPill("##build-sources-help", FontAwesomeIcon.InfoCircle, frameH, Neon.Accent))
+                plugin.OpenSourcesHelp(s.Kind == ScreenPlacement.EmitterKind.Music
+                    ? SourcesHelpWindow.Tab.Casting
+                    : SourcesHelpWindow.Tab.Images);
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("What links & image formats work?");
+
             var rotates = s.Sources.Count > 1
                           || (s.Sources.Count == 1 && Albums.IsAlbum(s.Sources[0])
                               && plugin.Albums.CountFor(s.Sources[0]) > 1);

@@ -799,7 +799,7 @@ public sealed class RemoteWindow : Window
                     else
                     {
                         var pasteBox = ImGui.GetFrameHeight();
-                        var pasteReserve = pasteBox + 6f * Chrome.Scale;
+                        var pasteReserve = pasteBox * 2f + 12f * Chrome.Scale;
                         ImGui.SetNextItemWidth(MathF.Max(120f, ImGui.GetContentRegionAvail().X - pasteReserve));
                         var edited = ImGui.InputTextWithHint("##link", "Paste a link...", ref linkBuffer, 2048);
                         var deactivatedAfterEdit = ImGui.IsItemDeactivatedAfterEdit();
@@ -818,6 +818,12 @@ public sealed class RemoteWindow : Window
                         }
                         if (ImGui.IsItemHovered())
                             ImGui.SetTooltip("Paste link from clipboard");
+
+                        ImGui.SameLine(0f, 6f * Chrome.Scale);
+                        if (Chrome.IconPill("##sources-help", FontAwesomeIcon.InfoCircle, pasteBox, Neon.Accent))
+                            plugin.OpenSourcesHelp(SourcesHelpWindow.Tab.Casting);
+                        if (ImGui.IsItemHovered())
+                            ImGui.SetTooltip("What sites & links work?");
 
                         var trimmed = linkBuffer.Trim();
                         if (edited || pastedClipboard || !string.Equals(linkBuffer, lastInputText, StringComparison.Ordinal))

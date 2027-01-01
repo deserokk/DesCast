@@ -99,6 +99,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly SettingsWindow settingsWindow;
     private readonly RemoteWindow remoteWindow;
     private readonly RadioWindow radioWindow;
+    private readonly SourcesHelpWindow sourcesHelpWindow;
     private bool onboardingDismissed;
 
     internal bool SettingsWindowOpen
@@ -335,6 +336,7 @@ public sealed class Plugin : IDalamudPlugin
     private void OpenRadioFor(ScreenPlacement? target) => radioWindow.OpenFor(target);
     internal void OpenQueueFor(ScreenPlacement? target) => remoteWindow.OpenQueueFor(target);
     internal void OpenBuild() { buildWindow.IsOpen = true; buildWindow.Minimized = false; }
+    internal void OpenSourcesHelp(SourcesHelpWindow.Tab tab) => sourcesHelpWindow.OpenTab(tab);
     private void OpenMain() { placementWindow.IsOpen = true; placementWindow.Minimized = false; }
     private void OpenSettings() { settingsWindow.IsOpen = true; settingsWindow.Minimized = false; }
 
@@ -405,11 +407,13 @@ public sealed class Plugin : IDalamudPlugin
         settingsWindow = new SettingsWindow(this);
         remoteWindow = new RemoteWindow(this);
         radioWindow = new RadioWindow(this);
+        sourcesHelpWindow = new SourcesHelpWindow(this);
         windows.AddWindow(placementWindow);
         windows.AddWindow(buildWindow);
         windows.AddWindow(settingsWindow);
         windows.AddWindow(remoteWindow);
         windows.AddWindow(radioWindow);
+        windows.AddWindow(sourcesHelpWindow);
 
         Commands.AddHandler(CommandName, new CommandInfo(OnCommand)
         {
@@ -3603,7 +3607,7 @@ public sealed class Plugin : IDalamudPlugin
 
                 var maxEdge = Config.MaxImageEdge;
 
-                var animation = AnimatedImage.IsGif(bytes)
+                var animation = AnimatedImage.IsAnimatedCandidate(bytes)
                     ? AnimatedImage.Decode(bytes, System.IO.Path.GetFileName(path),
                                            AnimatedImage.DefaultBudgetBytes, maxEdge)
                     : null;
@@ -3630,8 +3634,9 @@ public sealed class Plugin : IDalamudPlugin
                         entry.AmbientRgb = ImageDecode.SampleBgraAmbientRgb(scaled, sw, sh);
                         entry.OpaqueBounds = ImageDecode.SampleBgraOpaqueBounds(scaled, sw, sh);
                         wrap = ImageDecode.Upload(scaled, sw, sh, $"DesCast {System.IO.Path.GetFileName(path)}");
-                        entry.Note = $"Scaled from {ow}×{oh} to {sw}×{sh} — "
-                                   + $"{(long)ow * oh * 4 / (1024 * 1024)} MB down to {(long)sw * sh * 4 / (1024 * 1024)} MB.";
+                        if (sw != ow || sh != oh)
+                            entry.Note = $"Scaled from {ow}×{oh} to {sw}×{sh} — "
+                                       + $"{(long)ow * oh * 4 / (1024 * 1024)} MB down to {(long)sw * sh * 4 / (1024 * 1024)} MB.";
                     }
                     else
                     {
