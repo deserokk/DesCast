@@ -25,10 +25,10 @@ public sealed class SourcesHelpWindow : Window
 
     private readonly Plugin plugin;
     private readonly Chrome.WindowScaler scaler = new(
-        new Vector2(480, 420),
-        new Vector2(560, 580),
-        new Vector2(900, 960),
-        persistKey: "sources-help");
+        new Vector2(440, 380),
+        new Vector2(760, 740),
+        new Vector2(1280, 1100),
+        persistKey: "sources-help-v2");
 
     private Tab activeTab = Tab.Casting;
     private string searchQuery = string.Empty;
@@ -182,10 +182,11 @@ public sealed class SourcesHelpWindow : Window
                 ImGui.SetTooltip("Clear search");
         }
 
-        ImGui.TextColored(
-            Neon.Dim,
+        ImGui.PushStyleColor(ImGuiCol.Text, Neon.Dim);
+        ImGui.TextWrapped(
             "Pulled straight from your installed yt-dlp. Weird niche sites are best-effort; some "
             + "want logins or break the moment a site updates.");
+        ImGui.PopStyleColor();
 
         if (ytDlpPath is null)
         {
@@ -225,8 +226,13 @@ public sealed class SourcesHelpWindow : Window
 
         if (ytDlpPath is not null && !loading && error is null)
         {
-            var listH = MathF.Max(170f * scale, ImGui.GetContentRegionAvail().Y - 4f * scale);
-            if (ImGui.BeginChild("##ytdlp-sites", new Vector2(0f, listH), true))
+            var listMin = ImGui.GetCursorScreenPos();
+            var listW = ImGui.GetContentRegionAvail().X;
+            var listH = MathF.Max(200f * scale, ImGui.GetContentRegionAvail().Y - 4f * scale);
+            Chrome.PaintCard(listMin, listMin + new Vector2(listW, listH));
+
+            ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(12f * scale, 10f * scale));
+            if (ImGui.BeginChild("##ytdlp-sites", new Vector2(listW, listH), false, ImGuiWindowFlags.AlwaysUseWindowPadding))
             {
                 if (filteredSites.Count == 0)
                 {
@@ -267,6 +273,7 @@ public sealed class SourcesHelpWindow : Window
                 }
             }
             ImGui.EndChild();
+            ImGui.PopStyleVar();
         }
     }
 

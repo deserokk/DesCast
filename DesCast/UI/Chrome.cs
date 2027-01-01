@@ -499,6 +499,7 @@ internal static class Chrome
         var pad = 12f * Scale;
         cardPad = pad;
         var origin = ImGui.GetCursorScreenPos();
+        var localOriginX = ImGui.GetCursorPosX();
         cardMin = origin;
         cardWidth = width > 0f ? width : ImGui.GetContentRegionAvail().X;
 
@@ -508,7 +509,7 @@ internal static class Chrome
 
         ImGui.SetCursorScreenPos(new Vector2(origin.X + pad, origin.Y + pad));
         ImGui.BeginGroup();
-        ImGui.PushTextWrapPos(origin.X + cardWidth - pad);
+        ImGui.PushTextWrapPos(localOriginX + cardWidth - pad);
     }
 
     public static void EndCard(bool highlighted = false)
