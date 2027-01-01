@@ -959,6 +959,7 @@ public sealed class Plugin : IDalamudPlugin
         {
             FillScreensHere(location, updateScreensScratch);
             VolumeControl.Aim(ScreenAim.Pick(camera, updateScreensScratch));
+            Doors.TickFramework(location.Id, updateScreensScratch, Cast, Objects);
             ScreenHint.Near(NearestRadio(updateScreensScratch), updateScreensScratch.Count > 0);
         }
         catch (InvalidOperationException)
@@ -1907,7 +1908,14 @@ public sealed class Plugin : IDalamudPlugin
     internal readonly SpatialAudio Spatial = new();
     internal readonly WorldLightManager Lights = new();
     internal readonly CollisionManager Collisions = new();
+    internal readonly DoorManager Doors = new();
     private readonly List<ScreenPlacement> collisionScreensScratch = new(32);
+
+    internal void ToggleDoor(ScreenPlacement? s)
+    {
+        if (s is null || !s.IsDoor) return;
+        Doors.ToggleDoor(s, Cast);
+    }
 
     private readonly object lightRequestsLock = new();
     private readonly List<WorldLightManager.LightRequest> lightRequestsStaging = new(WorldLightManager.MaxLights);
@@ -1939,13 +1947,14 @@ public sealed class Plugin : IDalamudPlugin
         }
 
         FillScreensHere(loc, collisionScreensScratch, poweredOnly: true);
-        Collisions.Sync(collisionScreensScratch, buildWindow.IsOpen ? buildWindow.SelectedScreen : null);
+        Collisions.Sync(collisionScreensScratch, buildWindow.IsOpen ? buildWindow.SelectedScreen : null, SpatialAudio.Ear());
     }
 
     private void OnTerritoryChanged(uint _)
     {
         Lights.ClearAll();
         Collisions.ClearAll();
+        Doors.Clear();
         activeEntryHouseId = 0;
         houseEnteredAtTicks = 0;
     }
@@ -1954,6 +1963,7 @@ public sealed class Plugin : IDalamudPlugin
     {
         Lights.ClearAll();
         Collisions.ClearAll();
+        Doors.Clear();
         activeEntryHouseId = 0;
         houseEnteredAtTicks = 0;
     }
@@ -2345,6 +2355,17 @@ public sealed class Plugin : IDalamudPlugin
         else
         {
             preUi.ClearFrameAndDeactivate();
+        }
+
+        if (!GameGui.GameUiHidden && drawScreensScratch.Count > 0)
+        {
+            Doors.TickClickAndHover(
+                Game.GetCamera(),
+                drawScreensScratch,
+                SpatialAudio.Ear(),
+                buildWindow.IsOpen ? buildWindow.SelectedScreen : null,
+                GameGui.GameUiHidden,
+                ToggleDoor);
         }
 
         if (!GameGui.GameUiHidden)
@@ -2742,10 +2763,11 @@ public sealed class Plugin : IDalamudPlugin
             if (s.Kind == ScreenPlacement.EmitterKind.GlassPane)
             {
                 if (!s.Powered) continue;
+                DoorManager.ComputeTransform(s, s.Position, s.AxisX, s.AxisYFor(0f), out var gdPos, out var gdAx, out var gdAy);
                 drawList.Add(new ScreenRenderer.Panel(
-                    s.Position,
-                    s.AxisX,
-                    s.AxisYFor(0f),
+                    gdPos,
+                    gdAx,
+                    gdAy,
                     s.Opacity * entryFade,
                     1f, 1f, 1f,
                     s.Tint,
@@ -2768,7 +2790,9 @@ public sealed class Plugin : IDalamudPlugin
                         Math.Clamp(s.GlassRain, 0f, 1f)),
                     GlassRainSpeed: Math.Clamp(s.GlassRainSpeed, 0.1f, 3.0f),
                     GlassRainSill: Math.Clamp(s.GlassRainSill, 0f, 0.5f),
+                    GlassRainStatic: Math.Clamp(s.GlassRainStatic, 0f, 1f),
                     CurveDegrees: Math.Clamp(s.CurveDegrees, -180f, 180f)));
+                DoorManager.AppendHandlePanels(s, gdPos, gdAx, gdAy, entryFade, drawList);
                 anyReceiveLightingThisFrame = true;
                 continue;
             }
@@ -2822,11 +2846,13 @@ public sealed class Plugin : IDalamudPlugin
                 var (offUv, offClip) = FitUv(s.Fit, offPanelAspect, 0f);
 
                 var offGlassSheen = s.Kind == ScreenPlacement.EmitterKind.Video && !buildWindow.IsOpen;
-                if (receiveLight || offGlassSheen) anyReceiveLightingThisFrame = true;
+                DoorManager.ComputeTransform(s, s.Position, s.AxisX, s.AxisYFor(0f), out var offPos, out var offAx, out var offAy);
+                var offHasHandle = DoorManager.AppendHandlePanels(s, offPos, offAx, offAy, entryFade, drawList);
+                if (receiveLight || offGlassSheen || offHasHandle) anyReceiveLightingThisFrame = true;
                 drawList.Add(new ScreenRenderer.Panel(
-                    s.Position,
-                    s.AxisX,
-                    s.AxisYFor(0f),
+                    offPos,
+                    offAx,
+                    offAy,
 
                     s.Opacity * entryFade,
                     1f, 1f, 1f, Vector3.One,
@@ -2934,10 +2960,13 @@ public sealed class Plugin : IDalamudPlugin
                     screenFade[VolumeControl.KeyFor(s)] = 0f;
                     s.LastFade = 0f;
                     var loadTime = (float)(now.ToUnixTimeMilliseconds() % 600_000L) / 1000f;
+                    DoorManager.ComputeTransform(s, s.Position, s.AxisX, s.AxisYFor(0f), out var loadPos, out var loadAx, out var loadAy);
+                    if (DoorManager.AppendHandlePanels(s, loadPos, loadAx, loadAy, entryFade, drawList))
+                        anyReceiveLightingThisFrame = true;
                     drawList.Add(new ScreenRenderer.Panel(
-                        s.Position,
-                        s.AxisX,
-                        s.AxisYFor(0f),
+                        loadPos,
+                        loadAx,
+                        loadAy,
                         s.Opacity * entryFade,
                         1f, 1f, 1f,
                         Vector3.One,
@@ -3019,10 +3048,14 @@ public sealed class Plugin : IDalamudPlugin
                 if (glowSrv != 0) glowStrength = Math.Clamp(s.NeonGlow, 0f, 1f) * entryFade;
             }
 
+            DoorManager.ComputeTransform(s, s.Position, axisX, axisY, out var panelPos, out var panelAx, out var panelAy);
+            if (DoorManager.AppendHandlePanels(s, panelPos, panelAx, panelAy, entryFade, drawList))
+                anyReceiveLightingThisFrame = true;
+
             drawList.Add(new ScreenRenderer.Panel(
-                s.Position,
-                axisX,
-                axisY,
+                panelPos,
+                panelAx,
+                panelAy,
                 s.Opacity * entryFade,
                 s.Brightness * fade,
                 s.Contrast,

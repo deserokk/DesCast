@@ -85,11 +85,62 @@ public sealed class ManifestScreen
     [JsonProperty("glassRainSill", NullValueHandling = NullValueHandling.Ignore)]
     public float? GlassRainSill { get; set; }
 
+    [JsonProperty("glassRainStatic", NullValueHandling = NullValueHandling.Ignore)]
+    public float? GlassRainStatic { get; set; }
+
     [JsonProperty("curve", NullValueHandling = NullValueHandling.Ignore)]
     public float? Curve { get; set; }
 
     [JsonProperty("collision", NullValueHandling = NullValueHandling.Ignore)]
     public bool? Collision { get; set; }
+
+    [JsonProperty("doorMode", NullValueHandling = NullValueHandling.Ignore)]
+    public string? DoorMode { get; set; }
+
+    [JsonProperty("doorTrigger", NullValueHandling = NullValueHandling.Ignore)]
+    public string? DoorTrigger { get; set; }
+
+    [JsonProperty("doorSlideRev", NullValueHandling = NullValueHandling.Ignore)]
+    public bool? DoorSlideReverse { get; set; }
+
+    [JsonProperty("doorSlideDist", NullValueHandling = NullValueHandling.Ignore)]
+    public float? DoorSlideFraction { get; set; }
+
+    [JsonProperty("doorSlideOffset", NullValueHandling = NullValueHandling.Ignore)]
+    public float? DoorSlideOffset { get; set; }
+
+    [JsonProperty("doorHingeRight", NullValueHandling = NullValueHandling.Ignore)]
+    public bool? DoorHingeRight { get; set; }
+
+    [JsonProperty("doorSwingAngle", NullValueHandling = NullValueHandling.Ignore)]
+    public float? DoorSwingAngle { get; set; }
+
+    [JsonProperty("doorSpeed", NullValueHandling = NullValueHandling.Ignore)]
+    public float? DoorSpeedSeconds { get; set; }
+
+    [JsonProperty("doorProxRange", NullValueHandling = NullValueHandling.Ignore)]
+    public float? DoorProximityRange { get; set; }
+
+    [JsonProperty("doorProxDelay", NullValueHandling = NullValueHandling.Ignore)]
+    public float? DoorAutoCloseSeconds { get; set; }
+
+    [JsonProperty("doorGroup", NullValueHandling = NullValueHandling.Ignore)]
+    public string? DoorGroup { get; set; }
+
+    [JsonProperty("doorHandle", NullValueHandling = NullValueHandling.Ignore)]
+    public string? DoorHandle { get; set; }
+
+    [JsonProperty("doorHandleMetal", NullValueHandling = NullValueHandling.Ignore)]
+    public string? DoorHandleMetal { get; set; }
+
+    [JsonProperty("doorHandleFlip", NullValueHandling = NullValueHandling.Ignore)]
+    public bool? DoorHandleFlip { get; set; }
+
+    [JsonProperty("doorHandleHeight", NullValueHandling = NullValueHandling.Ignore)]
+    public float? DoorHandleHeight { get; set; }
+
+    [JsonProperty("doorSound", NullValueHandling = NullValueHandling.Ignore)]
+    public string? DoorSound { get; set; }
 
     [JsonProperty("tint")] public float[]? Tint { get; set; }
 
@@ -358,8 +409,50 @@ public sealed class ManifestScreen
             GlassRain = GlassRain is { } grn ? Math.Clamp(grn, 0f, 1f) : 0f,
             GlassRainSpeed = GlassRainSpeed is { } grs ? Math.Clamp(grs, 0.1f, 3.0f) : 1.0f,
             GlassRainSill = GlassRainSill is { } grl ? Math.Clamp(grl, 0f, 0.5f) : 0f,
+            GlassRainStatic = GlassRainStatic is { } grst ? Math.Clamp(grst, 0f, 1f) : 0.35f,
             CurveDegrees = Curve is { } cv ? Math.Clamp(cv, -180f, 180f) : 0f,
             Collision = Collision ?? false,
+            DoorMode = DoorMode?.Trim().ToLowerInvariant() switch
+            {
+                "slide" => ScreenPlacement.DoorMotion.Slide,
+                "swing" => ScreenPlacement.DoorMotion.Swing,
+                _ => ScreenPlacement.DoorMotion.None,
+            },
+            DoorTrigger = DoorTrigger?.Trim().ToLowerInvariant() switch
+            {
+                "proximity" or "prox" => ScreenPlacement.DoorTriggerMode.Proximity,
+                _ => ScreenPlacement.DoorTriggerMode.Manual,
+            },
+            DoorSlideReverse = DoorSlideReverse ?? false,
+            DoorSlideFraction = DoorSlideFraction is { } dsf ? Math.Clamp(dsf, 0.20f, 1.50f) : 0.95f,
+            DoorSlideOffset = DoorSlideOffset is { } dso ? Math.Clamp(dso, -0.30f, 0.30f) : -0.06f,
+            DoorHingeRight = DoorHingeRight ?? false,
+            DoorSwingAngle = DoorSwingAngle is { } dsa ? Math.Clamp(dsa, -150f, 150f) : 90f,
+            DoorSpeedSeconds = DoorSpeedSeconds is { } dss ? Math.Clamp(dss, 0.15f, 3.00f) : 0.60f,
+            DoorProximityRange = DoorProximityRange is { } dpr ? Math.Clamp(dpr, 0.8f, 5.0f) : 2.2f,
+            DoorAutoCloseSeconds = DoorAutoCloseSeconds is { } dac ? Math.Clamp(dac, 0.5f, 15.0f) : 2.5f,
+            DoorGroup = ScreenPlacement.NormaliseChannel(DoorGroup),
+            DoorHandle = DoorHandle?.Trim().ToLowerInvariant() switch
+            {
+                "pull" or "pullbar" or "bar" => ScreenPlacement.DoorHandleStyle.PullBar,
+                "knob" => ScreenPlacement.DoorHandleStyle.Knob,
+                _ => ScreenPlacement.DoorHandleStyle.None,
+            },
+            DoorHandleMetal = DoorHandleMetal?.Trim().ToLowerInvariant() switch
+            {
+                "black" or "matteblack" => ScreenPlacement.DoorHandleFinish.MatteBlack,
+                "brass" => ScreenPlacement.DoorHandleFinish.Brass,
+                _ => ScreenPlacement.DoorHandleFinish.Steel,
+            },
+            DoorHandleFlip = DoorHandleFlip ?? false,
+            DoorHandleHeight = DoorHandleHeight is { } dhh ? Math.Clamp(dhh, -0.45f, 0.45f) : -0.08f,
+            DoorSound = DoorSound?.Trim().ToLowerInvariant() switch
+            {
+                "glass" or "glassslide" => ScreenPlacement.DoorSoundStyle.GlassSlide,
+                "wood" or "woodswing" => ScreenPlacement.DoorSoundStyle.WoodSwing,
+                "scifi" or "scifislide" => ScreenPlacement.DoorSoundStyle.SciFiSlide,
+                _ => ScreenPlacement.DoorSoundStyle.None,
+            },
             Tint = Tint is { Length: >= 3 } t ? new Vector3(t[0], t[1], t[2]) : Vector3.One,
             Fit = isLegacyVideoFit
                 ? ScreenPlacement.Fitting.Letterbox
@@ -453,6 +546,7 @@ public sealed class ManifestScreen
             GlassRain = s.Kind == ScreenPlacement.EmitterKind.GlassPane ? Math.Clamp(s.GlassRain, 0f, 1f) : null,
             GlassRainSpeed = s.Kind == ScreenPlacement.EmitterKind.GlassPane && s.GlassRain > 0.005f ? Math.Clamp(s.GlassRainSpeed, 0.1f, 3.0f) : null,
             GlassRainSill = s.Kind == ScreenPlacement.EmitterKind.GlassPane && s.GlassRain > 0.005f && s.GlassRainSill > 0.0005f ? Math.Clamp(s.GlassRainSill, 0f, 0.5f) : null,
+            GlassRainStatic = s.Kind == ScreenPlacement.EmitterKind.GlassPane && s.GlassRain > 0.005f ? Math.Clamp(s.GlassRainStatic, 0f, 1f) : null,
             Curve = s.Kind is ScreenPlacement.EmitterKind.Video or ScreenPlacement.EmitterKind.Info or ScreenPlacement.EmitterKind.GlassPane
                 && MathF.Abs(s.CurveDegrees) > 0.05f
                 ? Math.Clamp(s.CurveDegrees, -180f, 180f)
@@ -460,6 +554,48 @@ public sealed class ManifestScreen
             Collision = s.Kind is ScreenPlacement.EmitterKind.GlassPane or ScreenPlacement.EmitterKind.Video or ScreenPlacement.EmitterKind.Info
                 && s.Collision
                 ? true
+                : null,
+            DoorMode = s.IsDoor ? (s.DoorMode == ScreenPlacement.DoorMotion.Swing ? "swing" : "slide") : null,
+            DoorTrigger = s.IsDoor && s.DoorTrigger == ScreenPlacement.DoorTriggerMode.Proximity ? "proximity" : null,
+            DoorSlideReverse = s.IsDoor && s.DoorMode == ScreenPlacement.DoorMotion.Slide && s.DoorSlideReverse ? true : null,
+            DoorSlideFraction = s.IsDoor && s.DoorMode == ScreenPlacement.DoorMotion.Slide && MathF.Abs(s.DoorSlideFraction - 0.95f) > 0.005f
+                ? Math.Clamp(s.DoorSlideFraction, 0.20f, 1.50f)
+                : null,
+            DoorSlideOffset = s.IsDoor && s.DoorMode == ScreenPlacement.DoorMotion.Slide && MathF.Abs(s.DoorSlideOffset - (-0.06f)) > 0.001f
+                ? Math.Clamp(s.DoorSlideOffset, -0.30f, 0.30f)
+                : null,
+            DoorHingeRight = s.IsDoor && s.DoorMode == ScreenPlacement.DoorMotion.Swing && s.DoorHingeRight ? true : null,
+            DoorSwingAngle = s.IsDoor && s.DoorMode == ScreenPlacement.DoorMotion.Swing && MathF.Abs(s.DoorSwingAngle - 90f) > 0.5f
+                ? Math.Clamp(s.DoorSwingAngle, -150f, 150f)
+                : null,
+            DoorSpeedSeconds = s.IsDoor && MathF.Abs(s.DoorSpeedSeconds - 0.60f) > 0.005f
+                ? Math.Clamp(s.DoorSpeedSeconds, 0.15f, 3.00f)
+                : null,
+            DoorProximityRange = s.IsDoor && s.DoorTrigger == ScreenPlacement.DoorTriggerMode.Proximity && MathF.Abs(s.DoorProximityRange - 2.2f) > 0.01f
+                ? Math.Clamp(s.DoorProximityRange, 0.8f, 5.0f)
+                : null,
+            DoorAutoCloseSeconds = s.IsDoor && s.DoorTrigger == ScreenPlacement.DoorTriggerMode.Proximity && MathF.Abs(s.DoorAutoCloseSeconds - 2.5f) > 0.01f
+                ? Math.Clamp(s.DoorAutoCloseSeconds, 0.5f, 15.0f)
+                : null,
+            DoorGroup = s.IsDoor && !string.IsNullOrWhiteSpace(s.DoorGroup) ? ScreenPlacement.NormaliseChannel(s.DoorGroup) : null,
+            DoorHandle = s.IsDoor && s.DoorHandle != ScreenPlacement.DoorHandleStyle.None
+                ? (s.DoorHandle == ScreenPlacement.DoorHandleStyle.Knob ? "knob" : "pullbar")
+                : null,
+            DoorHandleMetal = s.IsDoor && s.DoorHandle != ScreenPlacement.DoorHandleStyle.None && s.DoorHandleMetal != ScreenPlacement.DoorHandleFinish.Steel
+                ? (s.DoorHandleMetal == ScreenPlacement.DoorHandleFinish.MatteBlack ? "black" : "brass")
+                : null,
+            DoorHandleFlip = s.IsDoor && s.DoorHandle != ScreenPlacement.DoorHandleStyle.None && s.DoorHandleFlip ? true : null,
+            DoorHandleHeight = s.IsDoor && s.DoorHandle != ScreenPlacement.DoorHandleStyle.None && MathF.Abs(s.DoorHandleHeight - (-0.08f)) > 0.002f
+                ? Math.Clamp(s.DoorHandleHeight, -0.45f, 0.45f)
+                : null,
+            DoorSound = s.IsDoor && s.DoorSound != ScreenPlacement.DoorSoundStyle.None
+                ? s.DoorSound switch
+                {
+                    ScreenPlacement.DoorSoundStyle.GlassSlide => "glass",
+                    ScreenPlacement.DoorSoundStyle.WoodSwing => "wood",
+                    ScreenPlacement.DoorSoundStyle.SciFiSlide => "scifi",
+                    _ => null,
+                }
                 : null,
             Tint = s.Tint == Vector3.One ? null : new[] { s.Tint.X, s.Tint.Y, s.Tint.Z },
             Fitting = s.Fit.ToString().ToLowerInvariant(),

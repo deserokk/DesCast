@@ -66,6 +66,41 @@ public class ScreenPlacement
         AcrylicSheet = 2,
     }
 
+    public enum DoorMotion
+    {
+        None = 0,
+        Slide = 1,
+        Swing = 2,
+    }
+
+    public enum DoorTriggerMode
+    {
+        Manual = 0,
+        Proximity = 1,
+    }
+
+    public enum DoorHandleStyle
+    {
+        None = 0,
+        PullBar = 1,
+        Knob = 2,
+    }
+
+    public enum DoorHandleFinish
+    {
+        Steel = 0,
+        MatteBlack = 1,
+        Brass = 2,
+    }
+
+    public enum DoorSoundStyle
+    {
+        None = 0,
+        GlassSlide = 1,
+        WoodSwing = 2,
+        SciFiSlide = 3,
+    }
+
     public EmitterKind Kind { get; set; } = EmitterKind.Video;
 
     public IdleScreenMode IdleMode { get; set; } = IdleScreenMode.NoSource;
@@ -298,9 +333,36 @@ public class ScreenPlacement
 
     public float GlassRainSill { get; set; } = 0f;
 
+    public float GlassRainStatic { get; set; } = 0.35f;
+
     public float CurveDegrees { get; set; } = 0f;
 
     public bool Collision { get; set; } = false;
+
+    public DoorMotion DoorMode { get; set; } = DoorMotion.None;
+    public DoorTriggerMode DoorTrigger { get; set; } = DoorTriggerMode.Manual;
+    public bool DoorSlideReverse { get; set; } = false;
+    public float DoorSlideFraction { get; set; } = 0.95f;
+    public float DoorSlideOffset { get; set; } = -0.06f;
+    public bool DoorHingeRight { get; set; } = false;
+    public float DoorSwingAngle { get; set; } = 90f;
+    public float DoorSpeedSeconds { get; set; } = 0.60f;
+    public float DoorProximityRange { get; set; } = 2.2f;
+    public float DoorAutoCloseSeconds { get; set; } = 2.5f;
+    public string DoorGroup { get; set; } = string.Empty;
+    public DoorHandleStyle DoorHandle { get; set; } = DoorHandleStyle.None;
+    public DoorHandleFinish DoorHandleMetal { get; set; } = DoorHandleFinish.Steel;
+    public bool DoorHandleFlip { get; set; } = false;
+    public float DoorHandleHeight { get; set; } = -0.08f;
+    public DoorSoundStyle DoorSound { get; set; } = DoorSoundStyle.None;
+
+    [NonSerialized] internal bool DoorIsOpen;
+    [NonSerialized] internal float DoorOpenAmount;
+
+    internal bool IsDoor => Kind is EmitterKind.GlassPane or EmitterKind.Info && DoorMode != DoorMotion.None;
+
+    internal string DoorStateKey()
+        => !string.IsNullOrWhiteSpace(DoorGroup) ? "grp:" + NormaliseChannel(DoorGroup) : Name.Trim();
 
     public float EdgeSoftness { get; set; } = 0f;
 

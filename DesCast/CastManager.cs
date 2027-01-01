@@ -72,7 +72,7 @@ internal sealed class CastManager
 
     public void Handle(RelayEvent ev)
     {
-        if (ev.Type is "power" or "pass")
+        if (ev.Type is "power" or "pass" or "door")
         {
             Default.Handle(ev);
             return;

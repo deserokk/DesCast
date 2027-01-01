@@ -178,6 +178,9 @@ public sealed class CastSync
     private readonly Dictionary<string, bool> powerStates = new(StringComparer.OrdinalIgnoreCase);
     private long powerStampMs;
     private long powerId;
+    private readonly Dictionary<string, bool> doorStates = new(StringComparer.OrdinalIgnoreCase);
+    private long doorStampMs;
+    private long doorId;
 
     public bool BarrierActive => barrierSeq is not null;
     public int BarrierTotalCount => roster.Count;
@@ -575,6 +578,10 @@ public sealed class CastSync
             case "power":
                 OnPower(ev);
                 return;
+
+            case "door":
+                OnDoor(ev);
+                return;
         }
     }
 
@@ -642,6 +649,52 @@ public sealed class CastSync
                 if (powerStates.Count >= 64) break;
             }
             log("cast: synced screen power state from room");
+        }
+    }
+
+    public bool? DoorStateFor(string key)
+    {
+        if (doorStates.Count == 0 || key.Length == 0) return null;
+        return doorStates.TryGetValue(key, out var open) ? open : null;
+    }
+
+    public void SetDoorState(string key, bool open)
+    {
+        if (key.Length == 0) return;
+        doorStates[key] = open;
+        if (!relay.Live) return;
+
+        PublishDoorStates();
+        log($"cast: door \"{key}\" {(open ? "opened" : "closed")}");
+    }
+
+    private void PublishDoorStates()
+    {
+        var states = new JObject();
+        foreach (var (k, v) in doorStates) states[k] = v;
+
+        relay.Send("door", new JObject
+        {
+            ["n"] = Nonce(),
+            ["by"] = relay.Tag,
+            ["states"] = states,
+        });
+    }
+
+    private void OnDoor(RelayEvent ev)
+    {
+        if (!AcceptStamp(ev, ref doorStampMs, ref doorId)) return;
+
+        if (ev.Data["states"] is JObject states)
+        {
+            doorStates.Clear();
+            foreach (var prop in states.Properties())
+            {
+                if (prop.Name.Length == 0) continue;
+                doorStates[prop.Name] = prop.Value.Value<bool>();
+                if (doorStates.Count >= 64) break;
+            }
+            log("cast: synced door state from room");
         }
     }
 
@@ -1455,6 +1508,8 @@ public sealed class CastSync
 
         if (powerStates.Count > 0 && relay.Live)
             PublishPowerStates();
+        if (doorStates.Count > 0 && relay.Live)
+            PublishDoorStates();
 
         if (state is not { } s) return;
         if (!s.Seq.StartsWith(Cid, StringComparison.Ordinal)) return;
@@ -1525,6 +1580,10 @@ public sealed class CastSync
         powerStates.Clear();
         powerStampMs = 0;
         powerId = 0;
+
+        doorStates.Clear();
+        doorStampMs = 0;
+        doorId = 0;
 
         if (state is not null) Clear("the room changed");
     }

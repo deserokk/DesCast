@@ -1310,6 +1310,7 @@ public sealed class BuildWindow : Window
                 s.GlassReflect = 0.85f;
                 s.GlassRain = 0.85f;
                 s.GlassRainSpeed = 1.0f;
+                s.GlassRainStatic = 0.15f;
                 dirty = true;
             }
 
@@ -1390,6 +1391,18 @@ public sealed class BuildWindow : Window
                 if (ImGui.IsItemHovered())
                     ImGui.SetTooltip("Height from the bottom edge where rain pools along a windowsill (0 = off).");
                 EndTwoCol();
+
+                ImGui.TextColored(Neon.Dim, "Moving / Static");
+                var glStaticPct = s.GlassRainStatic * 100f;
+                var glStaticFmt = glStaticPct <= 1f ? "All Moving" : (glStaticPct >= 99f ? "Mostly Static" : "%.0f%% Static");
+                ImGui.SetNextItemWidth(controlW);
+                if (Chrome.SliderFloat("##gl_rstatic", ref glStaticPct, 0f, 100f, glStaticFmt))
+                {
+                    s.GlassRainStatic = Math.Clamp(glStaticPct / 100f, 0f, 1f);
+                    dirty = true;
+                }
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Balance between driving moving streaks (0%) and clinging static condensation beads (100%). Sill Pool still gathers splash beads near the bottom.");
             }
 
             BeginTwoCol("##gl_row3", halfW, gap);
@@ -1426,6 +1439,8 @@ public sealed class BuildWindow : Window
 
             ImGui.Spacing();
             DrawCollisionToggle(s, "##gl_coll", scale, ref dirty);
+
+            DrawDoorSection(s, "gl", halfW, controlW, gap, scale, ref dirty);
 
             Chrome.EndCard();
         }
@@ -3070,6 +3085,8 @@ public sealed class BuildWindow : Window
                 {
                     ImGui.Spacing();
                     DrawCollisionToggle(s, "##app_coll", scale, ref dirty);
+                    if (s.Kind == ScreenPlacement.EmitterKind.Info)
+                        DrawDoorSection(s, "app", halfW, controlW, gap, scale, ref dirty);
                 }
 
                 var tint = s.Tint;
@@ -3308,6 +3325,7 @@ public sealed class BuildWindow : Window
             s.GlassRain = 0f;
             s.GlassRainSpeed = 1.0f;
             s.GlassRainSill = 0f;
+            s.GlassRainStatic = 0.35f;
             if (MathF.Abs(s.Width - 3.0f) < 0.01f && MathF.Abs(s.Height - 1.6875f) < 0.01f)
             {
                 s.Width = 2.0f;
@@ -3336,6 +3354,211 @@ public sealed class BuildWindow : Window
                 if (MathF.Abs(s.LightIntensity - 1.6f) < 0.05f) s.LightIntensity = 1.0f;
                 if (MathF.Abs(s.LightRange - 8.0f) < 0.1f) s.LightRange = 5.0f;
                 if (MathF.Abs(s.LightOffset - 0.5f) < 0.05f) s.LightOffset = 0.35f;
+            }
+        }
+    }
+
+    private static readonly string[] DoorModeLabels = { "Off", "Slide", "Swing" };
+    private static readonly string[] DoorTriggerLabels = { "Manual Click", "Auto-Proximity" };
+    private static readonly string[] DoorHandleLabels = { "None", "Pull Bar", "Knob" };
+    private static readonly string[] DoorFinishLabels = { "Chrome / Steel", "Matte Black", "Antique Bronze" };
+
+    private void DrawDoorSection(
+        ScreenPlacement s,
+        string idPrefix,
+        float halfW,
+        float controlW,
+        float gap,
+        float scale,
+        ref bool dirty)
+    {
+        ImGui.Spacing();
+        Chrome.SectionLabel("Door");
+
+        var modeIdx = (int)s.DoorMode;
+        ImGui.SetNextItemWidth(controlW);
+        if (ImGui.Combo($"Mode##{idPrefix}_dmode", ref modeIdx, DoorModeLabels, DoorModeLabels.Length))
+        {
+            var prev = s.DoorMode;
+            s.DoorMode = (ScreenPlacement.DoorMotion)Math.Clamp(modeIdx, 0, 2);
+            if (prev == ScreenPlacement.DoorMotion.None && s.DoorMode != ScreenPlacement.DoorMotion.None)
+            {
+                s.Collision = true;
+                if (s.Kind == ScreenPlacement.EmitterKind.GlassPane
+                    && s.DoorHandle == ScreenPlacement.DoorHandleStyle.None)
+                    s.DoorHandle = ScreenPlacement.DoorHandleStyle.PullBar;
+            }
+            dirty = true;
+        }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Turns this panel into an animated sliding or swinging door (solid when closed, passable when open).");
+
+        if (s.DoorMode == ScreenPlacement.DoorMotion.None)
+            return;
+
+        ImGui.Spacing();
+        var isOpen = plugin.Doors.GetDoorOpen(s, plugin.Cast);
+        if (Chrome.NeonButton(isOpen ? $"Close Door (Test)##{idPrefix}_dtest" : $"Open Door (Test)##{idPrefix}_dtest",
+                              isOpen ? Neon.Amber : Neon.Green))
+            plugin.ToggleDoor(s);
+        ImGui.SameLine(0f, 10f * scale);
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextColored(isOpen ? Neon.Green : Neon.Dim, isOpen ? "Open" : "Closed");
+
+        ImGui.Spacing();
+        var trigIdx = (int)s.DoorTrigger;
+        ImGui.SetNextItemWidth(controlW);
+        if (ImGui.Combo($"Trigger##{idPrefix}_dtrig", ref trigIdx, DoorTriggerLabels, DoorTriggerLabels.Length))
+        {
+            s.DoorTrigger = (ScreenPlacement.DoorTriggerMode)Math.Clamp(trigIdx, 0, 1);
+            dirty = true;
+        }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Manual Click toggles on left-click or the nearby Door HUD button (synced across visitors). Auto-Proximity opens whenever someone walks close.");
+
+        if (s.DoorMode == ScreenPlacement.DoorMotion.Slide)
+        {
+            ImGui.Spacing();
+            var slideLeft = !s.DoorSlideReverse;
+            if (Chrome.NeonButton($"Slide Left##{idPrefix}_dsl", slideLeft ? Neon.Accent : Neon.Dim, primary: slideLeft))
+            {
+                if (s.DoorSlideReverse) { s.DoorSlideReverse = false; dirty = true; }
+            }
+            ImGui.SameLine(0f, gap);
+            if (Chrome.NeonButton($"Slide Right##{idPrefix}_dsr", !slideLeft ? Neon.Accent : Neon.Dim, primary: !slideLeft))
+            {
+                if (!s.DoorSlideReverse) { s.DoorSlideReverse = true; dirty = true; }
+            }
+
+            BeginTwoCol($"##{idPrefix}_dslide", halfW, gap);
+            ImGui.TextColored(Neon.Dim, "Slide Distance");
+            var distPct = s.DoorSlideFraction * 100f;
+            ImGui.SetNextItemWidth(halfW);
+            if (Chrome.SliderFloat($"##{idPrefix}_ddist", ref distPct, 20f, 150f, "%.0f%%"))
+            {
+                s.DoorSlideFraction = Math.Clamp(distPct / 100f, 0.20f, 1.50f);
+                dirty = true;
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Percentage of the door's width to slide sideways.");
+
+            NextTwoCol(halfW, gap);
+            ImGui.TextColored(Neon.Dim, "Step Offset");
+            var offCm = s.DoorSlideOffset * 100f;
+            ImGui.SetNextItemWidth(halfW);
+            if (Chrome.SliderFloat($"##{idPrefix}_doff", ref offCm, -30f, 30f, "%+.0f cm"))
+            {
+                s.DoorSlideOffset = Math.Clamp(offCm / 100f, -0.30f, 0.30f);
+                dirty = true;
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Steps forward or back before sliding to clear adjacent glass or walls without clipping. 0 = straight slide.");
+            EndTwoCol();
+        }
+        else if (s.DoorMode == ScreenPlacement.DoorMotion.Swing)
+        {
+            ImGui.Spacing();
+            var hingeRight = s.DoorHingeRight;
+            if (Chrome.NeonButton($"Hinge Left##{idPrefix}_dhl", !hingeRight ? Neon.Accent : Neon.Dim, primary: !hingeRight))
+            {
+                if (s.DoorHingeRight) { s.DoorHingeRight = false; dirty = true; }
+            }
+            ImGui.SameLine(0f, gap);
+            if (Chrome.NeonButton($"Hinge Right##{idPrefix}_dhr", hingeRight ? Neon.Accent : Neon.Dim, primary: hingeRight))
+            {
+                if (!s.DoorHingeRight) { s.DoorHingeRight = true; dirty = true; }
+            }
+
+            var ang = s.DoorSwingAngle;
+            ImGui.SetNextItemWidth(controlW);
+            if (Chrome.SliderFloat($"Swing Angle##{idPrefix}_dang", ref ang, -150f, 150f, "%+.0f deg"))
+            {
+                s.DoorSwingAngle = Math.Clamp(ang, -150f, 150f);
+                dirty = true;
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Positive swings toward the front face; negative swings toward the back.");
+        }
+
+        var speed = s.DoorSpeedSeconds;
+        ImGui.SetNextItemWidth(controlW);
+        if (Chrome.SliderFloat($"Open Time##{idPrefix}_dspd", ref speed, 0.15f, 3.00f, "%.2f s"))
+        {
+            s.DoorSpeedSeconds = Math.Clamp(speed, 0.15f, 3.00f);
+            dirty = true;
+        }
+
+        if (s.DoorTrigger == ScreenPlacement.DoorTriggerMode.Proximity)
+        {
+            BeginTwoCol($"##{idPrefix}_dprox", halfW, gap);
+            ImGui.TextColored(Neon.Dim, "Trigger Range");
+            var rng = s.DoorProximityRange;
+            ImGui.SetNextItemWidth(halfW);
+            if (Chrome.SliderFloat($"##{idPrefix}_drng", ref rng, 0.8f, 5.0f, "%.1f m"))
+            {
+                s.DoorProximityRange = Math.Clamp(rng, 0.8f, 5.0f);
+                dirty = true;
+            }
+
+            NextTwoCol(halfW, gap);
+            ImGui.TextColored(Neon.Dim, "Close Delay");
+            var delay = s.DoorAutoCloseSeconds;
+            ImGui.SetNextItemWidth(halfW);
+            if (Chrome.SliderFloat($"##{idPrefix}_ddly", ref delay, 0.5f, 15.0f, "%.1f s"))
+            {
+                s.DoorAutoCloseSeconds = Math.Clamp(delay, 0.5f, 15.0f);
+                dirty = true;
+            }
+            EndTwoCol();
+        }
+
+        var grp = s.DoorGroup;
+        ImGui.SetNextItemWidth(controlW);
+        if (ImGui.InputTextWithHint($"Door Group##{idPrefix}_dgrp", "Optional (e.g. double_entry)", ref grp, 32))
+        {
+            s.DoorGroup = ScreenPlacement.NormaliseChannel(grp);
+            dirty = true;
+        }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Doors sharing a group name open and close together.");
+
+        ImGui.Spacing();
+        var handleIdx = (int)s.DoorHandle;
+        ImGui.SetNextItemWidth(controlW);
+        if (ImGui.Combo($"Handle##{idPrefix}_dhdl", ref handleIdx, DoorHandleLabels, DoorHandleLabels.Length))
+        {
+            s.DoorHandle = (ScreenPlacement.DoorHandleStyle)Math.Clamp(handleIdx, 0, 2);
+            dirty = true;
+        }
+        if (s.DoorHandle != ScreenPlacement.DoorHandleStyle.None)
+        {
+            var finIdx = (int)s.DoorHandleMetal;
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.Combo($"Finish##{idPrefix}_dfin", ref finIdx, DoorFinishLabels, DoorFinishLabels.Length))
+            {
+                s.DoorHandleMetal = (ScreenPlacement.DoorHandleFinish)Math.Clamp(finIdx, 0, 2);
+                dirty = true;
+            }
+
+            var flipRowY = ImGui.GetCursorPosY();
+            var lineH = MathF.Max(20f * Chrome.TextScale, ImGui.GetTextLineHeight());
+            var textOffY = (lineH - ImGui.GetTextLineHeight()) * 0.5f;
+            var flip = s.DoorHandleFlip;
+            if (Chrome.Toggle($"##{idPrefix}_dflip", ref flip))
+            {
+                s.DoorHandleFlip = flip;
+                dirty = true;
+            }
+            ImGui.SameLine(0f, 6f * scale);
+            ImGui.SetCursorPosY(flipRowY + textOffY);
+            ImGui.TextUnformatted("Flip Handle Side");
+
+            var hPct = s.DoorHandleHeight * 100f;
+            ImGui.SetNextItemWidth(controlW);
+            if (Chrome.SliderFloat($"Handle Height##{idPrefix}_dhgt", ref hPct, -45f, 45f, "%+.0f%%"))
+            {
+                s.DoorHandleHeight = Math.Clamp(hPct / 100f, -0.45f, 0.45f);
+                dirty = true;
             }
         }
     }

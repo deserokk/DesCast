@@ -385,7 +385,8 @@ float Hash21(float2 p)
 }
 
 void EvalRainDropLayer(
-    float2 worldXY, float scale, float baseSpeed, float timeSec, float seed, float rainAmt,
+    float2 worldXY, float2 cellScale, float baseSpeed, float2 radiusRangeM, float spawnBias,
+    float timeSec, float seed, float rainAmt,
     out float2 lensOff, out float dropMask, out float trailClear, out float caustic, out float topShade)
 {
     lensOff = float2(0.0, 0.0);
@@ -394,65 +395,98 @@ void EvalRainDropLayer(
     caustic = 0.0;
     topShade = 0.0;
 
-    float2 aspect = float2(2.6, 1.0);
-    float2 st = worldXY * scale * aspect + float2(seed * 3.17, seed * 1.91);
+    float2 st = worldXY * cellScale + float2(seed * 3.17, seed * 1.91);
     float colHash = Hash21(float2(floor(st.x), seed + 4.3));
     st.y += colHash * 5.73;
 
     float2 id = floor(st);
     float2 gv = frac(st) - 0.5;
-    float n = Hash21(id + seed);
-    float n2 = Hash21(id * 1.73 + seed + 31.4);
-    float n3 = Hash21(id * 2.41 + seed + 7.9);
 
-    float spawnThresh = lerp(0.84, 0.34, saturate(rainAmt));
-    float active = smoothstep(spawnThresh - 0.04, spawnThresh + 0.04, n3);
+    float cellPhase = Hash21(id + seed);
+    float cellRateVar = Hash21(id * 1.93 + seed + 17.2);
+    float cellRate = baseSpeed * lerp(0.55, 1.45, cellRateVar);
+    float tLocal = timeSec * cellRate + cellPhase * 23.17;
+    float epoch = floor(tLocal);
+    float cycle = frac(tLocal);
+
+    float ep = fmod(epoch, 4096.0);
+    float2 epKey = id + float2(ep * 17.31, ep * 31.17) + seed;
+    float rSpawn = Hash21(epKey + 3.7);
+    float rPos = Hash21(epKey * 1.37 + 11.9);
+    float rSize = Hash21(epKey * 2.13 + 29.4);
+    float rMot = Hash21(epKey * 1.71 + 43.1);
+    float rSpan = Hash21(epKey * 2.67 + 61.3);
+
+    float spawnThresh = saturate(lerp(0.76, 0.18, saturate(rainAmt)) + spawnBias);
+    float active = smoothstep(spawnThresh - 0.04, spawnThresh + 0.04, rSpawn);
     if (active <= 0.001) return;
 
-    float sizeVar = n2 * n2;
-    float speed = baseSpeed * lerp(0.55, 1.65, sizeVar) * (0.80 + 0.40 * n);
-    float phase = frac(timeSec * speed + frac(n * 13.7));
-    float slip = phase + sin(phase * 6.283185) * 0.14 + sin(phase * 12.56637) * 0.045;
-    float dropY = 0.46 - saturate(slip) * 0.92;
-    float life = smoothstep(0.47, 0.36, dropY) * smoothstep(-0.47, -0.32, dropY);
+    float runStart = 0.01 + 0.05 * rMot;
+    float runEnd = lerp(0.93, 0.98, frac(rSpan * 3.91));
+    if (cycle <= runStart || cycle >= runEnd) return;
 
-    float wy = (id.y + gv.y + 0.5) * 0.55;
-    float wig = sin(wy * 3.8 + n * 6.283185) * pow(sin(wy * 1.9 + n2 * 6.283185), 2.0) * 0.18;
-    float dropX = (n - 0.5) * 0.56 + wig;
+    float u = saturate((cycle - runStart) / max(runEnd - runStart, 0.05));
+    float p1 = rMot * 6.283185;
+    float p2 = rSpan * 6.283185;
+    float f0 = sin(p1) * 0.052 + sin(p2) * 0.014;
+    float f1 = 1.0 + sin(8.4823 + p1) * 0.052 + sin(16.6504 + p2) * 0.014;
+    float fu = u + sin(u * 8.4823 + p1) * 0.052 + sin(u * 16.6504 + p2) * 0.014;
+    float slip = saturate((fu - f0) / max(f1 - f0, 0.1));
 
-    float2 d = (gv - float2(dropX, dropY)) / aspect;
-    d.y *= 0.92;
-    float rMain = lerp(0.017, 0.039, sizeVar);
-    float distMain = length(d);
+    float startY = lerp(0.22, 0.45, rSpan);
+    float maxTravel = startY + 0.45;
+    float travel = maxTravel * lerp(0.68, 1.0, frac(rSpan * 7.13));
+    float dropY = startY - slip * travel;
+    float birth = smoothstep(0.0, 0.08, u);
+    float tailFade = 1.0 - smoothstep(0.80, 1.0, u);
+    float life = birth * tailFade;
+
+    float wy = (id.y + gv.y + 0.5) * (1.2 / max(cellScale.y, 0.5));
+    float wig = sin(wy * 4.2 + rPos * 6.283185) * pow(sin(wy * 2.1 + rMot * 6.283185), 2.0) * 0.09;
+    float dropX = (rPos - 0.5) * 0.42 + wig;
+
+    float2 dM = (gv - float2(dropX, dropY)) / cellScale;
+    dM.y *= 0.90;
+    float sizeVar = rSize * rSize;
+    float rMain = lerp(radiusRangeM.x, radiusRangeM.y, sizeVar) * lerp(0.82, 1.0, tailFade);
+    float distMain = length(dM);
     float mainDrop = smoothstep(rMain, rMain * 0.58, distMain) * life * active;
-    float2 mainNorm = (d / max(rMain, 1e-4)) * mainDrop;
+    float2 mainNorm = (dM / max(rMain, 1e-4)) * mainDrop;
     float rimR = smoothstep(rMain * 0.42, rMain * 0.95, distMain);
-    float2 pinOff = d - float2(-rMain * 0.28, rMain * 0.34);
+    float2 pinOff = dM - float2(-rMain * 0.28, rMain * 0.34);
     float pinGlint = smoothstep(rMain * 0.32, rMain * 0.06, length(pinOff))
-                   * smoothstep(0.022, 0.036, rMain)
+                   * smoothstep(0.006, 0.011, rMain)
                    * mainDrop * 0.52;
     float mainCaustic = saturate(
-        rimR * pow(smoothstep(0.004, -rMain * 0.80, d.y), 1.8) * mainDrop + pinGlint);
-    float mainTop = rimR * smoothstep(-0.002, rMain * 0.78, d.y) * mainDrop;
+        rimR * pow(smoothstep(0.0012, -rMain * 0.80, dM.y), 1.8) * mainDrop + pinGlint);
+    float mainTop = rimR * smoothstep(-0.0006, rMain * 0.78, dM.y) * mainDrop;
 
-    float aboveY = gv.y - dropY;
-    float inTrail = smoothstep(0.015, 0.045, aboveY) * smoothstep(0.60, 0.06, aboveY) * smoothstep(-0.47, -0.28, dropY) * active;
-    float subFreq = 6.0;
+    float aboveM = (gv.y - dropY) / cellScale.y;
+    float trailLenM = lerp(0.18, 0.48, frac(rSize * 4.73)) * (0.70 + 0.55 * sizeVar);
+    float belowStart = smoothstep(startY + 0.015, startY - 0.03, gv.y);
+    float trailFade = 1.0 - smoothstep(0.76, 1.0, u);
+    float inTrail = smoothstep(rMain * 0.8, rMain * 2.4, aboveM)
+                  * smoothstep(trailLenM, rMain * 2.6, aboveM)
+                  * belowStart * birth * trailFade * active;
+
+    float cellH = 1.0 / cellScale.y;
+    float subFreq = max(floor(cellH * 15.0 + 0.5), 4.0);
     float subIdx = floor((gv.y + 0.5) * subFreq);
-    float subHash = Hash21(id + float2(subIdx * 11.7, seed * 5.3));
-    float subKeep = step(lerp(0.82, 0.56, saturate(rainAmt)), subHash);
-    float subJitterX = (frac(subHash * 19.3) - 0.5) * 0.05;
-    float subY = (frac((gv.y + 0.5) * subFreq) - 0.5) / subFreq;
-    float2 trD = float2(gv.x - (dropX + subJitterX), subY) / aspect;
-    float rTrail = lerp(0.007, 0.013, frac(subHash * 7.1)) * smoothstep(0.60, 0.04, aboveY);
+    float subHash = Hash21(epKey + float2(subIdx * 11.7, seed * 5.3));
+    float subKeep = step(lerp(0.82, 0.58, saturate(rainAmt)), subHash);
+    float subJitterM = (frac(subHash * 19.3) - 0.5) * 0.007;
+    float subYM = ((frac((gv.y + 0.5) * subFreq) - 0.5) / subFreq) * cellH;
+    float2 trD = float2((gv.x - dropX) / cellScale.x - subJitterM, subYM);
+    float rTrail = lerp(0.0022, 0.0044, frac(subHash * 7.1)) * smoothstep(trailLenM, 0.015, aboveM);
     float distTrail = length(trD);
     float trailDrop = smoothstep(rTrail, rTrail * 0.48, distTrail) * inTrail * subKeep;
     float2 trailNorm = (trD / max(rTrail, 1e-4)) * trailDrop * 0.70;
     float trailCaustic = smoothstep(rTrail * 0.35, rTrail * 0.94, distTrail)
-                       * pow(smoothstep(0.002, -rTrail * 0.75, trD.y), 1.6)
+                       * pow(smoothstep(0.0006, -rTrail * 0.75, trD.y), 1.6)
                        * trailDrop * 0.45;
 
-    trailClear = smoothstep(rMain * 1.15, rMain * 0.35, abs(gv.x - dropX) / aspect.x) * inTrail;
+    float clearHalfW = rMain * 1.15;
+    trailClear = smoothstep(clearHalfW, clearHalfW * 0.32, abs(gv.x - dropX) / cellScale.x) * inTrail;
     lensOff = mainNorm + trailNorm;
     dropMask = saturate(mainDrop + trailDrop);
     caustic = saturate(mainCaustic + trailCaustic);
@@ -460,7 +494,7 @@ void EvalRainDropLayer(
 }
 
 void EvaluateRainGlass(
-    float2 worldXY, float timeSec, float rainAmt,
+    float2 worldXY, float timeSec, float rainAmt, float staticMix, float sillSplash,
     out float2 normalOff, out float dropMask, out float trailClear, out float caustic, out float topShade)
 {
     normalOff = float2(0.0, 0.0);
@@ -470,36 +504,84 @@ void EvaluateRainGlass(
     topShade = 0.0;
     if (rainAmt <= 0.005) return;
 
-    float2 n1, n2;
-    float m1, m2, tc1, tc2, c1, c2, ts1, ts2;
-    EvalRainDropLayer(worldXY, 2.6, 0.24, timeSec, 1.7, rainAmt, n1, m1, tc1, c1, ts1);
-    EvalRainDropLayer(worldXY, 4.4, 0.34, timeSec, 13.9, rainAmt, n2, m2, tc2, c2, ts2);
+    float moveAmt = saturate(rainAmt * lerp(1.15, 0.22, staticMix));
+    float2 n1, n2, n3;
+    float m1, m2, m3, tc1, tc2, tc3, c1, c2, c3, ts1, ts2, ts3;
+    EvalRainDropLayer(worldXY, float2(9.5, 1.35), 0.145, float2(0.0058, 0.0120), -0.04, timeSec, 1.7, moveAmt, n1, m1, tc1, c1, ts1);
+    EvalRainDropLayer(worldXY, float2(15.5, 2.15), 0.205, float2(0.0038, 0.0082), -0.02, timeSec, 13.9, moveAmt, n2, m2, tc2, c2, ts2);
+    EvalRainDropLayer(worldXY, float2(21.0, 3.05), 0.260, float2(0.0025, 0.0055), 0.02, timeSec, 37.3, moveAmt, n3, m3, tc3, c3, ts3);
 
-    trailClear = saturate(tc1 + tc2 * 0.85);
+    trailClear = saturate(tc1 + tc2 * 0.85 + tc3 * 0.65);
 
-    float2 stS = worldXY * 15.0;
-    float2 idS = floor(stS);
-    float2 gvS = frac(stS) - 0.5;
-    float hs1 = Hash21(idS + 23.1);
-    float hs2 = Hash21(idS * 1.91 + 7.4);
-    float2 sv = gvS - float2((hs1 - 0.5) * 0.58, (hs2 - 0.5) * 0.58);
-    float sVar = frac(hs1 * 19.3);
-    float rS = lerp(0.055, 0.135, sVar * sVar);
-    float dS = length(sv);
-    float staticThresh = lerp(0.85, 0.42, saturate(rainAmt));
-    float staticKeep = smoothstep(staticThresh - 0.04, staticThresh + 0.04, hs1) * (1.0 - saturate(trailClear * 1.25));
-    float staticDrop = smoothstep(rS, rS * 0.48, dS) * staticKeep;
-    float2 staticNorm = (sv / max(rS, 1e-4)) * staticDrop * 0.42;
-    float staticCaustic = smoothstep(rS * 0.35, rS * 0.94, dS)
-                        * pow(smoothstep(0.01, -rS * 0.72, sv.y), 1.6)
-                        * staticDrop * 0.42;
+    // Fine mist-scale clinging condensation beads (~2.2-5.2 mm), driven by Moving/Static slider + sill splash band.
+    float staticAmt = saturate(max(staticMix, sillSplash * 0.85)) * rainAmt;
+    float2 staticNorm = float2(0.0, 0.0);
+    float staticDrop = 0.0;
+    float staticCaustic = 0.0;
+    if (staticAmt > 0.005)
+    {
+        float2 stS = worldXY * 24.0;
+        float2 idS = floor(stS);
+        float2 gvS = frac(stS) - 0.5;
+        float hs1 = Hash21(idS + 23.1);
+        float hs2 = Hash21(idS * 1.91 + 7.4);
+        float2 sv = gvS - float2((hs1 - 0.5) * 0.56, (hs2 - 0.5) * 0.56);
+        float sVar = frac(hs1 * 19.3);
+        float rS = lerp(0.052, 0.125, sVar * sVar);
+        float dS = length(sv);
+        float staticVis = smoothstep(0.01, 0.14, staticAmt);
+        float staticThresh = lerp(0.92, 0.34, saturate(staticAmt));
+        float staticKeep = smoothstep(staticThresh - 0.04, staticThresh + 0.04, hs1)
+                         * staticVis
+                         * (1.0 - saturate(trailClear * 1.25));
+        staticDrop = smoothstep(rS, rS * 0.48, dS) * staticKeep;
+        staticNorm = (sv / max(rS, 1e-4)) * staticDrop * 0.42;
+        staticCaustic = smoothstep(rS * 0.35, rS * 0.94, dS)
+                      * pow(smoothstep(0.01, -rS * 0.72, sv.y), 1.6)
+                      * staticDrop * 0.42;
+    }
+
+    // Brief rain-impact micro-beads that pop on and wash off in active rain (replaces frozen mid-pane dots on storms).
+    float impactAmt = rainAmt * (1.0 - staticMix * 0.70);
+    float2 impNorm = float2(0.0, 0.0);
+    float impDrop = 0.0;
+    float impCaustic = 0.0;
+    if (impactAmt > 0.02)
+    {
+        float2 stI = worldXY * 19.0 + float2(5.1, 8.7);
+        float2 idI = floor(stI);
+        float2 gvI = frac(stI) - 0.5;
+        float iPhase = Hash21(idI + 41.3);
+        float iRate = lerp(0.28, 0.72, Hash21(idI * 1.73 + 9.2));
+        float iTime = timeSec * iRate + iPhase * 17.9;
+        float iEp = fmod(floor(iTime), 4096.0);
+        float iCyc = frac(iTime);
+        float2 iKey = idI + float2(iEp * 13.7, iEp * 29.3);
+        float ih1 = Hash21(iKey + 6.1);
+        float ih2 = Hash21(iKey * 1.61 + 19.7);
+        float iThresh = lerp(0.90, 0.58, saturate(impactAmt));
+        float iActive = smoothstep(iThresh - 0.04, iThresh + 0.04, ih1);
+        float iEnv = smoothstep(0.02, 0.09, iCyc) * (1.0 - smoothstep(0.45, 0.88, iCyc));
+        if (iActive * iEnv > 0.001)
+        {
+            float2 iv = gvI - float2((ih1 - 0.5) * 0.54, (ih2 - 0.5) * 0.54);
+            float rI = lerp(0.036, 0.084, frac(ih2 * 13.1)) * lerp(0.75, 1.0, iEnv);
+            float dI = length(iv);
+            float iKeep = iActive * iEnv * (1.0 - saturate(trailClear * 1.25));
+            impDrop = smoothstep(rI, rI * 0.48, dI) * iKeep;
+            impNorm = (iv / max(rI, 1e-4)) * impDrop * 0.36;
+            impCaustic = smoothstep(rI * 0.35, rI * 0.94, dI)
+                       * pow(smoothstep(0.01, -rI * 0.72, iv.y), 1.6)
+                       * impDrop * 0.38;
+        }
+    }
 
     float intensity = smoothstep(0.0, 0.20, rainAmt);
-    normalOff = (n1 + n2 * 0.82 + staticNorm) * intensity;
-    dropMask = saturate((m1 + m2 * 0.90 + staticDrop * 0.72) * intensity);
+    normalOff = (n1 + n2 * 0.84 + n3 * 0.68 + staticNorm + impNorm) * intensity;
+    dropMask = saturate((m1 + m2 * 0.90 + m3 * 0.78 + staticDrop * 0.72 + impDrop * 0.58) * intensity);
     trailClear = saturate(trailClear * intensity);
-    caustic = saturate((c1 + c2 * 0.88 + staticCaustic) * intensity);
-    topShade = saturate((ts1 + ts2 * 0.85) * intensity);
+    caustic = saturate((c1 + c2 * 0.88 + c3 * 0.76 + staticCaustic + impCaustic) * intensity);
+    topShade = saturate((ts1 + ts2 * 0.85 + ts3 * 0.72) * intensity);
 }
 
 void EvaluateRainSill(
@@ -1586,6 +1668,57 @@ float4 PSMain(VSOut i) : SV_Target
             onFace = true;
             hasExtruded = true;
         }
+        else if (Grade.w >= 5.5)
+        {
+            float3 roLoc = float3(dot(CamPos.xyz - c, nx), dot(CamPos.xyz - c, ny), dot(CamPos.xyz - c, n));
+            float3 rdLoc = float3(dot(dir, nx), dot(dir, ny), dot(dir, n));
+            float sideSign = (MountParams.y >= 0.0) ? 1.0 : -1.0;
+            float glassZ = -sideSign * slabHalfT;
+            float bestT = 1e30;
+            float3 bestN = float3(0.0, 0.0, sideSign);
+
+            if (MountParams.x < 1.5)
+            {
+                // Cylindrical vertical pull bar + 2 round standoffs + 2 glass mounting rosettes
+                float barR = min(lx * 0.56, slabHalfT * 0.42);
+                float barZ = sideSign * (slabHalfT - barR);
+                float postY = ly * 0.68;
+                float postR = barR * 0.68;
+                float rosR = min(lx * 0.94, barR * 1.40);
+                float rosZ1 = glassZ + sideSign * 0.0045;
+                float zMin = min(glassZ, barZ);
+                float zMax = max(glassZ, barZ);
+                float rMin = min(glassZ, rosZ1);
+                float rMax = max(glassZ, rosZ1);
+
+                IntersectCylY(roLoc, rdLoc, 0.0, -ly, ly, barZ, barR, bestT, bestN);
+                IntersectCylZ(roLoc, rdLoc, 0.0,  postY, postR, zMin, zMax, bestT, bestN);
+                IntersectCylZ(roLoc, rdLoc, 0.0, -postY, postR, zMin, zMax, bestT, bestN);
+                IntersectCylZ(roLoc, rdLoc, 0.0,  postY, rosR,  rMin, rMax, bestT, bestN);
+                IntersectCylZ(roLoc, rdLoc, 0.0, -postY, rosR,  rMin, rMax, bestT, bestN);
+            }
+            else
+            {
+                // Cylindrical turned knob: glass rosette + narrower neck + round knob cap
+                float rosR = lx * 0.68;
+                float stemR = lx * 0.36;
+                float knobR = lx * 0.92;
+                float rosZ1 = glassZ + sideSign * 0.0045;
+                float capBackZ = sideSign * (slabHalfT - 0.015);
+                float capFrontZ = sideSign * slabHalfT;
+
+                IntersectCylZ(roLoc, rdLoc, 0.0, 0.0, rosR,  min(glassZ, rosZ1),     max(glassZ, rosZ1),     bestT, bestN);
+                IntersectCylZ(roLoc, rdLoc, 0.0, 0.0, stemR, min(glassZ, capBackZ),  max(glassZ, capBackZ),  bestT, bestN);
+                IntersectCylZ(roLoc, rdLoc, 0.0, 0.0, knobR, min(capBackZ, capFrontZ), max(capBackZ, capFrontZ), bestT, bestN);
+            }
+
+            if (bestT >= 1e29) discard;
+            t = bestT;
+            hitNormal = normalize(nx * bestN.x + ny * bestN.y + n * bestN.z);
+            onFace = true;
+            u = 0.0;
+            v = 0.0;
+        }
         else
         {
             if (tmin <= 0.0) discard;
@@ -1632,6 +1765,34 @@ float4 PSMain(VSOut i) : SV_Target
             discard;
     }
 
+    // Ephemeral 3D turned-metal hardware (cylindrical door pull bars & knobs).
+    if (Grade.w >= 5.5)
+    {
+        float metallic = clamp(MountParams.z, 0.0, 1.0);
+        float gloss = clamp(MountParams.w, 0.1, 1.0);
+        float3 litEnv = EvaluateDynamicLighting(hit, hitNormal, i.uv);
+        float3 sceneSpec = EvaluateGlassSpecular(hit, hitNormal, dir);
+        float3 V = -dir;
+        float ndv = saturate(dot(hitNormal, V));
+        float3 R = reflect(dir, hitNormal);
+
+        float3 F0 = lerp(float3(0.04, 0.04, 0.04), Tint.rgb, metallic);
+        float3 F = F0 + (1.0 - F0) * pow(1.0 - ndv, 4.0);
+
+        // Moody indoor cylindrical reflection: dark floor below, charcoal mid, soft warm ceiling band + key glint.
+        float ceilBand = smoothstep(0.12, 0.85, R.y);
+        float wallBand = 1.0 - abs(R.y);
+        float3 envBase = lerp(float3(0.04, 0.045, 0.055), float3(0.42, 0.43, 0.46), ceilBand)
+                       + float3(0.06, 0.065, 0.075) * wallBand * wallBand;
+        float3 keyDir = normalize(float3(0.32, 0.72, 0.62));
+        float keyGlint = pow(saturate(dot(R, keyDir)), lerp(12.0, 56.0, gloss)) * (0.30 + 0.50 * gloss);
+        float3 envRefl = (envBase + keyGlint) * litEnv;
+
+        float3 diff = Tint.rgb * (1.0 - metallic * 0.88) * litEnv * 0.50;
+        float3 refl = F * (envRefl + sceneSpec * (0.60 + 0.60 * gloss));
+        return float4(saturate(diff + refl), Center.w);
+    }
+
     // Architectural Glass Pane (double-sided, clear/tinted/frosted/rainy, tempered edge bevel).
     if (Grade.w >= 4.5)
     {
@@ -1666,11 +1827,13 @@ float4 PSMain(VSOut i) : SV_Target
         float puddleRipple = 0.0;
         if (rainAmt > 0.005)
         {
-            EvaluateRainGlass(float2(u * lx, v * ly), CamPos.w, rainAmt, rainOff, dropMask, trailClear, rainCaustic, rainTopShade);
             float sillFrac = clamp(MountBounds.x, 0.0, 0.5);
+            float staticMix = clamp(MountBounds.y, 0.0, 1.0);
+            float dyM = ((v * 0.5 + 0.5) - sillFrac) * (2.0 * ly);
+            float sillSplash = (sillFrac > 0.0005) ? smoothstep(0.24, 0.02, dyM) * smoothstep(-0.006, 0.004, dyM) : 0.0;
+            EvaluateRainGlass(float2(u * lx, v * ly), CamPos.w, rainAmt, staticMix, sillSplash, rainOff, dropMask, trailClear, rainCaustic, rainTopShade);
             if (sillFrac > 0.0005)
             {
-                float dyM = ((v * 0.5 + 0.5) - sillFrac) * (2.0 * ly);
                 float aboveSill = smoothstep(-0.006, 0.004, dyM);
                 rainOff *= aboveSill;
                 dropMask *= aboveSill;
@@ -2690,6 +2853,7 @@ float4 PSBeam(VSOut i) : SV_Target
         bool OffGlassSheen = false,
         float GlassRainSpeed = 1f,
         float GlassRainSill = 0f,
+        float GlassRainStatic = 0.35f,
         float CurveDegrees = 0f);
 
     public bool Render(
@@ -2839,11 +3003,13 @@ float4 PSBeam(VSOut i) : SV_Target
 
                     if (panel.GlowSrv != 0 && panel.GlowStrength > 0.001f)
                         pendingGlows[pendingGlowCount++] = panelIdx;
-                    var modeGradeW = panel.FixtureMode == 2
-                        ? 5f
-                        : (panel.FixtureMode > 0
-                            ? 4f
-                            : (panel.Screensaver ? 3f : (panel.ClipOutside ? (panel.BlackBacking ? 2f : 1f) : 0f)));
+                    var modeGradeW = panel.FixtureMode == 3
+                        ? 6f
+                        : (panel.FixtureMode == 2
+                            ? 5f
+                            : (panel.FixtureMode > 0
+                                ? 4f
+                                : (panel.Screensaver ? 3f : (panel.ClipOutside ? (panel.BlackBacking ? 2f : 1f) : 0f))));
                     var extraStandoff = panel.FixtureMode <= 0 && panel.ExtrudeMode > 0 && panel.MountMode > 0 && panel.Thickness > 0.0005f
                         ? Math.Clamp(panel.MountStandoff, 0f, 0.30f)
                         : 0f;
@@ -2883,11 +3049,11 @@ float4 PSBeam(VSOut i) : SV_Target
                         Osd = panel.Osd,
                         LoadBar = panel.LoadBar,
                         MountBounds = panel.FixtureMode == 2
-                            ? new Vector4(Math.Clamp(panel.GlassRainSill, 0f, 0.5f), 0f, 1f, 1f)
+                            ? new Vector4(Math.Clamp(panel.GlassRainSill, 0f, 0.5f), Math.Clamp(panel.GlassRainStatic, 0f, 1f), 1f, 1f)
                             : (panel.MountBounds.Z > panel.MountBounds.X && panel.MountBounds.W > panel.MountBounds.Y
                                 ? panel.MountBounds
                                 : new Vector4(0f, 0f, 1f, 1f)),
-                        MountParams = (panel.FixtureMode == 2 || panel.MountParams.X > 0.01f)
+                        MountParams = (panel.FixtureMode >= 2 || panel.MountParams.X > 0.01f)
                             ? panel.MountParams
                             : new Vector4(0.85f, 0.85f, 0f, 2f),
                         Curve = new Vector4(effectiveCurveRad, 0f, 0f, 0f),

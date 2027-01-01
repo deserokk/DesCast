@@ -168,7 +168,7 @@ internal sealed unsafe class CollisionManager : IDisposable
         }
     }
 
-    public void Sync(IReadOnlyList<ScreenPlacement> devices, ScreenPlacement? editingSelected)
+    public void Sync(IReadOnlyList<ScreenPlacement> devices, ScreenPlacement? editingSelected, Vector3? playerPos = null)
     {
         desiredSpecs.Clear();
 
@@ -187,6 +187,27 @@ internal sealed unsafe class CollisionManager : IDisposable
 
             var halfW = s.Width * 0.5f;
             var halfH = s.Height * 0.5f;
+
+            if (s.IsDoor)
+            {
+                if (s.DoorIsOpen || s.DoorOpenAmount > 0.02f) continue;
+                if (playerPos is { } p)
+                {
+                    var rel = p - s.Position;
+                    var axLen = s.AxisX.Length();
+                    var ayLen = s.AxisY.Length();
+                    if (axLen > 1e-4f && ayLen > 1e-4f)
+                    {
+                        var ux = s.AxisX / axLen;
+                        var uy = s.AxisY / ayLen;
+                        if (MathF.Abs(Vector3.Dot(rel, n)) < 0.45f
+                            && MathF.Abs(Vector3.Dot(rel, ux)) < halfW + 0.25f
+                            && MathF.Abs(Vector3.Dot(rel, uy)) < halfH + 0.35f)
+                            continue;
+                    }
+                }
+            }
+
             var flatYaw = MathF.Atan2(n.X, n.Z);
 
             var isCurved = MathF.Abs(s.CurveDegrees) > 1.0f
