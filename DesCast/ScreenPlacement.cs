@@ -335,6 +335,9 @@ public class ScreenPlacement
 
     public float GlassRainStatic { get; set; } = 0.35f;
 
+    [NonSerialized]
+    internal bool LoadLosVisible;
+
     public enum GlassFrameMaterial { Metal = 0, Wood = 1 }
 
     public int GlassFrameSides { get; set; } = 0;

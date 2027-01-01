@@ -357,6 +357,9 @@ internal sealed class SpatialAudio
         return !aim.LastRadioLosBlocked;
     }
 
+    internal bool HasDirectLineOfSight(ScreenPlacement s, Vector3 ear)
+        => OcclusionError is null && !ProbeOnePoint(s, 0, ear);
+
     private bool ProbeOnePoint(ScreenPlacement s, int index, Vector3 ear)
     {
 

@@ -43,6 +43,7 @@ public sealed class ScreenRenderer : IDisposable
     private readonly ID3D11RenderTargetView[] savedRtvs = new ID3D11RenderTargetView[1];
 
     public bool Initialised { get; private set; }
+    private int initStage;
 
     private System.Threading.Tasks.Task<(ReadOnlyMemory<byte> Vs, ReadOnlyMemory<byte> Ps, ReadOnlyMemory<byte> PsBeam, ReadOnlyMemory<byte> PsGlow, ReadOnlyMemory<byte> PsBlit)>? compileTask;
 
@@ -2835,128 +2836,153 @@ float4 PSBeam(VSOut i) : SV_Target
             var dev = game.Device!;
             var (vsCode, psCode, psBeamCode, psGlowCode, psBlitCode) = task.Result;
 
-            vs = dev.CreateVertexShader(vsCode.Span);
-            ps = dev.CreatePixelShader(psCode.Span);
-            psBeam = dev.CreatePixelShader(psBeamCode.Span);
-            psGlow = dev.CreatePixelShader(psGlowCode.Span);
-            psBlit = dev.CreatePixelShader(psBlitCode.Span);
-
-            cb = dev.CreateBuffer(
-                (uint)Marshal.SizeOf<ParamsBlock>(),
-                BindFlags.ConstantBuffer,
-                ResourceUsage.Dynamic,
-                CpuAccessFlags.Write);
-
-            lightCb = dev.CreateBuffer(
-                (uint)Marshal.SizeOf<LightsBlock>(),
-                BindFlags.ConstantBuffer,
-                ResourceUsage.Dynamic,
-                CpuAccessFlags.Write);
-
-            beamCb = dev.CreateBuffer(
-                (uint)Marshal.SizeOf<BeamBlock>(),
-                BindFlags.ConstantBuffer,
-                ResourceUsage.Dynamic,
-                CpuAccessFlags.Write);
-
-            sampler = dev.CreateSamplerState(new SamplerDescription
+            switch (initStage)
             {
-                Filter = Filter.MinMagMipLinear,
-                AddressU = TextureAddressMode.Clamp,
-                AddressV = TextureAddressMode.Clamp,
-                AddressW = TextureAddressMode.Clamp,
-                ComparisonFunc = ComparisonFunction.Never,
-                MaxLOD = float.MaxValue,
-            });
+                case 0:
+                    vs ??= dev.CreateVertexShader(vsCode.Span);
+                    cb ??= dev.CreateBuffer(
+                        (uint)Marshal.SizeOf<ParamsBlock>(),
+                        BindFlags.ConstantBuffer,
+                        ResourceUsage.Dynamic,
+                        CpuAccessFlags.Write);
+                    lightCb ??= dev.CreateBuffer(
+                        (uint)Marshal.SizeOf<LightsBlock>(),
+                        BindFlags.ConstantBuffer,
+                        ResourceUsage.Dynamic,
+                        CpuAccessFlags.Write);
+                    beamCb ??= dev.CreateBuffer(
+                        (uint)Marshal.SizeOf<BeamBlock>(),
+                        BindFlags.ConstantBuffer,
+                        ResourceUsage.Dynamic,
+                        CpuAccessFlags.Write);
+                    sampler ??= dev.CreateSamplerState(new SamplerDescription
+                    {
+                        Filter = Filter.MinMagMipLinear,
+                        AddressU = TextureAddressMode.Clamp,
+                        AddressV = TextureAddressMode.Clamp,
+                        AddressW = TextureAddressMode.Clamp,
+                        ComparisonFunc = ComparisonFunction.Never,
+                        MaxLOD = float.MaxValue,
+                    });
+                    if (blend is null)
+                    {
+                        var bd = new BlendDescription();
+                        bd.RenderTarget[0] = new RenderTargetBlendDescription
+                        {
+                            BlendEnable = true,
+                            SourceBlend = Blend.SourceAlpha,
+                            DestinationBlend = Blend.InverseSourceAlpha,
+                            BlendOperation = BlendOperation.Add,
+                            SourceBlendAlpha = Blend.One,
+                            DestinationBlendAlpha = Blend.InverseSourceAlpha,
+                            BlendOperationAlpha = BlendOperation.Add,
+                            RenderTargetWriteMask = ColorWriteEnable.All,
+                        };
+                        blend = dev.CreateBlendState(bd);
+                    }
+                    if (premulBlend is null)
+                    {
+                        var pbd = new BlendDescription();
+                        pbd.RenderTarget[0] = new RenderTargetBlendDescription
+                        {
+                            BlendEnable = true,
+                            SourceBlend = Blend.One,
+                            DestinationBlend = Blend.InverseSourceAlpha,
+                            BlendOperation = BlendOperation.Add,
+                            SourceBlendAlpha = Blend.One,
+                            DestinationBlendAlpha = Blend.InverseSourceAlpha,
+                            BlendOperationAlpha = BlendOperation.Add,
+                            RenderTargetWriteMask = ColorWriteEnable.All,
+                        };
+                        premulBlend = dev.CreateBlendState(pbd);
+                    }
+                    if (additiveBlend is null)
+                    {
+                        var abd = new BlendDescription();
+                        abd.RenderTarget[0] = new RenderTargetBlendDescription
+                        {
+                            BlendEnable = true,
+                            SourceBlend = Blend.SourceAlpha,
+                            DestinationBlend = Blend.One,
+                            BlendOperation = BlendOperation.Add,
+                            SourceBlendAlpha = Blend.Zero,
+                            DestinationBlendAlpha = Blend.One,
+                            BlendOperationAlpha = BlendOperation.Add,
+                            RenderTargetWriteMask = ColorWriteEnable.All,
+                        };
+                        additiveBlend = dev.CreateBlendState(abd);
+                    }
+                    if (glowBlend is null)
+                    {
+                        var gbd = new BlendDescription();
+                        gbd.RenderTarget[0] = new RenderTargetBlendDescription
+                        {
+                            BlendEnable = true,
+                            SourceBlend = Blend.SourceAlpha,
+                            DestinationBlend = Blend.One,
+                            BlendOperation = BlendOperation.Add,
+                            SourceBlendAlpha = Blend.One,
+                            DestinationBlendAlpha = Blend.InverseSourceAlpha,
+                            BlendOperationAlpha = BlendOperation.Add,
+                            RenderTargetWriteMask = ColorWriteEnable.All,
+                        };
+                        glowBlend = dev.CreateBlendState(gbd);
+                    }
+                    if (glowBlendOffscreen is null)
+                    {
+                        var gbo = new BlendDescription();
+                        gbo.RenderTarget[0] = new RenderTargetBlendDescription
+                        {
+                            BlendEnable = true,
+                            SourceBlend = Blend.InverseDestinationAlpha,
+                            DestinationBlend = Blend.One,
+                            BlendOperation = BlendOperation.Add,
+                            SourceBlendAlpha = Blend.One,
+                            DestinationBlendAlpha = Blend.InverseSourceAlpha,
+                            BlendOperationAlpha = BlendOperation.Add,
+                            RenderTargetWriteMask = ColorWriteEnable.All,
+                        };
+                        glowBlendOffscreen = dev.CreateBlendState(gbo);
+                    }
 
-            var bd = new BlendDescription();
-            bd.RenderTarget[0] = new RenderTargetBlendDescription
-            {
-                BlendEnable = true,
-                SourceBlend = Blend.SourceAlpha,
-                DestinationBlend = Blend.InverseSourceAlpha,
-                BlendOperation = BlendOperation.Add,
-                SourceBlendAlpha = Blend.One,
-                DestinationBlendAlpha = Blend.InverseSourceAlpha,
-                BlendOperationAlpha = BlendOperation.Add,
-                RenderTargetWriteMask = ColorWriteEnable.All,
-            };
-            blend = dev.CreateBlendState(bd);
+                    raster ??= dev.CreateRasterizerState(new RasterizerDescription
+                    {
+                        CullMode = CullMode.None,
+                        FillMode = FillMode.Solid,
+                        DepthClipEnable = false,
+                        ScissorEnable = true,
+                    });
+                    noDepth ??= dev.CreateDepthStencilState(new DepthStencilDescription
+                    {
+                        DepthEnable = false,
+                        DepthWriteMask = DepthWriteMask.Zero,
+                        StencilEnable = false,
+                    });
+                    initStage = 1;
+                    return false;
 
-            var pbd = new BlendDescription();
-            pbd.RenderTarget[0] = new RenderTargetBlendDescription
-            {
-                BlendEnable = true,
-                SourceBlend = Blend.One,
-                DestinationBlend = Blend.InverseSourceAlpha,
-                BlendOperation = BlendOperation.Add,
-                SourceBlendAlpha = Blend.One,
-                DestinationBlendAlpha = Blend.InverseSourceAlpha,
-                BlendOperationAlpha = BlendOperation.Add,
-                RenderTargetWriteMask = ColorWriteEnable.All,
-            };
-            premulBlend = dev.CreateBlendState(pbd);
+                case 1:
+                    ps ??= dev.CreatePixelShader(psCode.Span);
+                    initStage = 2;
+                    return false;
 
-            var abd = new BlendDescription();
-            abd.RenderTarget[0] = new RenderTargetBlendDescription
-            {
-                BlendEnable = true,
-                SourceBlend = Blend.SourceAlpha,
-                DestinationBlend = Blend.One,
-                BlendOperation = BlendOperation.Add,
-                SourceBlendAlpha = Blend.Zero,
-                DestinationBlendAlpha = Blend.One,
-                BlendOperationAlpha = BlendOperation.Add,
-                RenderTargetWriteMask = ColorWriteEnable.All,
-            };
-            additiveBlend = dev.CreateBlendState(abd);
+                case 2:
+                    psBeam ??= dev.CreatePixelShader(psBeamCode.Span);
+                    initStage = 3;
+                    return false;
 
-            var gbd = new BlendDescription();
-            gbd.RenderTarget[0] = new RenderTargetBlendDescription
-            {
-                BlendEnable = true,
-                SourceBlend = Blend.SourceAlpha,
-                DestinationBlend = Blend.One,
-                BlendOperation = BlendOperation.Add,
-                SourceBlendAlpha = Blend.One,
-                DestinationBlendAlpha = Blend.InverseSourceAlpha,
-                BlendOperationAlpha = BlendOperation.Add,
-                RenderTargetWriteMask = ColorWriteEnable.All,
-            };
-            glowBlend = dev.CreateBlendState(gbd);
+                case 3:
+                    psGlow ??= dev.CreatePixelShader(psGlowCode.Span);
+                    initStage = 4;
+                    return false;
 
-            var gbo = new BlendDescription();
-            gbo.RenderTarget[0] = new RenderTargetBlendDescription
-            {
-                BlendEnable = true,
-                SourceBlend = Blend.InverseDestinationAlpha,
-                DestinationBlend = Blend.One,
-                BlendOperation = BlendOperation.Add,
-                SourceBlendAlpha = Blend.One,
-                DestinationBlendAlpha = Blend.InverseSourceAlpha,
-                BlendOperationAlpha = BlendOperation.Add,
-                RenderTargetWriteMask = ColorWriteEnable.All,
-            };
-            glowBlendOffscreen = dev.CreateBlendState(gbo);
-
-            raster = dev.CreateRasterizerState(new RasterizerDescription
-            {
-                CullMode = CullMode.None,
-                FillMode = FillMode.Solid,
-                DepthClipEnable = false,
-                ScissorEnable = true,
-            });
-
-            noDepth = dev.CreateDepthStencilState(new DepthStencilDescription
-            {
-                DepthEnable = false,
-                DepthWriteMask = DepthWriteMask.Zero,
-                StencilEnable = false,
-            });
-
-            Initialised = true;
-            Error = null;
-            return true;
+                default:
+                    psBlit ??= dev.CreatePixelShader(psBlitCode.Span);
+                    initStage = 5;
+                    Initialised = true;
+                    Error = null;
+                    return true;
+            }
         }
         catch (Exception ex)
         {
@@ -3744,6 +3770,7 @@ float4 PSBeam(VSOut i) : SV_Target
         psBeam?.Dispose();
         ps?.Dispose();
         vs?.Dispose();
+        initStage = 0;
         Initialised = false;
     }
 }

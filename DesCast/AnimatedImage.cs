@@ -101,7 +101,7 @@ internal sealed class AnimatedImage : IDisposable
                 g.DrawImage(image, new Rectangle(0, 0, w, h));
 
                 frames.Add(ImageDecode.Upload(bmp, w, h, $"DesCast gif {name} #{k}"));
-                if (k > 0 && (k & 1) == 1) System.Threading.Thread.Sleep(4);
+                if (k > 0) System.Threading.Thread.Sleep(8);
 
                 elapsed += Math.Max(span, 10);
                 ends.Add(elapsed);

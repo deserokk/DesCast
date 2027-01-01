@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
@@ -1533,10 +1534,51 @@ public sealed class Plugin : IDalamudPlugin
         SyncHouseSky();
         SyncCollisions();
 
+        if (anyUnloadedInHouse && Config.Enabled && ClientState.IsLoggedIn && Dormancy.Awake
+            && !Condition[ConditionFlag.BetweenAreas] && !Condition[ConditionFlag.BetweenAreas51])
+        {
+            var nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+            var losIntervalTicks = (long)(System.Diagnostics.Stopwatch.Frequency * 0.12);
+            if (nowTicks - lastLosRefreshTicks >= losIntervalTicks)
+            {
+                lastLosRefreshTicks = nowTicks;
+                var losLoc = Game.GetLocation();
+                var losEar = SpatialAudio.Ear();
+                if (losLoc is not null && losEar is not null)
+                {
+                    FillScreensHere(losLoc.Value, updateScreensScratch, poweredOnly: true);
+                    var count = updateScreensScratch.Count;
+                    if (count > 0)
+                    {
+                        var probed = 0;
+                        for (var k = 0; k < count && probed < 12; k++)
+                        {
+                            var idx = (losRefreshCursor + k) % count;
+                            var s = updateScreensScratch[idx];
+                            if (s.Kind is not (ScreenPlacement.EmitterKind.Info or ScreenPlacement.EmitterKind.Video))
+                                continue;
+                            s.LoadLosVisible = Spatial.HasDirectLineOfSight(s, losEar.Value);
+                            probed++;
+                        }
+                        losRefreshCursor = (losRefreshCursor + Math.Max(probed, 1)) % count;
+                    }
+                }
+            }
+        }
+
         if (System.Threading.Volatile.Read(ref videosWithAudio) == 0) return;
 
         if (!Config.Enabled) { preUi.ClearFrameAndDeactivate(); return; }
         if (!ClientState.IsLoggedIn) { preUi.ClearFrameAndDeactivate(); return; }
+
+        if (Dormancy.Awake
+            && !Condition[ConditionFlag.BetweenAreas]
+            && !Condition[ConditionFlag.BetweenAreas51]
+            && (Game.Ready || Game.Initialise()))
+        {
+            if (!Renderer.Initialised) Renderer.Initialise();
+            else if (!idleFramesBuilt) EnsureIdleFrames();
+        }
 
         var location = Game.GetLocation();
         if (location is null) return;
@@ -1928,10 +1970,56 @@ public sealed class Plugin : IDalamudPlugin
     private long houseEnteredAtTicks;
     private const double HouseEntrySettleMs = 450.0;
     private const double HouseEntryFadeMs = 400.0;
+    private const double EntrySlowWindowMs = 3500.0;
+    private const double EntryContentLoadPaceMs = 115.0;
     private long nextContentLoadTicks;
     private const double ContentLoadPaceMs = 45.0;
     private int glowLoadsInFlight;
     private long nextGlowLoadTicks;
+    private volatile bool anyUnloadedInHouse;
+    private long lastLosRefreshTicks;
+    private int losRefreshCursor;
+    private bool entryPrewarmed;
+    private bool entryDiagLogged;
+    private double entryWorstDrawMs;
+    private double entryWorstBuildMs;
+    private double entryWorstRenderMs;
+    private int entryPeakPanels;
+    private int entryLoadsStarted;
+
+    private int plateBuildInFlight;
+    private readonly ConcurrentQueue<((int Aspect, string Label) Key, IDalamudTextureWrap? Wrap)> loadingPlateReady = new();
+    private readonly HashSet<(int Aspect, string Label)> loadingPlatesPending = new();
+    private readonly ConcurrentQueue<(int Key, IDalamudTextureWrap? Wrap)> noSourcePlateReady = new();
+    private readonly HashSet<int> noSourcePlatesPending = new();
+    private readonly ConcurrentQueue<((int Aspect, string Source) Key, TextPlateEntry Entry)> textPlateReady = new();
+    private readonly HashSet<(int Aspect, string Source)> textPlatesPending = new();
+
+    private double ActiveContentLoadPaceMs()
+    {
+        var entered = houseEnteredAtTicks;
+        if (entered != 0)
+        {
+            var elapsedMs = (System.Diagnostics.Stopwatch.GetTimestamp() - entered)
+                            * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            if (elapsedMs < EntrySlowWindowMs) return EntryContentLoadPaceMs;
+        }
+        return ContentLoadPaceMs;
+    }
+
+    private void ResetEntryTracking()
+    {
+        activeEntryHouseId = 0;
+        houseEnteredAtTicks = 0;
+        anyUnloadedInHouse = false;
+        entryDiagLogged = false;
+        entryPrewarmed = false;
+        entryWorstDrawMs = 0.0;
+        entryWorstBuildMs = 0.0;
+        entryWorstRenderMs = 0.0;
+        entryPeakPanels = 0;
+        entryLoadsStarted = 0;
+    }
 
     private void SyncCollisions()
     {
@@ -1957,8 +2045,7 @@ public sealed class Plugin : IDalamudPlugin
         Lights.ClearAll();
         Collisions.ClearAll();
         Doors.Clear();
-        activeEntryHouseId = 0;
-        houseEnteredAtTicks = 0;
+        ResetEntryTracking();
     }
 
     private void OnLogout(int _, int __)
@@ -1966,8 +2053,7 @@ public sealed class Plugin : IDalamudPlugin
         Lights.ClearAll();
         Collisions.ClearAll();
         Doors.Clear();
-        activeEntryHouseId = 0;
-        houseEnteredAtTicks = 0;
+        ResetEntryTracking();
     }
 
     private void TickDynamicLights()
@@ -2278,6 +2364,15 @@ public sealed class Plugin : IDalamudPlugin
         if (!Config.Enabled) { preUi.ClearFrameAndDeactivate(); return; }
         if (!ClientState.IsLoggedIn) { preUi.ClearFrameAndDeactivate(); return; }
 
+        if (Dormancy.Awake
+            && !Condition[ConditionFlag.BetweenAreas]
+            && !Condition[ConditionFlag.BetweenAreas51]
+            && (Game.Ready || Game.Initialise()))
+        {
+            if (!Renderer.Initialised) Renderer.Initialise();
+            else if (!idleFramesBuilt) EnsureIdleFrames();
+        }
+
         if (Dormancy.Awake)
         {
             Board.Tick();
@@ -2330,6 +2425,13 @@ public sealed class Plugin : IDalamudPlugin
         {
             activeEntryHouseId = location.Value.Id;
             houseEnteredAtTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+            entryPrewarmed = Renderer.Initialised && idleFramesBuilt;
+            entryDiagLogged = false;
+            entryWorstDrawMs = 0.0;
+            entryWorstBuildMs = 0.0;
+            entryWorstRenderMs = 0.0;
+            entryPeakPanels = 0;
+            entryLoadsStarted = 0;
         }
         var entryElapsedMs = (System.Diagnostics.Stopwatch.GetTimestamp() - houseEnteredAtTicks)
                              * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
@@ -2345,18 +2447,46 @@ public sealed class Plugin : IDalamudPlugin
         }
         var entryFade = (float)Math.Clamp((entryElapsedMs - HouseEntrySettleMs) / HouseEntryFadeMs, 0.0, 1.0);
 
+        var trackEntry = !entryDiagLogged && entryElapsedMs <= 3000.0;
         var built = FrameCost.Open();
         var anyPanels = BuildPanels(location.Value, entryFade);
+        var buildElapsedTicks = System.Diagnostics.Stopwatch.GetTimestamp() - built.Ticks;
         FrameCost.Span(FrameCost.Slot.BuildPanels, built.Ticks, built.Bytes);
+        long renderElapsedTicks = 0;
         if (anyPanels)
         {
             var composed = FrameCost.Open();
             Composite();
+            renderElapsedTicks = System.Diagnostics.Stopwatch.GetTimestamp() - composed.Ticks;
             FrameCost.Span(FrameCost.Slot.Render, composed.Ticks, composed.Bytes);
         }
         else
         {
             preUi.ClearFrameAndDeactivate();
+        }
+
+        if (trackEntry)
+        {
+            var freqMs = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            var bMs = buildElapsedTicks * freqMs;
+            var rMs = renderElapsedTicks * freqMs;
+            var totMs = bMs + rMs;
+            if (totMs > entryWorstDrawMs)
+            {
+                entryWorstDrawMs = totMs;
+                entryWorstBuildMs = bMs;
+                entryWorstRenderMs = rMs;
+            }
+            if (drawList.Count > entryPeakPanels)
+                entryPeakPanels = drawList.Count;
+        }
+        else if (!entryDiagLogged && entryElapsedMs >= 3000.0)
+        {
+            entryDiagLogged = true;
+            Log.Information(
+                $"DesHome entry[3s]: prewarmed={entryPrewarmed} worstDraw={entryWorstDrawMs:F1}ms "
+                + $"(build={entryWorstBuildMs:F1}ms render={entryWorstRenderMs:F1}ms) "
+                + $"panels={entryPeakPanels} loads={entryLoadsStarted}");
         }
 
         if (!GameGui.GameUiHidden && drawScreensScratch.Count > 0)
@@ -2683,6 +2813,58 @@ public sealed class Plugin : IDalamudPlugin
             ApplySyncedPower(ps);
         }
         RefreshVideoChannelIndex(drawScreensScratch);
+        DrainReadyPlates();
+
+        var hasUnloaded = false;
+        string? priorityLoadPath = null;
+        var slotReady = loadsInFlight < MaxConcurrentLoads
+                     && System.Diagnostics.Stopwatch.GetTimestamp() >= System.Threading.Interlocked.Read(ref nextContentLoadTicks);
+        var bestTier = int.MaxValue;
+        var bestDistSq = float.MaxValue;
+        var prioCam = slotReady ? Game.GetCamera() : null;
+
+        for (var i = 0; i < drawScreensScratch.Count; i++)
+        {
+            var ps = drawScreensScratch[i];
+            if (!ps.Enabled || !ps.Powered) continue;
+            if (ps.Kind is not (ScreenPlacement.EmitterKind.Info or ScreenPlacement.EmitterKind.Video or ScreenPlacement.EmitterKind.Music))
+                continue;
+            var psSlides = ExpandSources(ps);
+            if (psSlides.Count == 0) continue;
+            var psSlide = SlideAt(psSlides, ps, relayNow, 0);
+            if (psSlide.Length == 0 || IsTextSource(psSlide)) continue;
+            var psNorm = NormalisePath(psSlide);
+            if (psNorm.Length == 0 || content.ContainsKey(psNorm)) continue;
+
+            hasUnloaded = true;
+            if (!slotReady) continue;
+
+            var tier = 3;
+            var distSq = 0f;
+            if (prioCam is { } pc)
+            {
+                distSq = Vector3.DistanceSquared(ps.Position, pc.Position);
+                var clip = Vector4.Transform(new Vector4(ps.Position, 1f), pc.ViewProjection);
+                var inFrustum = clip.W > 0.05f
+                             && MathF.Abs(clip.X) <= clip.W * 1.15f
+                             && MathF.Abs(clip.Y) <= clip.W * 1.15f;
+                tier = (inFrustum, ps.LoadLosVisible) switch
+                {
+                    (true, true) => 0,
+                    (true, false) => 1,
+                    (false, true) => 2,
+                    _ => 3,
+                };
+            }
+
+            if (tier < bestTier || (tier == bestTier && distSq < bestDistSq))
+            {
+                bestTier = tier;
+                bestDistSq = distSq;
+                priorityLoadPath = psNorm;
+            }
+        }
+        anyUnloadedInHouse = hasUnloaded;
 
         for (var i = 0; i < drawScreensScratch.Count; i++)
         {
@@ -2885,14 +3067,15 @@ public sealed class Plugin : IDalamudPlugin
             var blankAspect = s.Width / MathF.Max(s.HeightFor(0f), 0.0001f);
 
             var activeSlide = SlideAt(slides, s, now, 0);
+            var activeAllowLoad = priorityLoadPath is null || NormalisePath(activeSlide) == priorityLoadPath;
             if (s.Kind == ScreenPlacement.EmitterKind.Music || IsSilentSpeaker(s))
             {
-                if (activeSlide.Length > 0) _ = GetContentHandle(activeSlide, out _, blankAspect);
+                if (activeSlide.Length > 0) _ = GetContentHandle(activeSlide, out _, out _, blankAspect, s.IdleMode, activeAllowLoad);
                 continue;
             }
 
             var handle = GetContentHandle(
-                activeSlide, out var imageAspect, out var isWaiting, blankAspect, s.IdleMode);
+                activeSlide, out var imageAspect, out var isWaiting, blankAspect, s.IdleMode, activeAllowLoad);
             if (handle == 0) continue;
 
             if (dvdLogo is not null && handle == (nint)dvdLogo.Handle.Handle)
@@ -3001,7 +3184,7 @@ public sealed class Plugin : IDalamudPlugin
             var next = SlideAt(slides, s, now, 1);
             var nextAspect = 0f;
             var nextHandle = next.Length > 0
-                ? GetContentHandle(next, out nextAspect, blankAspect)
+                ? GetContentHandle(next, out nextAspect, out _, blankAspect, s.IdleMode, allowLoad: priorityLoadPath is null)
                 : 0;
 
             var progress = s.ChangeProgressAt(now, slides.Count);
@@ -3299,7 +3482,8 @@ public sealed class Plugin : IDalamudPlugin
 
     private nint GetContentHandle(
         string rawPath, out float aspect, out bool isWaiting, float panelAspect = 0f,
-        ScreenPlacement.IdleScreenMode idleMode = ScreenPlacement.IdleScreenMode.NoSource)
+        ScreenPlacement.IdleScreenMode idleMode = ScreenPlacement.IdleScreenMode.NoSource,
+        bool allowLoad = true)
     {
         aspect = 0f;
         isWaiting = false;
@@ -3369,7 +3553,8 @@ public sealed class Plugin : IDalamudPlugin
             return (nint)w.Handle.Handle;
         }
 
-        if (loadsInFlight >= MaxConcurrentLoads
+        if (!allowLoad
+            || loadsInFlight >= MaxConcurrentLoads
             || System.Diagnostics.Stopwatch.GetTimestamp() < System.Threading.Interlocked.Read(ref nextContentLoadTicks))
         {
             isWaiting = true;
@@ -3378,11 +3563,12 @@ public sealed class Plugin : IDalamudPlugin
 
         entry = new ContentEntry { Loading = true };
         content[path] = entry;
+        entryLoadsStarted++;
         System.Threading.Interlocked.Increment(ref loadsInFlight);
         System.Threading.Interlocked.Exchange(
             ref nextContentLoadTicks,
             System.Diagnostics.Stopwatch.GetTimestamp()
-            + (long)(System.Diagnostics.Stopwatch.Frequency * (ContentLoadPaceMs / 1000.0)));
+            + (long)(System.Diagnostics.Stopwatch.Frequency * (ActiveContentLoadPaceMs() / 1000.0)));
 
         if (IsPlayableMedia(path))
         {
@@ -3474,7 +3660,7 @@ public sealed class Plugin : IDalamudPlugin
                 System.Threading.Interlocked.Exchange(
                     ref nextContentLoadTicks,
                     System.Diagnostics.Stopwatch.GetTimestamp()
-                    + (long)(System.Diagnostics.Stopwatch.Frequency * (ContentLoadPaceMs / 1000.0)));
+                    + (long)(System.Diagnostics.Stopwatch.Frequency * (ActiveContentLoadPaceMs() / 1000.0)));
             }
         });
 
@@ -5459,21 +5645,34 @@ public sealed class Plugin : IDalamudPlugin
             return (nint)(noSourcePlates[best]?.Handle.Handle ?? 0);
         }
 
-        IDalamudTextureWrap? plate = null;
-        try
-        {
-            var px = IdleSplash.Render(aspect, out var w, out var h);
-            plate = Textures.CreateFromRaw(
-                RawImageSpecification.Bgra32(w, h), px, $"DesCast no-source plate {w}x{h}");
-        }
-        catch (Exception ex)
-        {
+        if (noSourcePlatesPending.Contains(key))
+            return IdleHandle(waiting: true);
 
-            Log.Error($"Could not build the no-source plate: {ex.Message}");
-        }
+        if (System.Threading.Interlocked.CompareExchange(ref plateBuildInFlight, 1, 0) != 0)
+            return IdleHandle(waiting: true);
 
-        noSourcePlates[key] = plate;
-        return (nint)(plate?.Handle.Handle ?? 0);
+        noSourcePlatesPending.Add(key);
+        _ = System.Threading.Tasks.Task.Run(() =>
+        {
+            IDalamudTextureWrap? plate = null;
+            try
+            {
+                var px = IdleSplash.Render(aspect, out var w, out var h);
+                plate = Textures.CreateFromRaw(
+                    RawImageSpecification.Bgra32(w, h), px, $"DesCast no-source plate {w}x{h}");
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"Could not build the no-source plate: {ex.Message}");
+            }
+            finally
+            {
+                noSourcePlateReady.Enqueue((key, plate));
+                System.Threading.Interlocked.Exchange(ref plateBuildInFlight, 0);
+            }
+        });
+
+        return IdleHandle(waiting: true);
     }
 
     private readonly Dictionary<(int Aspect, string Label), IDalamudTextureWrap?> loadingPlates = new();
@@ -5551,20 +5750,34 @@ public sealed class Plugin : IDalamudPlugin
                 old?.Dispose();
         }
 
-        IDalamudTextureWrap? plate = null;
-        try
-        {
-            var px = IdleSplash.RenderLoadingPlate(aspect, normLabel, out var w, out var h);
-            plate = Textures.CreateFromRaw(
-                RawImageSpecification.Bgra32(w, h), px, $"DesCast loading plate {normLabel} {w}x{h}");
-        }
-        catch (Exception ex)
-        {
-            Log.Error($"Could not build the loading plate '{normLabel}': {ex.Message}");
-        }
+        if (loadingPlatesPending.Contains(key))
+            return 0;
 
-        loadingPlates[key] = plate;
-        return (nint)(plate?.Handle.Handle ?? 0);
+        if (System.Threading.Interlocked.CompareExchange(ref plateBuildInFlight, 1, 0) != 0)
+            return 0;
+
+        loadingPlatesPending.Add(key);
+        _ = System.Threading.Tasks.Task.Run(() =>
+        {
+            IDalamudTextureWrap? plate = null;
+            try
+            {
+                var px = IdleSplash.RenderLoadingPlate(aspect, normLabel, out var w, out var h);
+                plate = Textures.CreateFromRaw(
+                    RawImageSpecification.Bgra32(w, h), px, $"DesCast loading plate {normLabel} {w}x{h}");
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"Could not build the loading plate '{normLabel}': {ex.Message}");
+            }
+            finally
+            {
+                loadingPlateReady.Enqueue((key, plate));
+                System.Threading.Interlocked.Exchange(ref plateBuildInFlight, 0);
+            }
+        });
+
+        return 0;
     }
 
     private sealed class TextPlateEntry
@@ -5582,10 +5795,28 @@ public sealed class Plugin : IDalamudPlugin
 
     private const int MaxTextPlateBytes = 24 * 1024 * 1024;
 
-    private const int MaxTextPlatesPerFrame = 1;
-
-    private int textPlatesBuiltThisFrame;
-    private int textPlateFrame = -1;
+    private void DrainReadyPlates()
+    {
+        if (noSourcePlateReady.TryDequeue(out var ns))
+        {
+            noSourcePlatesPending.Remove(ns.Key);
+            if (noSourcePlates.TryGetValue(ns.Key, out var oldNs)) oldNs?.Dispose();
+            noSourcePlates[ns.Key] = ns.Wrap;
+        }
+        if (loadingPlateReady.TryDequeue(out var lp))
+        {
+            loadingPlatesPending.Remove(lp.Key);
+            if (loadingPlates.TryGetValue(lp.Key, out var oldLp)) oldLp?.Dispose();
+            loadingPlates[lp.Key] = lp.Wrap;
+        }
+        if (textPlateReady.TryDequeue(out var tp))
+        {
+            textPlatesPending.Remove(tp.Key);
+            if (textPlates.TryGetValue(tp.Key, out var replaced)) replaced.Wrap?.Dispose();
+            textPlates[tp.Key] = tp.Entry;
+            TrimTextPlates();
+        }
+    }
 
     private nint TextHandle(string source, float panelAspect, out bool isWaiting)
     {
@@ -5609,39 +5840,42 @@ public sealed class Plugin : IDalamudPlugin
 
         if (string.IsNullOrWhiteSpace(notice)) return NoSourceHandle(panelAspect);
 
-        var frame = ImGui.GetFrameCount();
-        if (frame != textPlateFrame) { textPlateFrame = frame; textPlatesBuiltThisFrame = 0; }
-
-        if (textPlatesBuiltThisFrame >= MaxTextPlatesPerFrame)
+        if (textPlatesPending.Contains(key)
+            || System.Threading.Interlocked.CompareExchange(ref plateBuildInFlight, 1, 0) != 0)
         {
             isWaiting = true;
             return IdleHandle(waiting: true);
         }
-        textPlatesBuiltThisFrame++;
 
-        var entry = new TextPlateEntry { BoardVersion = Board.Version };
-        try
+        var boardVer = Board.Version;
+        textPlatesPending.Add(key);
+        _ = System.Threading.Tasks.Task.Run(() =>
         {
-            var px = TextPlate.Render(notice, aspect, out var w, out var h, out var truncated);
-            if (px is null) return NoSourceHandle(panelAspect);
+            var entry = new TextPlateEntry { BoardVersion = boardVer };
+            try
+            {
+                var px = TextPlate.Render(notice, aspect, out var w, out var h, out var truncated);
+                if (px is not null)
+                {
+                    entry.Truncated = truncated;
+                    entry.Bytes = px.Length;
+                    entry.Wrap = Textures.CreateFromRaw(
+                        RawImageSpecification.Bgra32(w, h), px, $"DesCast notice {w}x{h}");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"Could not rasterise a notice: {ex.Message}");
+            }
+            finally
+            {
+                textPlateReady.Enqueue((key, entry));
+                System.Threading.Interlocked.Exchange(ref plateBuildInFlight, 0);
+            }
+        });
 
-            entry.Truncated = truncated;
-            entry.Bytes = px.Length;
-            entry.Wrap = Textures.CreateFromRaw(
-                RawImageSpecification.Bgra32(w, h), px, $"DesCast notice {w}x{h}");
-        }
-        catch (Exception ex)
-        {
-
-            Log.Error($"Could not rasterise a notice: {ex.Message}");
-        }
-
-        if (textPlates.TryGetValue(key, out var replaced)) replaced.Wrap?.Dispose();
-
-        textPlates[key] = entry;
-        TrimTextPlates();
-
-        return (nint)(entry.Wrap?.Handle.Handle ?? 0);
+        isWaiting = true;
+        return IdleHandle(waiting: true);
     }
 
     private void SweepTextPlates(DateTimeOffset now)
@@ -5828,6 +6062,12 @@ public sealed class Plugin : IDalamudPlugin
 
         foreach (var notice in textPlates.Values) notice.Wrap?.Dispose();
         textPlates.Clear();
+        while (noSourcePlateReady.TryDequeue(out var ns)) ns.Wrap?.Dispose();
+        while (loadingPlateReady.TryDequeue(out var lp)) lp.Wrap?.Dispose();
+        while (textPlateReady.TryDequeue(out var tp)) tp.Entry.Wrap?.Dispose();
+        noSourcePlatesPending.Clear();
+        loadingPlatesPending.Clear();
+        textPlatesPending.Clear();
 
         VlcVideo.Shutdown();
 
