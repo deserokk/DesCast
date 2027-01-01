@@ -79,7 +79,7 @@ public sealed class SettingsWindow : Window
     }
 
     public SettingsWindow(Plugin plugin)
-        : base("DesCast Settings##descast-settings")
+        : base("DesHome Settings##descast-settings")
     {
         this.plugin = plugin;
         RespectCloseHotkey = true;
@@ -122,7 +122,7 @@ public sealed class SettingsWindow : Window
             plugin.Config.Save();
             lock (ytAuthLock) ytAuthStatus = string.Empty;
             ytImportError = false;
-            ytImportNotice = "Imported into DesCast config folder (safe to delete the original download).";
+            ytImportNotice = "Imported into DesHome config folder (safe to delete the original download).";
         }
         catch (Exception ex)
         {
@@ -188,7 +188,7 @@ public sealed class SettingsWindow : Window
 
             using (Chrome.PushTitleFont())
             {
-                Chrome.TrackedCaps(new Vector2(pos.X + pad, y), "DESCAST", Neon.Accent, tracking: 0.08f);
+                Chrome.TrackedCaps(new Vector2(pos.X + pad, y), "DESHOME", Neon.Accent, tracking: 0.08f);
                 y += ImGui.GetTextLineHeight() + 2f * Chrome.Scale;
             }
 
@@ -270,7 +270,7 @@ public sealed class SettingsWindow : Window
         ImGui.Spacing();
 
         var enabled = cfg.Enabled;
-        if (ToggleRow("##enabled", "Enable DesCast", ref enabled, "Master switch for all screens and audio."))
+        if (ToggleRow("##enabled", "Enable DesHome", ref enabled, "Master switch for all screens and audio."))
         {
             cfg.Enabled = enabled;
             cfg.Save();
@@ -337,7 +337,7 @@ public sealed class SettingsWindow : Window
         if (Chrome.SliderInt("Room Device Volume##master-vol", ref masterVol, 0, 100, "%d%%"))
             VolumeControl.SetMasterPercent(masterVol);
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Global local volume multiplier for all DesCast devices in the room (your ears only).");
+            ImGui.SetTooltip("Global local volume multiplier for all DesHome devices in the room (your ears only).");
 
         var defVol = Math.Clamp(cfg.VolumePercent, 0, 100);
         ImGui.SetNextItemWidth(MathF.Min(260f * Chrome.Scale, Chrome.CardInnerWidth));
@@ -356,7 +356,7 @@ public sealed class SettingsWindow : Window
             cfg.Save();
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Controls DesCast video and music audio when FFXIV is not the active window. Follow FFXIV obeys System Configuration -> Play sounds when window is not active -> BGM.");
+            ImGui.SetTooltip("Controls DesHome video and music audio when FFXIV is not the active window. Follow FFXIV obeys System Configuration -> Play sounds when window is not active -> BGM.");
 
         Chrome.EndCard();
 
@@ -605,7 +605,7 @@ public sealed class SettingsWindow : Window
         ImGui.Spacing();
         ImGui.TextUnformatted("UI Scale");
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Scales all DesCast windows, remote, buttons, and text. World screens are unaffected. Applied on release.");
+            ImGui.SetTooltip("Scales all DesHome windows, remote, buttons, and text. World screens are unaffected. Applied on release.");
 
         var scale = pendingScale ?? Math.Clamp(cfg.UiScale, 0.70f, 2.00f);
         ImGui.SetNextItemWidth(MathF.Min(240f * Chrome.Scale, Chrome.CardInnerWidth));
@@ -1076,7 +1076,7 @@ public sealed class SettingsWindow : Window
             plugin.ForgetAllContent();
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Same as /descast refresh.");
+            ImGui.SetTooltip("Same as /deshome refresh.");
 
         if (plugin.Game.Error is { } gerr)
         {
@@ -1150,7 +1150,7 @@ public sealed class SettingsWindow : Window
             if (Chrome.NeonButton("Prepare Log", Neon.Accent))
                 LogUpload.Build(cfg, plugin.ConfigDirectory);
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Same as /descast log. Nothing is sent until you confirm.");
+                ImGui.SetTooltip("Same as /deshome log. Nothing is sent until you confirm.");
 
             ImGui.SameLine();
             if (Chrome.NeonButton("Open Folder", Neon.Accent))

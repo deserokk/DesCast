@@ -46,7 +46,7 @@ public sealed class PlacementWindow : Window
     };
 
     public PlacementWindow(Plugin plugin)
-        : base("DesCast##descast-main")
+        : base("DesHome##descast-main")
     {
         this.plugin = plugin;
         RespectCloseHotkey = true;
@@ -84,7 +84,7 @@ public sealed class PlacementWindow : Window
             : null;
 
         var min = Minimized;
-        if (Chrome.WindowHeader("DesCast", min ? null : sub, ref min, out var actionsRightX, out var bodyTopY))
+        if (Chrome.WindowHeader("DesHome", min ? null : sub, ref min, out var actionsRightX, out var bodyTopY))
             IsOpen = false;
         Minimized = min;
 
@@ -139,7 +139,7 @@ public sealed class PlacementWindow : Window
 
         if (cfg.RelayUrl.Trim().Length == 0)
         {
-            ImGui.TextWrapped("Enter your DesCast server URL to see shared rooms automatically:");
+            ImGui.TextWrapped("Enter your DesHome server URL to see shared rooms automatically:");
             ImGui.Spacing();
 
             ImGui.SetNextItemWidth(Chrome.CardInnerWidth);
@@ -276,7 +276,7 @@ public sealed class PlacementWindow : Window
         var held = rooms.Rooms;
         if (held.Count == 0)
         {
-            ImGui.TextDisabled(rooms.LoadedAt is null ? "Asking server…" : "No shared rooms yet.");
+            ImGui.TextDisabled(rooms.LoadedAt is null ? "Connecting…" : "No shared rooms yet.");
             return;
         }
 
@@ -559,7 +559,7 @@ public sealed class PlacementWindow : Window
             var add = ImGui.InputTextWithHint("##grant", isPublic ? "Add Editor ID" : "User ID",
                 ref grantBuffer, 32, ImGuiInputTextFlags.EnterReturnsTrue);
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("8-character DesCast ID (must have connected at least once).");
+                ImGui.SetTooltip("8-character DesHome ID (must have connected at least once).");
 
             ImGui.SameLine(0f, uidGap);
             if (Chrome.IconPill("##addgrant", FontAwesomeIcon.Plus, addBox, Neon.Green))
@@ -588,7 +588,7 @@ public sealed class PlacementWindow : Window
                 rooms.FetchChambers(room.Id);
             }
             if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-                ImGui.SetTooltip("List DesCast rooms registered inside child FC chambers of this estate");
+                ImGui.SetTooltip("List DesHome rooms registered inside child FC chambers of this estate");
 
             if (rooms.ChambersFor(room.Id) is { } chambers)
             {
@@ -606,7 +606,7 @@ public sealed class PlacementWindow : Window
                         ImGui.TextUnformatted($"Room {c.RoomNumber} — {chmLabel} ({Ui.Count(c.ScreenCount, "device")})");
                         if (evictConfirmId == c.Id)
                         {
-                            Ui.ErrorText($"Permanently delete Room {c.RoomNumber}'s DesCast room?");
+                            Ui.ErrorText($"Permanently delete Room {c.RoomNumber}'s DesHome room?");
                             if (Chrome.NeonButton("Confirm Evict", Neon.Red, primary: true, disabled: rooms.Busy))
                             {
                                 rooms.EvictChamber(room.Id, c.Id);

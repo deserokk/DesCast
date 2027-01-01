@@ -187,7 +187,7 @@ public sealed class RelayIdentity
             {
 
                 Finish(new Outcome(null, null, false,
-                    "That address answered, but not with an identity — is it a DesCast relay?", true));
+                    "That address answered, but not with an identity — is it a DesHome relay?", true));
                 return;
             }
 
@@ -231,7 +231,7 @@ public sealed class RelayIdentity
             if (string.IsNullOrWhiteSpace(uid))
             {
                 Finish(new Outcome(null, null, false,
-                    "That address answered, but not like a DesCast relay.", true));
+                    "That address answered, but not like a DesHome relay.", true));
                 return;
             }
 

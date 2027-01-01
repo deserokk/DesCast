@@ -1,10 +1,10 @@
 [
   {
     "Author": "deserokk",
-    "Name": "DesCast",
+    "Name": "DesHome",
     "InternalName": "DesCast",
-    "AssemblyVersion": "0.7.39.0",
-    "Description": "Flat screens placed anywhere in a house, correctly hidden by walls and people. Plays images, GIFs, notices, and synced video/audio with a floating remote, 3D gizmo, spatial audio, and automatic room sharing.",
+    "AssemblyVersion": "0.7.40.0",
+    "Description": "World-space screens, signage, frosted/rainy glass, interactive sliding and swinging doors, volumetric lighting, skybox overrides, acoustic rooms, and synced video/audio for FFXIV housing — hidden cleanly behind walls and players with automatic room sharing.",
     "ApplicableVersion": "any",
     "RepoUrl": "https://github.com/deserokk/DesCast",
     "Tags": [
@@ -15,7 +15,7 @@
       "free company"
     ],
     "DalamudApiLevel": 15,
-    "Punchline": "World-space screens, synced playback, and signage for your house",
+    "Punchline": "Screens, architectural glass, doors, lighting, and synced media for your house",
     "DownloadLinkInstall": "https://raw.githubusercontent.com/deserokk/DesCast/main/repo/DesCast/latest.zip",
     "DownloadLinkUpdate": "https://raw.githubusercontent.com/deserokk/DesCast/main/repo/DesCast/latest.zip",
     "DownloadLinkTesting": "https://raw.githubusercontent.com/deserokk/DesCast/main/repo/DesCast/latest.zip",

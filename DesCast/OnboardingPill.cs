@@ -19,25 +19,25 @@ internal static class OnboardingPill
         if (deps.Busy)
         {
             accent = Neon.Accent;
-            label = "DesCast  ·  Installing Tools…";
+            label = "DesHome  ·  Installing Tools…";
             tooltip = "Media tools are installing or updating.\nClick to view progress.";
         }
         else if (deps.HasFailed)
         {
             accent = Neon.Red;
-            label = "DesCast  ·  Setup Failed";
+            label = "DesHome  ·  Setup Failed";
             tooltip = "One or more media tools failed to install.\nClick to open Media Setup and retry.";
         }
         else if (!deps.CachedAllReady)
         {
             accent = Neon.Amber;
-            label = "DesCast  ·  Setup Required";
+            label = "DesHome  ·  Setup Required";
             tooltip = "Media tools (yt-dlp, Deno, ffmpeg, LibVLC) are not installed yet.\nClick to open Media Setup and install.";
         }
         else if (deps.UpdateAvailable)
         {
             accent = Neon.Amber;
-            label = "DesCast  ·  Update Available";
+            label = "DesHome  ·  Update Available";
             tooltip = deps.InstalledYtDlpVersion is { Length: > 0 } cur
                    && deps.LatestYtDlpVersion is { Length: > 0 } lat
                 ? $"yt-dlp update available ({cur} -> {lat}).\nClick to update media tools."

@@ -277,6 +277,8 @@ internal sealed class Dependencies : IDisposable
         return null;
     }
 
+    private volatile bool announceInChat;
+
     public Dependencies(DirectoryInfo configDirectory)
     {
         root = Path.Combine(configDirectory.FullName, "Dependencies");
@@ -312,21 +314,23 @@ internal sealed class Dependencies : IDisposable
     private static DependencyStatus Blank(DependencyKind kind)
         => new() { Kind = kind, State = DependencyState.Missing };
 
-    public IReadOnlyList<string> Begin()
+    public IReadOnlyList<string> Begin(bool announceInChat = false)
     {
         var lines = new List<string>(6);
 
         if (Busy)
         {
+            if (announceInChat) this.announceInChat = true;
 
-            foreach (var s in Snapshot) lines.Add("DesCast: " + s.Describe());
-            lines.Add($"DesCast: still working. Details in {LogPath}");
+            foreach (var s in Snapshot) lines.Add("DesHome: " + s.Describe());
+            lines.Add($"DesHome: still working. Details in {LogPath}");
             return lines;
         }
 
+        this.announceInChat = announceInChat;
         Start(RunAsync);
-        lines.Add("DesCast: checking the four external tools — yt-dlp, Deno, ffmpeg and LibVLC.");
-        lines.Add($"DesCast: results will be printed here and written to {LogPath}");
+        lines.Add("DesHome: checking the four external tools — yt-dlp, Deno, ffmpeg and LibVLC.");
+        lines.Add($"DesHome: results will be printed here and written to {LogPath}");
         return lines;
     }
 
@@ -494,9 +498,9 @@ internal sealed class Dependencies : IDisposable
         if (BelowFloor(version))
         {
             Fail(DependencyKind.YtDlp,
-                $"DesCast's own yt-dlp is {version ?? "unreadable"} and could not update itself "
+                $"DesHome's own yt-dlp is {version ?? "unreadable"} and could not update itself "
                 + $"to {YtDlpVersionFloor} or newer. YouTube will list videos and then refuse to "
-                + "play them. Check your connection and type /descast deps again.");
+                + "play them. Check your connection and type /deshome deps again.");
             return;
         }
 
@@ -515,7 +519,7 @@ internal sealed class Dependencies : IDisposable
     {
         var token = cts.Token;
         var log = new StringBuilder();
-        log.Append("DesCast dependency report  ")
+        log.Append("DesHome dependency report  ")
            .Append(DateTimeOffset.Now.ToString("yyyy-MM-dd HH:mm:ss zzz"))
            .Append(Environment.NewLine)
            .Append("Install root: ").Append(root).Append(Environment.NewLine)
@@ -549,7 +553,7 @@ internal sealed class Dependencies : IDisposable
 
         probeCompleted = true;
         WriteReport();
-        await AnnounceAsync().ConfigureAwait(false);
+        if (announceInChat) await AnnounceAsync().ConfigureAwait(false);
     }
 
     private async Task EnsureYtDlpAsync(CancellationToken token)
@@ -607,7 +611,7 @@ internal sealed class Dependencies : IDisposable
                 Append($"yt-dlp.exe checksum mismatch. expected {expected} got {actual}");
                 Fail(DependencyKind.YtDlp,
                     "the downloaded yt-dlp did not match the checksum GitHub published for it. "
-                    + "That is almost always an interrupted download — type /descast deps to "
+                    + "That is almost always an interrupted download — type /deshome deps to "
                     + "try again.");
                 return;
             }
@@ -620,7 +624,7 @@ internal sealed class Dependencies : IDisposable
             {
                 Fail(DependencyKind.YtDlp,
                     $"the yt-dlp GitHub served is {version ?? "unreadable"}, older than the "
-                    + $"{YtDlpVersionFloor} DesCast needs. Nothing here can fix that — please "
+                    + $"{YtDlpVersionFloor} DesHome needs. Nothing here can fix that — please "
                     + "report it.");
                 return;
             }
@@ -673,7 +677,7 @@ internal sealed class Dependencies : IDisposable
                 Append($"deno zip checksum mismatch. expected {expected ?? "(none published)"} got {actual}");
                 Fail(DependencyKind.JsRuntime,
                     "the Deno download did not match its published checksum and was discarded. "
-                    + "Type /descast deps to try again.");
+                    + "Type /deshome deps to try again.");
                 return;
             }
 
@@ -719,7 +723,7 @@ internal sealed class Dependencies : IDisposable
                 Append($"ffmpeg zip checksum mismatch. expected {expected ?? "(not listed)"} got {actual}");
                 Fail(DependencyKind.FFmpeg,
                     "the ffmpeg download did not match the checksum its publisher listed, so it "
-                    + "was discarded. A 200 MB download is easy to interrupt — type /descast "
+                    + "was discarded. A 200 MB download is easy to interrupt — type /deshome "
                     + "deps to try again.");
                 return;
             }
@@ -765,7 +769,7 @@ internal sealed class Dependencies : IDisposable
                 Append($"LibVLC zip checksum mismatch. expected {LibVlcZipSha256} got {actual}");
                 Fail(DependencyKind.LibVlc,
                     "the LibVLC download did not match its published checksum, so it was "
-                    + "discarded. A 76 MB download is easy to interrupt — type /descast deps "
+                    + "discarded. A 76 MB download is easy to interrupt — type /deshome deps "
                     + "to try again.");
                 return;
             }
@@ -827,7 +831,7 @@ internal sealed class Dependencies : IDisposable
             if (new FileInfo(libVlcDll).Length < 100_000)
             {
                 Fail(kind, "the LibVLC that was unpacked was far too small to be real, so it "
-                           + "was discarded. Type /descast deps to try again.");
+                           + "was discarded. Type /deshome deps to try again.");
                 return false;
             }
 
@@ -1105,7 +1109,7 @@ internal sealed class Dependencies : IDisposable
             if (found is null)
             {
                 Fail(kind, $"{entryName} was not inside the archive that was downloaded, so "
-                           + "nothing was installed. Type /descast deps to try again.");
+                           + "nothing was installed. Type /deshome deps to try again.");
                 return false;
             }
 
@@ -1113,7 +1117,7 @@ internal sealed class Dependencies : IDisposable
             {
 
                 Fail(kind, $"the {entryName} inside the download was far too small to be real, "
-                           + "so it was discarded. Type /descast deps to try again.");
+                           + "so it was discarded. Type /deshome deps to try again.");
                 return false;
             }
 
@@ -1141,7 +1145,7 @@ internal sealed class Dependencies : IDisposable
             {
                 TryDelete(temp);
                 Fail(kind, "the download finished but was too small to be the real file, so it "
-                           + "was discarded. Type /descast deps to try again.");
+                           + "was discarded. Type /deshome deps to try again.");
                 return false;
             }
 
@@ -1164,7 +1168,7 @@ internal sealed class Dependencies : IDisposable
             Fail(kind,
                 $"{Path.GetFileName(destination)} could not be written because another program "
                 + "is holding it — usually a second FFXIV client, or one that crashed. Close it "
-                + "and type /descast deps again.");
+                + "and type /deshome deps again.");
             return false;
         }
     }
@@ -1268,22 +1272,22 @@ internal sealed class Dependencies : IDisposable
     {
         HttpRequestException =>
             $"{what} could not be downloaded — the download server was unreachable. Check your internet "
-            + "connection and type /descast deps again.",
+            + "connection and type /deshome deps again.",
 
         TaskCanceledException or TimeoutException =>
-            $"the {what} download took too long and was stopped. Type /descast deps to try again.",
+            $"the {what} download took too long and was stopped. Type /deshome deps to try again.",
 
         UnauthorizedAccessException =>
-            $"Windows refused to write {what} into the DesCast folder. Antivirus is the usual "
-            + "reason; allow the folder and type /descast deps again.",
+            $"Windows refused to write {what} into the DesHome folder. Antivirus is the usual "
+            + "reason; allow the folder and type /deshome deps again.",
 
         IOException io when io.Message.Contains("disk", StringComparison.OrdinalIgnoreCase)
                             || io.Message.Contains("space", StringComparison.OrdinalIgnoreCase) =>
             $"there was not enough disk space for {what}. Free about 500 MB and type "
-            + "/descast deps again.",
+            + "/deshome deps again.",
 
         InvalidDataException =>
-            $"the {what} download was not a valid archive and was discarded. Type /descast deps "
+            $"the {what} download was not a valid archive and was discarded. Type /deshome deps "
             + "to try again.",
 
         _ => $"{what} could not be installed. The log file has the details.",
@@ -1331,16 +1335,16 @@ internal sealed class Dependencies : IDisposable
 
         if (bad == 0)
         {
-            lines.Add("DesCast: all four external components are ready. "
+            lines.Add("DesHome: all four external components are ready. "
                       + string.Join(", ", Describe(Snapshot)));
         }
         else
         {
             foreach (var s in Snapshot)
-                if (s.State != DependencyState.Ready) lines.Add("DesCast: " + s.Describe());
+                if (s.State != DependencyState.Ready) lines.Add("DesHome: " + s.Describe());
         }
 
-        lines.Add($"DesCast: full report in {LogPath}");
+        lines.Add($"DesHome: full report in {LogPath}");
 
         try
         {

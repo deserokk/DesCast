@@ -1590,7 +1590,7 @@ public sealed class CastSync
 
     public IEnumerable<string> Describe()
     {
-        yield return $"DesCast cast: {State}, barrier id {Cid} (ephemeral, not your relay uid)";
+        yield return $"DesHome cast: {State}, barrier id {Cid} (ephemeral, not your relay uid)";
 
         if (state is not { } s)
         {

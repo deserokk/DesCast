@@ -638,7 +638,7 @@ public sealed class BuildWindow : Window
 
             if (cfg.IsPaused(editableRoom.Id))
             {
-                ImGui.TextColored(Neon.Dim, "Room is paused in DesCast — devices hidden locally.");
+                ImGui.TextColored(Neon.Dim, "Room is paused in DesHome — devices hidden locally.");
                 ImGui.Spacing();
             }
 

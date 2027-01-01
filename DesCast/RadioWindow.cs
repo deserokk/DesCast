@@ -45,7 +45,7 @@ public sealed class RadioWindow : Window
     private CastSync ActiveCast => plugin.CastFor(activeChannel);
 
     public RadioWindow(Plugin plugin)
-        : base("DesCast radio##descast-radio")
+        : base("DesHome radio##descast-radio")
     {
         this.plugin = plugin;
         Flags = ImGuiWindowFlags.NoTitleBar

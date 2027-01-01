@@ -135,7 +135,7 @@ public sealed class RemoteWindow : Window
     }
 
     public RemoteWindow(Plugin plugin)
-        : base("DesCast remote##descast-remote")
+        : base("DesHome remote##descast-remote")
     {
         this.plugin = plugin;
 

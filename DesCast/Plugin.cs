@@ -60,7 +60,8 @@ public sealed class Plugin : IDalamudPlugin
         return locationLabel;
     }
 
-    private const string CommandName = "/descast";
+    private const string CommandName = "/deshome";
+    private const string LegacyCommandName = "/descast";
 
     internal Configuration Config { get; }
 
@@ -411,14 +412,15 @@ public sealed class Plugin : IDalamudPlugin
 
         Commands.AddHandler(CommandName, new CommandInfo(OnCommand)
         {
-            HelpMessage = "Open the DesCast placement editor. /descast play <link> puts a video "
-                          + "on the selected screen, /descast music <link> plays sound with no "
-                          + "picture, /descast cast <link> plays it for everybody in the room, "
-                          + "/descast volume up|down|<0-100> sets how loud it is for "
-                          + "you, /descast on|off|power switches a screen on and off, "
-                          + "/descast remote opens the remote — pause, seek and volume — and "
-                          + "/descast refresh checks for new pictures now.",
+            HelpMessage = "Open the DesHome placement editor. /deshome play <link> puts a video "
+                          + "on the selected screen, /deshome music <link> plays sound with no "
+                          + "picture, /deshome cast <link> plays it for everybody in the room, "
+                          + "/deshome volume up|down|<0-100> sets how loud it is for "
+                          + "you, /deshome on|off|power switches a screen on and off, "
+                          + "/deshome remote opens the remote — pause, seek and volume — and "
+                          + "/deshome refresh checks for new pictures now.",
         });
+        Commands.AddHandler(LegacyCommandName, new CommandInfo(OnCommand) { ShowInHelp = false });
 
         PluginInterface.UiBuilder.Draw += OnDraw;
 
@@ -460,7 +462,7 @@ public sealed class Plugin : IDalamudPlugin
             var aimed = AimedVolume();
             if (aimed is null)
             {
-                Chat.Print("DesCast: look at a screen first — the volume follows whichever "
+                Chat.Print("DesHome: look at a screen first — the volume follows whichever "
                            + "television you are facing, because a venue has several.");
                 return;
             }
@@ -473,8 +475,8 @@ public sealed class Plugin : IDalamudPlugin
 
                 VolumeControl.Reveal(at);
             else
-                Chat.Print("DesCast: /descast volume up, /descast volume down, or "
-                           + "/descast volume 60.");
+                Chat.Print("DesHome: /deshome volume up, /deshome volume down, or "
+                           + "/deshome volume 60.");
             return;
         }
 
@@ -506,16 +508,16 @@ public sealed class Plugin : IDalamudPlugin
 
             ForgetAllContent();
 
-            Chat.Print("DesCast: checking for new pictures.");
+            Chat.Print("DesHome: checking for new pictures.");
             return;
         }
 
         if (args.Trim().Equals("probe", StringComparison.OrdinalIgnoreCase))
         {
             Chat.Print(Probe.Arm()
-                ? "DesCast: video probe armed. The next frame will stall for about half a "
+                ? "DesHome: video probe armed. The next frame will stall for about half a "
                   + "second while it measures — that is the measurement, not a fault."
-                : "DesCast: the video probe is already running.");
+                : "DesHome: the video probe is already running.");
             return;
         }
 
@@ -523,12 +525,12 @@ public sealed class Plugin : IDalamudPlugin
         {
             if (FrameCost.Armed)
             {
-                Chat.Print($"DesCast: already measuring, {FrameCost.Remaining:0} seconds left.");
+                Chat.Print($"DesHome: already measuring, {FrameCost.Remaining:0} seconds left.");
                 return;
             }
 
             FrameCost.Arm(FrameCost.DefaultWindowSeconds);
-            Chat.Print($"DesCast: measuring frame cost for {FrameCost.DefaultWindowSeconds} "
+            Chat.Print($"DesHome: measuring frame cost for {FrameCost.DefaultWindowSeconds} "
                        + "seconds, then writing cost.log. Go and stand wherever you want the "
                        + "answer for.");
             return;
@@ -536,7 +538,7 @@ public sealed class Plugin : IDalamudPlugin
 
         if (args.Trim().Equals("deps", StringComparison.OrdinalIgnoreCase))
         {
-            foreach (var line in Deps.Begin()) Chat.Print(line);
+            foreach (var line in Deps.Begin(announceInChat: true)) Chat.Print(line);
             return;
         }
 
@@ -544,7 +546,7 @@ public sealed class Plugin : IDalamudPlugin
         {
             var size = LogUpload.Build(Config, PluginInterface.ConfigDirectory.FullName);
             ShowTroubleshooting();
-            Chat.Print($"DesCast: {size / 1024} KB of log is ready. Nothing has been sent — "
+            Chat.Print($"DesHome: {size / 1024} KB of log is ready. Nothing has been sent — "
                        + "read it in the window that just opened, then press \"Send it\".");
             return;
         }
@@ -558,12 +560,12 @@ public sealed class Plugin : IDalamudPlugin
         if (args.Trim().Equals("uipass", StringComparison.OrdinalIgnoreCase))
         {
             var path = System.IO.Path.Combine(PluginInterface.ConfigDirectory.FullName, "uipass.log");
-            if (preUi.ArmProbe(path, msg => Chat.Print("DesCast: " + msg)))
-                Chat.Print("DesCast: UI pass boundary probe armed — capturing one frame to uipass.log.");
+            if (preUi.ArmProbe(path, msg => Chat.Print("DesHome: " + msg)))
+                Chat.Print("DesHome: UI pass boundary probe armed — capturing one frame to uipass.log.");
             else if (preUi.Error is { } err)
-                Chat.Print($"DesCast: UI pass probe unavailable ({err}).");
+                Chat.Print($"DesHome: UI pass probe unavailable ({err}).");
             else
-                Chat.Print("DesCast: UI pass probe is already running.");
+                Chat.Print("DesHome: UI pass probe is already running.");
             return;
         }
 
@@ -573,7 +575,7 @@ public sealed class Plugin : IDalamudPlugin
             var reset = args.Trim().EndsWith("reset", StringComparison.OrdinalIgnoreCase);
             var stats = preUi.FormatStats(reset) + $" | sceneColor={Game.SceneColorStatus}";
             Log.Information("[pre-ui] " + stats);
-            Chat.Print("DesCast: " + stats);
+            Chat.Print("DesHome: " + stats);
             return;
         }
 
@@ -610,11 +612,11 @@ public sealed class Plugin : IDalamudPlugin
             {
                 if (!PluginInterface.ConfigDirectory.Exists) PluginInterface.ConfigDirectory.Create();
                 System.IO.File.AppendAllText(probePath, LogScrub.Clean(text) + Environment.NewLine);
-                Chat.Print($"DesCast: lightprobe logged to {probePath} ({tag}, {Lights.ActiveCount} lights)");
+                Chat.Print($"DesHome: lightprobe logged to {probePath} ({tag}, {Lights.ActiveCount} lights)");
             }
             catch (Exception ex)
             {
-                Chat.Print($"DesCast: lightprobe logged to dalamud.log ({tag}); file write failed: {ex.Message}");
+                Chat.Print($"DesHome: lightprobe logged to dalamud.log ({tag}); file write failed: {ex.Message}");
             }
             return;
         }
@@ -630,26 +632,26 @@ public sealed class Plugin : IDalamudPlugin
             switch (bpSub)
             {
                 case "on":
-                    Chat.Print($"DesCast: bellprobe {propSwap.SetProbe(logging: true, swap: false, bpPath)} | log: {bpPath}");
+                    Chat.Print($"DesHome: bellprobe {propSwap.SetProbe(logging: true, swap: false, bpPath)} | log: {bpPath}");
                     break;
                 case "swap":
-                    Chat.Print($"DesCast: bellprobe {propSwap.SetProbe(logging: true, swap: true, bpPath)} | log: {bpPath}");
+                    Chat.Print($"DesHome: bellprobe {propSwap.SetProbe(logging: true, swap: true, bpPath)} | log: {bpPath}");
                     break;
                 case "snd":
-                    Chat.Print($"DesCast: bellprobe {propSwap.SetSoundProbe(true, bpPath)} | log: {bpPath}");
+                    Chat.Print($"DesHome: bellprobe {propSwap.SetSoundProbe(true, bpPath)} | log: {bpPath}");
                     break;
                 case "redraw":
-                    Chat.Print($"DesCast: bellprobe redraw ({propSwap.TriggerBellRedraw(bpPath)}) | log: {bpPath}");
+                    Chat.Print($"DesHome: bellprobe redraw ({propSwap.TriggerBellRedraw(bpPath)}) | log: {bpPath}");
                     break;
                 case "off":
-                    Chat.Print($"DesCast: bellprobe {propSwap.SetProbe(logging: false, swap: false, bpPath)} | log: {bpPath}");
+                    Chat.Print($"DesHome: bellprobe {propSwap.SetProbe(logging: false, swap: false, bpPath)} | log: {bpPath}");
                     break;
                 case "":
                 case "status":
-                    Chat.Print($"DesCast: bellprobe {propSwap.GetStatus()} | usage: on|swap|snd|redraw|off | log: {bpPath}");
+                    Chat.Print($"DesHome: bellprobe {propSwap.GetStatus()} | usage: on|swap|snd|redraw|off | log: {bpPath}");
                     break;
                 default:
-                    Chat.Print("DesCast: bellprobe usage: /descast bellprobe [on|swap|snd|redraw|off|status]");
+                    Chat.Print("DesHome: bellprobe usage: /deshome bellprobe [on|swap|snd|redraw|off|status]");
                     break;
             }
             return;
@@ -679,7 +681,7 @@ public sealed class Plugin : IDalamudPlugin
                 }
                 catch { }
                 Log.Information("[collprobe] " + clearMsg);
-                Chat.Print("DesCast: collprobe cleared.");
+                Chat.Print("DesHome: collprobe cleared.");
                 return;
             }
 
@@ -688,7 +690,7 @@ public sealed class Plugin : IDalamudPlugin
                 var lp = Objects.LocalPlayer;
                 if (lp is null)
                 {
-                    Chat.Print("DesCast: collprobe test requires a loaded character.");
+                    Chat.Print("DesHome: collprobe test requires a loaded character.");
                     return;
                 }
 
@@ -712,7 +714,7 @@ public sealed class Plugin : IDalamudPlugin
                 }
                 catch { }
                 Log.Information("[collprobe] " + msg);
-                Chat.Print("DesCast: collprobe " + msg);
+                Chat.Print("DesHome: collprobe " + msg);
                 return;
             }
 
@@ -735,11 +737,11 @@ public sealed class Plugin : IDalamudPlugin
             {
                 if (!PluginInterface.ConfigDirectory.Exists) PluginInterface.ConfigDirectory.Create();
                 System.IO.File.AppendAllText(cpPath, LogScrub.Clean(dumpText) + Environment.NewLine);
-                Chat.Print($"DesCast: collprobe dump saved to {cpPath}");
+                Chat.Print($"DesHome: collprobe dump saved to {cpPath}");
             }
             catch (Exception ex)
             {
-                Chat.Print($"DesCast: collprobe logged to dalamud.log; file write failed: {ex.Message}");
+                Chat.Print($"DesHome: collprobe logged to dalamud.log; file write failed: {ex.Message}");
             }
             return;
         }
@@ -763,7 +765,7 @@ public sealed class Plugin : IDalamudPlugin
                     if (parts.Length < 2
                         || !float.TryParse(parts[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var hour))
                     {
-                        Chat.Print("DesCast: skyprobe usage: /descast skyprobe time <0..24>");
+                        Chat.Print("DesHome: skyprobe usage: /deshome skyprobe time <0..24>");
                         return;
                     }
                     var msg = SkyProbe.SetTimeHours(hour);
@@ -774,7 +776,7 @@ public sealed class Plugin : IDalamudPlugin
                     }
                     catch { }
                     Log.Information("[skyprobe] " + msg);
-                    Chat.Print("DesCast: skyprobe " + msg);
+                    Chat.Print("DesHome: skyprobe " + msg);
                     return;
                 }
                 default:
@@ -785,11 +787,11 @@ public sealed class Plugin : IDalamudPlugin
                     {
                         if (!PluginInterface.ConfigDirectory.Exists) PluginInterface.ConfigDirectory.Create();
                         System.IO.File.AppendAllText(spPath, LogScrub.Clean(dumpText) + Environment.NewLine);
-                        Chat.Print($"DesCast: skyprobe {summary} | saved to {spPath}");
+                        Chat.Print($"DesHome: skyprobe {summary} | saved to {spPath}");
                     }
                     catch (Exception ex)
                     {
-                        Chat.Print($"DesCast: skyprobe {summary} | file write failed: {ex.Message}");
+                        Chat.Print($"DesHome: skyprobe {summary} | file write failed: {ex.Message}");
                     }
                     return;
                 }
@@ -806,11 +808,11 @@ public sealed class Plugin : IDalamudPlugin
                 if (!PluginInterface.ConfigDirectory.Exists) PluginInterface.ConfigDirectory.Create();
 
                 System.IO.File.AppendAllText(path, LogScrub.Clean(text) + Environment.NewLine);
-                Chat.Print($"DesCast: interface dumped to {path}");
+                Chat.Print($"DesHome: interface dumped to {path}");
             }
             catch (Exception ex)
             {
-                Chat.Print($"DesCast: could not write the dump: {ex.Message}");
+                Chat.Print($"DesHome: could not write the dump: {ex.Message}");
             }
             return;
         }
@@ -3981,29 +3983,29 @@ public sealed class Plugin : IDalamudPlugin
                 content.TryGetValue(NormalisePath(src), out var e);
 
                 if (e?.Video is { Error: null } v && v.Running)
-                    Chat.Print($"DesCast: {s.Name} — {v.Describe()}");
+                    Chat.Print($"DesHome: {s.Name} — {v.Describe()}");
                 else if (e?.VideoState is { Length: > 0 } state)
-                    Chat.Print($"DesCast: {s.Name} — {state}");
+                    Chat.Print($"DesHome: {s.Name} — {state}");
                 else if (e?.Video is { } dead)
-                    Chat.Print($"DesCast: {s.Name} — {dead.Describe()}");
+                    Chat.Print($"DesHome: {s.Name} — {dead.Describe()}");
                 else if (e?.Error is { } err)
-                    Chat.Print($"DesCast: {s.Name} — {err}");
+                    Chat.Print($"DesHome: {s.Name} — {err}");
                 else
-                    Chat.Print($"DesCast: {s.Name} — starting.");
+                    Chat.Print($"DesHome: {s.Name} — starting.");
             }
 
-            if (!any) Chat.Print("DesCast: no screen in this room is playing anything. "
-                                 + "Use /descast play <link> for a video, or /descast music "
+            if (!any) Chat.Print("DesHome: no screen in this room is playing anything. "
+                                 + "Use /deshome play <link> for a video, or /deshome music "
                                  + "<link> for sound with no picture.");
 
-            Chat.Print("DesCast: full detail in "
+            Chat.Print("DesHome: full detail in "
                        + System.IO.Path.Combine(PluginInterface.ConfigDirectory.FullName, "video.log"));
             return;
         }
 
         if (!IsWebUrl(url))
         {
-            Chat.Print("DesCast: that does not look like a link. Paste a YouTube address.");
+            Chat.Print("DesHome: that does not look like a link. Paste a YouTube address.");
             return;
         }
 
@@ -4024,10 +4026,10 @@ public sealed class Plugin : IDalamudPlugin
         Config.Save();
 
         Chat.Print(music
-            ? $"DesCast: {target.Name} is now a music source — it will not draw anything, and "
+            ? $"DesHome: {target.Name} is now a music source — it will not draw anything, and "
               + "the sound starts once the track is fetched. Walk around it to hear the "
               + "distance and the walls."
-            : $"DesCast: {target.Name} is now playing that link. "
+            : $"DesHome: {target.Name} is now playing that link. "
               + "The screen stays dark, with a faint pulse, until the first frame arrives.");
     }
 
@@ -4045,13 +4047,13 @@ public sealed class Plugin : IDalamudPlugin
         if (here.Count == 0)
         {
             if (!quiet)
-                Chat.Print("DesCast: there are no screens of yours in this room. "
-                           + "Place one first with /descast build.");
+                Chat.Print("DesHome: there are no screens of yours in this room. "
+                           + "Place one first with /deshome build.");
             return null;
         }
 
         if (!quiet)
-            Chat.Print($"DesCast: {here.Count} screens here — open /descast build and click "
+            Chat.Print($"DesHome: {here.Count} screens here — open /deshome build and click "
                        + "the one you mean, then run this again.");
         return null;
     }
@@ -4098,13 +4100,13 @@ public sealed class Plugin : IDalamudPlugin
 
         if (!SetPower(screen, wanted))
         {
-            Chat.Print($"DesCast: {screen.Name} is already {(wanted ? "on" : "off")}.");
+            Chat.Print($"DesHome: {screen.Name} is already {(wanted ? "on" : "off")}.");
             return;
         }
 
         Chat.Print(wanted
-            ? $"DesCast: {screen.Name} is on."
-            : $"DesCast: {screen.Name} is off — dark and silent, and it stays off through a "
+            ? $"DesHome: {screen.Name} is on."
+            : $"DesHome: {screen.Name} is off — dark and silent, and it stays off through a "
               + "reload or a trip out of the house, the way a television does.");
     }
 
@@ -4113,9 +4115,9 @@ public sealed class Plugin : IDalamudPlugin
         if (args.Length == 0)
         {
             foreach (var line in Cast.Describe()) Chat.Print(line);
-            Chat.Print("DesCast: /descast cast <link> | cast music <link> | cast pause | "
+            Chat.Print("DesHome: /deshome cast <link> | cast music <link> | cast pause | "
                        + "cast resume | cast seek <m:ss> | cast stop");
-            Chat.Print("DesCast: /descast cast queue <link> | cast queue music <link> | "
+            Chat.Print("DesHome: /deshome cast queue <link> | cast queue music <link> | "
                        + "cast queue | cast queue clear | cast play | cast next");
             return;
         }
@@ -4140,7 +4142,7 @@ public sealed class Plugin : IDalamudPlugin
             case "seek":
                 if (!TryParseTime(rest, out var ms))
                 {
-                    Chat.Print("DesCast: give a time, like 1:23 or 83.");
+                    Chat.Print("DesHome: give a time, like 1:23 or 83.");
                     return;
                 }
 
@@ -4162,7 +4164,7 @@ public sealed class Plugin : IDalamudPlugin
 
         if (!IsWebUrl(url))
         {
-            Chat.Print("DesCast: that does not look like a link. Paste a YouTube address.");
+            Chat.Print("DesHome: that does not look like a link. Paste a YouTube address.");
             return;
         }
 
@@ -4170,7 +4172,7 @@ public sealed class Plugin : IDalamudPlugin
 
         QueueFromLink((music ? MusicPrefix : VideoPrefix) + url, target.Name, house, start: true);
 
-        Chat.Print($"DesCast: reading that link, then asking the room to get ready on "
+        Chat.Print($"DesHome: reading that link, then asking the room to get ready on "
                    + $"\"{target.Name}\". Nobody starts until everybody has fetched it, or "
                    + "until the 20-second cap gives up on whoever has not — they catch up on "
                    + "their own.");
@@ -4186,7 +4188,7 @@ public sealed class Plugin : IDalamudPlugin
         var location = Game.GetLocation();
         if (location is null)
         {
-            Chat.Print("DesCast: you are not in a house, so there is no room to cast to.");
+            Chat.Print("DesHome: you are not in a house, so there is no room to cast to.");
             return false;
         }
 
@@ -4205,13 +4207,13 @@ public sealed class Plugin : IDalamudPlugin
             }
             else if (mine == 0)
             {
-                Chat.Print("DesCast: there are no screens of yours in this room. "
-                           + "Place one first with /descast build.");
+                Chat.Print("DesHome: there are no screens of yours in this room. "
+                           + "Place one first with /deshome build.");
                 return false;
             }
             else
             {
-                Chat.Print($"DesCast: {mine} screens here — open /descast build and click "
+                Chat.Print($"DesHome: {mine} screens here — open /deshome build and click "
                            + "the one you mean, then run this again.");
                 return false;
             }
@@ -4219,8 +4221,8 @@ public sealed class Plugin : IDalamudPlugin
 
         if (RelayRoomForHere.Length == 0)
         {
-            Chat.Print("DesCast: nobody can join this room yet. Share it first — "
-                       + "/descast build lets you publish this room.");
+            Chat.Print("DesHome: nobody can join this room yet. Share it first — "
+                       + "/deshome build lets you publish this room.");
             return false;
         }
 
@@ -4229,7 +4231,7 @@ public sealed class Plugin : IDalamudPlugin
     }
 
     private void Report(string error, string ok)
-        => Chat.Print("DesCast: " + (error.Length > 0 ? error : ok));
+        => Chat.Print("DesHome: " + (error.Length > 0 ? error : ok));
 
     private void QueueCommand(string verb, string rest)
     {
@@ -4239,7 +4241,7 @@ public sealed class Plugin : IDalamudPlugin
         if (!play && rest.Equals("clear", StringComparison.OrdinalIgnoreCase))
         {
             queue.Clear();
-            Chat.Print("DesCast: the list is empty.");
+            Chat.Print("DesHome: the list is empty.");
             return;
         }
 
@@ -4247,16 +4249,16 @@ public sealed class Plugin : IDalamudPlugin
         {
             if (queue.Items.Count == 0)
             {
-                Chat.Print("DesCast: nothing is queued.");
+                Chat.Print("DesHome: nothing is queued.");
                 return;
             }
 
             var at = Cast.Current is { } cur ? queue.IndexOf(cur.Source) : -1;
             foreach (var item in queue.Items)
-                Chat.Print("DesCast: " + item.Label
+                Chat.Print("DesHome: " + item.Label
                            + (queue.IndexOf(item.Source) == at ? "  (on now)" : string.Empty));
 
-            if (queue.Bucket) Chat.Print("DesCast: anybody in the room may add to this.");
+            if (queue.Bucket) Chat.Print("DesHome: anybody in the room may add to this.");
             return;
         }
 
@@ -4266,7 +4268,7 @@ public sealed class Plugin : IDalamudPlugin
         {
             if (!target.Powered)
             {
-                Chat.Print("DesCast: that device is off — turn it on first.");
+                Chat.Print("DesHome: that device is off — turn it on first.");
                 return;
             }
 
@@ -4279,13 +4281,13 @@ public sealed class Plugin : IDalamudPlugin
 
         if (!IsWebUrl(link))
         {
-            Chat.Print("DesCast: that does not look like a link. Paste a YouTube address.");
+            Chat.Print("DesHome: that does not look like a link. Paste a YouTube address.");
             return;
         }
 
         QueueFromLink((music ? MusicPrefix : VideoPrefix) + link, target.Name, house,
                       start: false);
-        Chat.Print("DesCast: reading that link; the list fills in when it comes back.");
+        Chat.Print("DesHome: reading that link; the list fills in when it comes back.");
     }
 
     private MediaResolver? queueResolver;
@@ -4312,7 +4314,7 @@ public sealed class Plugin : IDalamudPlugin
                 {
                     var why = failure?.Message ?? "That link held nothing playable.";
                     await Framework.RunOnFrameworkThread(
-                        () => Chat.Print("DesCast: " + why)).ConfigureAwait(false);
+                        () => Chat.Print("DesHome: " + why)).ConfigureAwait(false);
                     return;
                 }
 
@@ -4692,7 +4694,7 @@ public sealed class Plugin : IDalamudPlugin
                         if (!Deps.Busy)
                         {
                             LogVideo("tools missing; starting the installer");
-                            foreach (var line in Deps.Begin()) Chat.Print(line);
+                            _ = Deps.Begin(announceInChat: false);
                         }
 
                         var waited = TimeSpan.Zero;
@@ -4713,7 +4715,7 @@ public sealed class Plugin : IDalamudPlugin
 
                     if (Deps.FfmpegPath is not { } ffmpeg)
                         throw new InvalidOperationException(
-                            "The video tools could not be installed. Type /descast deps for detail.");
+                            "The video tools could not be installed. Type /deshome deps for detail.");
 
                     if (!loggedTools)
                     {
@@ -4870,7 +4872,7 @@ public sealed class Plugin : IDalamudPlugin
 
                     if (Deps.LibVlcPath is not { } vlcDirectory)
                         throw new InvalidOperationException(
-                            "LibVLC could not be installed. Type /descast deps for detail.");
+                            "LibVLC could not be installed. Type /deshome deps for detail.");
 
                     if (VlcVideo.Prepare(vlcDirectory, LogVideo) is { } vlcFailure)
                         throw new InvalidOperationException(vlcFailure);
@@ -4907,28 +4909,14 @@ public sealed class Plugin : IDalamudPlugin
                             entry, music ? "starting — fetching the track"
                                          : "starting — fetching the video").ConfigureAwait(false);
 
-                        var announced = false;
-
                         void Progress(long done)
                         {
                             var mb = done / (1024 * 1024);
-                            var first = !announced;
-                            announced = true;
 
                             _ = Framework.RunOnFrameworkThread(() =>
                             {
                                 entry.DownloadMb = mb;
                                 entry.VideoState = $"downloading — {mb} MB so far";
-
-                                if (!first) return;
-
-                                Chat.Print(music
-                                    ? "DesCast: fetching that track — it will start playing "
-                                      + "once it is here. Type /descast play to see how far it "
-                                      + "has got."
-                                    : "DesCast: downloading that video — the screen will show a "
-                                      + "loading bar until it is ready. Type "
-                                      + "/descast play to see how far it has got.");
                             });
                         }
 
@@ -5133,22 +5121,6 @@ public sealed class Plugin : IDalamudPlugin
                         loading: false,
                         final: true,
                         gaveUp: true).ConfigureAwait(false);
-
-                    try
-                    {
-                        await Framework.RunOnFrameworkThread(() =>
-                        {
-
-                            Chat.Print(permanent
-                                ? $"DesCast: {Sentence(failure)} The screen has gone blank — "
-                                  + "paste a different link with /descast play."
-                                : $"DesCast: gave up on that link after {minutes:F0} minutes "
-                                  + $"and {failures} tries. {Sentence(failure)} The screen has "
-                                  + "gone blank — run /descast play with the link again to try "
-                                  + "again, or switch the screen off and on.");
-                        }).ConfigureAwait(false);
-                    }
-                    catch {  }
 
                     return;
                 }
@@ -5824,6 +5796,7 @@ public sealed class Plugin : IDalamudPlugin
         PluginInterface.UiBuilder.Draw -= OnDraw;
         Framework.Update -= OnUpdate;
         Commands.RemoveHandler(CommandName);
+        Commands.RemoveHandler(LegacyCommandName);
         windows.RemoveAllWindows();
 
         ScreenHint.Forget();

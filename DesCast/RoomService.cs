@@ -361,7 +361,7 @@ public sealed class RoomService
         var who = CleanUid(uid);
         if (who.Length == 0)
         {
-            Fail("That does not look like a DesCast id. It is eight characters — letters and "
+            Fail("That does not look like a DesHome id. It is eight characters — letters and "
                  + "digits, no I, L, O or U.");
             return;
         }
@@ -413,7 +413,7 @@ public sealed class RoomService
         var who = CleanUid(uid);
         if (who.Length == 0)
         {
-            Fail("That does not look like a DesCast id. It is eight characters — letters and "
+            Fail("That does not look like a DesHome id. It is eight characters — letters and "
                  + "digits, no I, L, O or U.");
             return;
         }
@@ -455,7 +455,7 @@ public sealed class RoomService
 
     private async Task RefreshAsync(string url, string token, string houseId)
     {
-        Progress = "Asking the server which rooms you can see…";
+        Progress = "Syncing rooms…";
         try
         {
             var query = HouseLooksRight(houseId) ? houseId : "0";
@@ -610,7 +610,7 @@ public sealed class RoomService
         }
 
         var replacing = existingId is { Length: > 0 };
-        Progress = replacing ? "Updating your room…" : "Making your room…";
+        Progress = replacing ? "Updating your room…" : "Publishing room…";
 
         var body = new JObject
         {
@@ -894,7 +894,7 @@ public sealed class RoomService
             return;
         }
 
-        Progress = "Handing the room over…";
+        Progress = "Transferring room…";
 
         try
         {
@@ -945,8 +945,7 @@ public sealed class RoomService
             }
 
             ForgetIdFor(roomId);
-            Message = "The room is gone. Your own screens are untouched — only the shared copy "
-                      + "was deleted.";
+            Message = "Shared room deleted. Local devices are untouched.";
             LastError = null;
             Progress = null;
             RefreshNow();

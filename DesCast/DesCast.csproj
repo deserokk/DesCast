@@ -4,7 +4,7 @@
 	<PropertyGroup>
 		<Product>DesCast</Product>
 		<AssemblyName>DesCast</AssemblyName>
-		<Version>0.7.39</Version>
+		<Version>0.7.40</Version>
 		<Authors>deserokk</Authors>
 		<Description>World-space screens for FFXIV housing.</Description>
 		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>

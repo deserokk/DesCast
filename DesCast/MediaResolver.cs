@@ -195,7 +195,7 @@ internal sealed class MediaResolver
 
         var exe = deps.YtDlpPath;
         if (exe is null)
-            return (null, Local("The YouTube tools are not installed yet. Type /descast deps."));
+            return (null, Local("The YouTube tools are not installed yet. Type /deshome deps."));
 
         var args = new List<string>
         {
@@ -245,7 +245,7 @@ internal sealed class MediaResolver
 
         var exe = deps.YtDlpPath;
         if (exe is null)
-            return (null, Local("The YouTube tools are not installed yet. Type /descast deps."));
+            return (null, Local("The YouTube tools are not installed yet. Type /deshome deps."));
 
         var args = new List<string>
         {
@@ -335,7 +335,7 @@ internal sealed class MediaResolver
 
             var exe = deps.YtDlpPath;
             if (exe is null)
-                return (null, null, Local("The YouTube tools are not installed yet. Type /descast deps."));
+                return (null, null, Local("The YouTube tools are not installed yet. Type /deshome deps."));
 
             var args = new List<string>
             {
@@ -791,7 +791,7 @@ internal sealed class MediaResolver
         var lower = output.ToLowerInvariant();
 
         if (lower.Contains("deno") && (lower.Contains("not found") || lower.Contains("no such file")))
-            return Local("The JavaScript runtime is missing. Type /descast deps.");
+            return Local("The JavaScript runtime is missing. Type /deshome deps.");
         if (lower.Contains("unable to download") && lower.Contains("getaddrinfo"))
             return Local("No connection. Check your internet and try again.");
 
@@ -820,7 +820,7 @@ internal sealed class MediaResolver
         if (lower.Contains("http error 403"))
 
             return Local("YouTube refused the download. The tools may be out of date — "
-                         + "type /descast deps to update.");
+                         + "type /deshome deps to update.");
 
         return Media("That link could not be played.");
     }
