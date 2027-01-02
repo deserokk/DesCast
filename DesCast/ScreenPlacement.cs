@@ -39,6 +39,13 @@ public class ScreenPlacement
         Wood = 3,
     }
 
+    public enum BoardInkStyle
+    {
+        None = 0,
+        Marker = 1,
+        Chalk = 2,
+    }
+
     public enum DrawPermission
     {
         Off = 0,
@@ -403,7 +410,11 @@ public class ScreenPlacement
         => !string.IsNullOrWhiteSpace(DoorGroup) ? "grp:" + NormaliseChannel(DoorGroup) : Name.Trim();
 
     public BoardSurface BoardStyle { get; set; } = BoardSurface.MatteWhite;
+    public BoardInkStyle BoardInk { get; set; } = BoardInkStyle.Marker;
     public BoardFrameStyle BoardFrame { get; set; } = BoardFrameStyle.Aluminum;
+
+    public static BoardInkStyle DefaultInkForSurface(BoardSurface surface)
+        => surface == BoardSurface.MatteWhite ? BoardInkStyle.Marker : BoardInkStyle.Chalk;
     public bool BoardTray { get; set; } = true;
     public float BoardSheen { get; set; } = 0.55f;
     public bool BoardShared { get; set; } = true;

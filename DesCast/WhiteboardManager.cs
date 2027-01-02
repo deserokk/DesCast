@@ -127,6 +127,7 @@ internal sealed class WhiteboardManager : IDisposable
         public long LastReconcileTicks;
         public bool Dirty = true;
         public ScreenPlacement.BoardSurface LastSurface = ScreenPlacement.BoardSurface.MatteWhite;
+        public ScreenPlacement.BoardInkStyle LastInk = ScreenPlacement.BoardInkStyle.Marker;
         public ScreenPlacement.BoardFrameStyle LastFrame = ScreenPlacement.BoardFrameStyle.Aluminum;
         public bool LastTray = true;
         public int TexW;
@@ -146,6 +147,7 @@ internal sealed class WhiteboardManager : IDisposable
         public int ReadyH;
         public int ReadyRev;
         public ScreenPlacement.BoardSurface ReadySurface;
+        public ScreenPlacement.BoardInkStyle ReadyInk = ScreenPlacement.BoardInkStyle.Marker;
         public ScreenPlacement.BoardFrameStyle ReadyFrame;
         public bool ReadyTray;
         public byte[]? InkBgra;
@@ -211,6 +213,8 @@ internal sealed class WhiteboardManager : IDisposable
                 _ = GetTypeface(1, false, false);
                 using var font = new SKFont(sans, 12f);
                 canvas.DrawText("A", 0f, 3f, SKTextAlign.Left, font, paint);
+                _ = ChalkCoreMask.Value;
+                _ = ChalkEdgeMask.Value;
             }
             catch
             {
@@ -396,7 +400,7 @@ internal sealed class WhiteboardManager : IDisposable
 
             GetCanvasDims(s, out var w, out var h);
             using var bmp = RenderBoardToSkBitmap(
-                w, h, isStandalone, s.BoardStyle, s.BoardFrame, s.BoardTray, snapStrokes, null);
+                w, h, isStandalone, s.BoardStyle, s.BoardInk, s.BoardFrame, s.BoardTray, snapStrokes, null);
             using var img = SKImage.FromBitmap(bmp);
             using var encoded = img.Encode(SKEncodedImageFormat.Png, 100);
             if (encoded is null)
@@ -1407,6 +1411,7 @@ internal sealed class WhiteboardManager : IDisposable
         byte[]? readyInkBgra = null;
         int readyW = 0, readyH = 0, readyRev = 0;
         var readySurface = ScreenPlacement.BoardSurface.MatteWhite;
+        var readyInk = ScreenPlacement.BoardInkStyle.Marker;
         var readyFrame = ScreenPlacement.BoardFrameStyle.Aluminum;
         var readyTray = true;
         lock (buf.RenderLock)
@@ -1419,6 +1424,7 @@ internal sealed class WhiteboardManager : IDisposable
                 readyH = buf.ReadyH;
                 readyRev = buf.ReadyRev;
                 readySurface = buf.ReadySurface;
+                readyInk = buf.ReadyInk;
                 readyFrame = buf.ReadyFrame;
                 readyTray = buf.ReadyTray;
                 buf.ReadyBgra = null;
@@ -1437,6 +1443,7 @@ internal sealed class WhiteboardManager : IDisposable
             buf.InkW = readyW;
             buf.InkH = readyH;
             buf.LastSurface = readySurface;
+            buf.LastInk = readyInk;
             buf.LastFrame = readyFrame;
             buf.LastTray = readyTray;
             buf.UploadedRev = readyRev;
@@ -1453,6 +1460,7 @@ internal sealed class WhiteboardManager : IDisposable
 
         var surfaceChanged = isStandaloneWhiteboard
             && (buf.LastSurface != s.BoardStyle
+                || buf.LastInk != s.BoardInk
                 || buf.LastFrame != s.BoardFrame
                 || buf.LastTray != s.BoardTray);
         var sizeChanged = buf.TexW != targetW || buf.TexH != targetH;
@@ -1496,6 +1504,7 @@ internal sealed class WhiteboardManager : IDisposable
                     var snapH = targetH;
                     var snapStandalone = isStandaloneWhiteboard;
                     var snapSurface = s.BoardStyle;
+                    var snapInk = s.BoardInk;
                     var snapFrame = s.BoardFrame;
                     var snapTray = s.BoardTray;
                     var snapRev = buf.Revision;
@@ -1508,7 +1517,7 @@ internal sealed class WhiteboardManager : IDisposable
                         try
                         {
                             if (!disposed && !targetBuf.Disposed)
-                                (bgra, inkBgra) = RenderBoardBitmaps(snapW, snapH, snapStandalone, snapSurface, snapFrame, snapTray, snapStrokes, snapLive);
+                                (bgra, inkBgra) = RenderBoardBitmaps(snapW, snapH, snapStandalone, snapSurface, snapInk, snapFrame, snapTray, snapStrokes, snapLive);
                         }
                         catch
                         {
@@ -1527,6 +1536,7 @@ internal sealed class WhiteboardManager : IDisposable
                                     targetBuf.ReadyH = snapH;
                                     targetBuf.ReadyRev = snapRev;
                                     targetBuf.ReadySurface = snapSurface;
+                                    targetBuf.ReadyInk = snapInk;
                                     targetBuf.ReadyFrame = snapFrame;
                                     targetBuf.ReadyTray = snapTray;
                                 }
@@ -1581,6 +1591,7 @@ internal sealed class WhiteboardManager : IDisposable
         int h,
         bool isStandaloneWhiteboard,
         ScreenPlacement.BoardSurface surface,
+        ScreenPlacement.BoardInkStyle inkStyle,
         ScreenPlacement.BoardFrameStyle frameStyle,
         bool showTray,
         List<BoardStroke> strokes,
@@ -1610,9 +1621,9 @@ internal sealed class WhiteboardManager : IDisposable
             inkCanvas.Save();
             inkCanvas.ClipRect(innerRect);
             for (var i = 0; i < strokes.Count; i++)
-                DrawStrokeSkia(inkCanvas, paint, builder, strokes[i], w, h, minDim, isStandaloneWhiteboard: true);
+                DrawStrokeSkia(inkCanvas, paint, builder, strokes[i], w, h, minDim, isStandaloneWhiteboard: true, inkStyle);
             if (liveStroke is not null)
-                DrawStrokeSkia(inkCanvas, paint, builder, liveStroke, w, h, minDim, isStandaloneWhiteboard: true);
+                DrawStrokeSkia(inkCanvas, paint, builder, liveStroke, w, h, minDim, isStandaloneWhiteboard: true, inkStyle);
             inkCanvas.Restore();
 
             var inkBgra = ImageDecode.ToBgra(inkBmp);
@@ -1622,9 +1633,9 @@ internal sealed class WhiteboardManager : IDisposable
         else
         {
             for (var i = 0; i < strokes.Count; i++)
-                DrawStrokeSkia(inkCanvas, paint, builder, strokes[i], w, h, minDim, isStandaloneWhiteboard: false);
+                DrawStrokeSkia(inkCanvas, paint, builder, strokes[i], w, h, minDim, isStandaloneWhiteboard: false, ScreenPlacement.BoardInkStyle.None);
             if (liveStroke is not null)
-                DrawStrokeSkia(inkCanvas, paint, builder, liveStroke, w, h, minDim, isStandaloneWhiteboard: false);
+                DrawStrokeSkia(inkCanvas, paint, builder, liveStroke, w, h, minDim, isStandaloneWhiteboard: false, ScreenPlacement.BoardInkStyle.None);
 
             var inkBgra = ImageDecode.ToBgra(inkBmp);
             return (inkBgra, inkBgra);
@@ -1636,6 +1647,7 @@ internal sealed class WhiteboardManager : IDisposable
         int h,
         bool isStandaloneWhiteboard,
         ScreenPlacement.BoardSurface surface,
+        ScreenPlacement.BoardInkStyle inkStyle,
         ScreenPlacement.BoardFrameStyle frameStyle,
         bool showTray,
         List<BoardStroke> strokes,
@@ -1665,9 +1677,9 @@ internal sealed class WhiteboardManager : IDisposable
             inkCanvas.Save();
             inkCanvas.ClipRect(innerRect);
             for (var i = 0; i < strokes.Count; i++)
-                DrawStrokeSkia(inkCanvas, paint, builder, strokes[i], w, h, minDim, isStandaloneWhiteboard: true);
+                DrawStrokeSkia(inkCanvas, paint, builder, strokes[i], w, h, minDim, isStandaloneWhiteboard: true, inkStyle);
             if (liveStroke is not null)
-                DrawStrokeSkia(inkCanvas, paint, builder, liveStroke, w, h, minDim, isStandaloneWhiteboard: true);
+                DrawStrokeSkia(inkCanvas, paint, builder, liveStroke, w, h, minDim, isStandaloneWhiteboard: true, inkStyle);
             inkCanvas.Restore();
 
             return ComposeStandaloneBitmap(w, h, minDim, border, innerRect, surface, frameStyle, showTray, hasFrame, inkBmp);
@@ -1677,9 +1689,9 @@ internal sealed class WhiteboardManager : IDisposable
         using var outCanvas = new SKCanvas(outBmp);
         outCanvas.Clear(SKColors.Transparent);
         for (var i = 0; i < strokes.Count; i++)
-            DrawStrokeSkia(outCanvas, paint, builder, strokes[i], w, h, minDim, isStandaloneWhiteboard: false);
+            DrawStrokeSkia(outCanvas, paint, builder, strokes[i], w, h, minDim, isStandaloneWhiteboard: false, ScreenPlacement.BoardInkStyle.None);
         if (liveStroke is not null)
-            DrawStrokeSkia(outCanvas, paint, builder, liveStroke, w, h, minDim, isStandaloneWhiteboard: false);
+            DrawStrokeSkia(outCanvas, paint, builder, liveStroke, w, h, minDim, isStandaloneWhiteboard: false, ScreenPlacement.BoardInkStyle.None);
         return outBmp;
     }
 
@@ -1944,6 +1956,95 @@ internal sealed class WhiteboardManager : IDisposable
             canvas.DrawRect(x + 1f, baseY - feltH, len - 2f, feltH, felt);
     }
 
+    private static readonly object ChalkMaskLock = new();
+    private static readonly Lazy<SKImage> ChalkCoreMask = new(() => BuildChalkMaskImage(edgeFringe: false));
+    private static readonly Lazy<SKImage> ChalkEdgeMask = new(() => BuildChalkMaskImage(edgeFringe: true));
+
+    private static SKShader CreateChalkMaskShader(bool edgeFringe)
+    {
+        lock (ChalkMaskLock)
+        {
+            var img = edgeFringe ? ChalkEdgeMask.Value : ChalkCoreMask.Value;
+            return img.ToShader(
+                SKShaderTileMode.Repeat,
+                SKShaderTileMode.Repeat,
+                new SKSamplingOptions(SKFilterMode.Linear));
+        }
+    }
+
+    private static SKImage BuildChalkMaskImage(bool edgeFringe)
+    {
+        const int size = 128;
+        var info = new SKImageInfo(size, size, SKColorType.Bgra8888, SKAlphaType.Unpremul);
+        using var bmp = new SKBitmap(info);
+
+        static float Hash2(int x, int y, uint seed)
+        {
+            var h = unchecked((uint)(x * 374761393 + y * 668265263) ^ seed);
+            h = unchecked((h ^ (h >> 13)) * 1274126177u);
+            h ^= h >> 16;
+            return (h & 0x00FFFFFFu) / (float)0x01000000u;
+        }
+
+        static float TileNoise(int px, int py, int period, uint seed)
+        {
+            var fx = px * period / (float)size;
+            var fy = py * period / (float)size;
+            var x0 = (int)MathF.Floor(fx);
+            var y0 = (int)MathF.Floor(fy);
+            var tx = fx - x0;
+            var ty = fy - y0;
+            var sx = tx * tx * (3f - 2f * tx);
+            var sy = ty * ty * (3f - 2f * ty);
+
+            var ix0 = ((x0 % period) + period) % period;
+            var iy0 = ((y0 % period) + period) % period;
+            var ix1 = (ix0 + 1) % period;
+            var iy1 = (iy0 + 1) % period;
+
+            var n00 = Hash2(ix0, iy0, seed);
+            var n10 = Hash2(ix1, iy0, seed);
+            var n01 = Hash2(ix0, iy1, seed);
+            var n11 = Hash2(ix1, iy1, seed);
+            var nx0 = n00 + (n10 - n00) * sx;
+            var nx1 = n01 + (n11 - n01) * sx;
+            return nx0 + (nx1 - nx0) * sy;
+        }
+
+        var seedBase = edgeFringe ? 0x9E3779B9u : 0x51F2C3D1u;
+        var ptr = bmp.GetPixels();
+        var bytes = new byte[size * size * 4];
+        for (var y = 0; y < size; y++)
+        {
+            for (var x = 0; x < size; x++)
+            {
+                var n = TileNoise(x, y, 16, seedBase) * 0.28f
+                        + TileNoise(x, y, 32, seedBase ^ 0x13579BDFu) * 0.30f
+                        + TileNoise(x, y, 64, seedBase ^ 0x2468ACE1u) * 0.24f
+                        + Hash2(x, y, seedBase ^ 0x7F4A7C15u) * 0.18f;
+
+                byte alpha;
+                if (edgeFringe)
+                {
+                    var t = Math.Clamp((n - 0.36f) / 0.64f, 0f, 1f);
+                    alpha = (byte)Math.Clamp((int)MathF.Round(t * t * 145f), 0, 145);
+                }
+                else
+                {
+                    alpha = (byte)Math.Clamp((int)MathF.Round(152f + n * 103f), 132, 255);
+                }
+
+                var idx = (y * size + x) * 4;
+                bytes[idx] = 255;
+                bytes[idx + 1] = 255;
+                bytes[idx + 2] = 255;
+                bytes[idx + 3] = alpha;
+            }
+        }
+        System.Runtime.InteropServices.Marshal.Copy(bytes, 0, ptr, bytes.Length);
+        return SKImage.FromBitmap(bmp);
+    }
+
     private static void DrawStrokeSkia(
         SKCanvas canvas,
         SKPaint paint,
@@ -1952,7 +2053,8 @@ internal sealed class WhiteboardManager : IDisposable
         int w,
         int h,
         float minDim,
-        bool isStandaloneWhiteboard)
+        bool isStandaloneWhiteboard,
+        ScreenPlacement.BoardInkStyle inkStyle)
     {
         if (stroke.IsText)
         {
@@ -1981,12 +2083,56 @@ internal sealed class WhiteboardManager : IDisposable
         }
 
         paint.StrokeWidth = strokePx;
+        var finish = stroke.IsEraser ? ScreenPlacement.BoardInkStyle.None : inkStyle;
 
         if (stroke.Points.Count == 1)
         {
             var pt = stroke.Points[0];
+            var cx = pt.X * w;
+            var cy = pt.Y * h;
             paint.Style = SKPaintStyle.Fill;
-            canvas.DrawCircle(pt.X * w, pt.Y * h, strokePx * 0.5f, paint);
+
+            if (finish == ScreenPlacement.BoardInkStyle.Chalk)
+            {
+                var col = new SKColor(stroke.ColorArgb);
+                using var colorShader = SKShader.CreateColor(col);
+                using var edgeMask = CreateChalkMaskShader(edgeFringe: true);
+                using var coreMask = CreateChalkMaskShader(edgeFringe: false);
+                using var edgeShader = SKShader.CreateCompose(colorShader, edgeMask, SKBlendMode.Modulate);
+                using var coreShader = SKShader.CreateCompose(colorShader, coreMask, SKBlendMode.Modulate);
+                try
+                {
+                    paint.Shader = edgeShader;
+                    canvas.DrawCircle(cx, cy, strokePx * 0.62f, paint);
+                    paint.Shader = coreShader;
+                    canvas.DrawCircle(cx, cy, strokePx * 0.50f, paint);
+                }
+                finally
+                {
+                    paint.Shader = null;
+                    paint.PathEffect = null;
+                    paint.Style = SKPaintStyle.Stroke;
+                }
+                return;
+            }
+
+            if (finish == ScreenPlacement.BoardInkStyle.Marker)
+            {
+                BuildMarkerColors(stroke.ColorArgb, out var rimCol, out var coreCol, out var glintCol);
+                paint.Color = rimCol;
+                canvas.DrawCircle(cx, cy, strokePx * 0.50f, paint);
+                paint.Color = coreCol;
+                canvas.DrawCircle(cx, cy, strokePx * 0.40f, paint);
+                if (strokePx >= 5.5f)
+                {
+                    paint.Color = glintCol;
+                    canvas.DrawCircle(cx - strokePx * 0.14f, cy - strokePx * 0.15f, MathF.Max(1.0f, strokePx * 0.11f), paint);
+                }
+                paint.Style = SKPaintStyle.Stroke;
+                return;
+            }
+
+            canvas.DrawCircle(cx, cy, strokePx * 0.5f, paint);
             paint.Style = SKPaintStyle.Stroke;
             return;
         }
@@ -2015,7 +2161,79 @@ internal sealed class WhiteboardManager : IDisposable
         }
 
         using var built = builder.Detach();
+
+        if (finish == ScreenPlacement.BoardInkStyle.Chalk)
+        {
+            var col = new SKColor(stroke.ColorArgb);
+            var seed = unchecked((uint)(stroke.Id * 2654435761u + 17u));
+            var segLen = Math.Clamp(strokePx * 0.55f, 3.0f, 7.0f);
+            var dev = Math.Clamp(strokePx * 0.11f, 0.45f, 1.45f);
+            using var discrete = SKPathEffect.CreateDiscrete(segLen, dev, seed);
+            using var colorShader = SKShader.CreateColor(col);
+            using var edgeMask = CreateChalkMaskShader(edgeFringe: true);
+            using var coreMask = CreateChalkMaskShader(edgeFringe: false);
+            using var edgeShader = SKShader.CreateCompose(colorShader, edgeMask, SKBlendMode.Modulate);
+            using var coreShader = SKShader.CreateCompose(colorShader, coreMask, SKBlendMode.Modulate);
+            try
+            {
+                paint.PathEffect = discrete;
+                paint.StrokeWidth = strokePx * 1.24f;
+                paint.Shader = edgeShader;
+                canvas.DrawPath(built, paint);
+
+                paint.StrokeWidth = strokePx * 0.96f;
+                paint.Shader = coreShader;
+                canvas.DrawPath(built, paint);
+            }
+            finally
+            {
+                paint.Shader = null;
+                paint.PathEffect = null;
+                paint.Style = SKPaintStyle.Stroke;
+            }
+            return;
+        }
+
+        if (finish == ScreenPlacement.BoardInkStyle.Marker)
+        {
+            BuildMarkerColors(stroke.ColorArgb, out var rimCol, out var coreCol, out var glintCol);
+            paint.Color = rimCol;
+            paint.StrokeWidth = strokePx;
+            canvas.DrawPath(built, paint);
+
+            paint.Color = coreCol;
+            paint.StrokeWidth = MathF.Max(1.2f, strokePx * 0.78f);
+            canvas.DrawPath(built, paint);
+
+            if (strokePx >= 5.5f)
+            {
+                canvas.Save();
+                canvas.Translate(-strokePx * 0.14f, -strokePx * 0.16f);
+                paint.Color = glintCol;
+                paint.StrokeWidth = MathF.Max(1.2f, strokePx * 0.18f);
+                canvas.DrawPath(built, paint);
+                canvas.Restore();
+            }
+            return;
+        }
+
         canvas.DrawPath(built, paint);
+    }
+
+    private static void BuildMarkerColors(uint colorArgb, out SKColor rimCol, out SKColor coreCol, out SKColor glintCol)
+    {
+        var r = (byte)((colorArgb >> 16) & 0xFF);
+        var g = (byte)((colorArgb >> 8) & 0xFF);
+        var b = (byte)(colorArgb & 0xFF);
+        rimCol = new SKColor(
+            (byte)Math.Clamp((int)MathF.Round(r * 0.84f), 0, 255),
+            (byte)Math.Clamp((int)MathF.Round(g * 0.84f), 0, 255),
+            (byte)Math.Clamp((int)MathF.Round(b * 0.84f), 0, 255),
+            0xD8);
+        coreCol = new SKColor(r, g, b, 0xEA);
+        var luma = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+        var glintAlpha = (byte)Math.Clamp((int)MathF.Round(66f - (luma / 255f) * 32f), 28, 66);
+        glintCol = new SKColor(0xFF, 0xFF, 0xFF, glintAlpha);
     }
 
     private static void DrawTextSkia(

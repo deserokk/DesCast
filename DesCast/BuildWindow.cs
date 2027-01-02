@@ -1287,8 +1287,21 @@ public sealed class BuildWindow : Window
                     s.BoardSheen = 0f;
                 else if (prevSurf == ScreenPlacement.BoardSurface.Chalkboard && s.BoardSheen < 0.01f)
                     s.BoardSheen = 0.55f;
+                if (s.BoardInk == ScreenPlacement.DefaultInkForSurface(prevSurf))
+                    s.BoardInk = ScreenPlacement.DefaultInkForSurface(nextSurf);
                 dirty = true;
             }
+
+            var inks = new[] { "None", "Marker", "Chalk" };
+            var inkIdx = Math.Clamp((int)s.BoardInk, 0, inks.Length - 1);
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.Combo("Ink Finish##wb_ink", ref inkIdx, inks, inks.Length))
+            {
+                s.BoardInk = (ScreenPlacement.BoardInkStyle)inkIdx;
+                dirty = true;
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Drawn line finish: None (flat vector), Marker (glossy dry-erase), Chalk (light uneven chalk)");
 
             var frames = new[] { "None (Frameless)", "Aluminum", "Matte Black", "Wood" };
             var frameIdx = Math.Clamp((int)s.BoardFrame, 0, frames.Length - 1);
@@ -3619,6 +3632,7 @@ public sealed class BuildWindow : Window
             s.AmbientLight = false;
             s.FitToImage = false;
             s.BoardStyle = ScreenPlacement.BoardSurface.MatteWhite;
+            s.BoardInk = ScreenPlacement.BoardInkStyle.Marker;
             s.BoardFrame = ScreenPlacement.BoardFrameStyle.Aluminum;
             s.BoardTray = true;
             s.BoardSheen = 0.55f;

@@ -157,6 +157,9 @@ public sealed class ManifestScreen
     [JsonProperty("boardStyle", NullValueHandling = NullValueHandling.Ignore)]
     public string? BoardStyle { get; set; }
 
+    [JsonProperty("boardInk", NullValueHandling = NullValueHandling.Ignore)]
+    public string? BoardInk { get; set; }
+
     [JsonProperty("boardFrame", NullValueHandling = NullValueHandling.Ignore)]
     public string? BoardFrame { get; set; }
 
@@ -515,6 +518,15 @@ public sealed class ManifestScreen
                 "dark" or "slate" or "darkslate" => ScreenPlacement.BoardSurface.DarkSlate,
                 _ => ScreenPlacement.BoardSurface.MatteWhite,
             },
+            BoardInk = BoardInk?.Trim().ToLowerInvariant() switch
+            {
+                "none" or "flat" => ScreenPlacement.BoardInkStyle.None,
+                "marker" => ScreenPlacement.BoardInkStyle.Marker,
+                "chalk" => ScreenPlacement.BoardInkStyle.Chalk,
+                _ => BoardStyle?.Trim().ToLowerInvariant() is "chalk" or "chalkboard" or "dark" or "slate" or "darkslate"
+                    ? ScreenPlacement.BoardInkStyle.Chalk
+                    : ScreenPlacement.BoardInkStyle.Marker,
+            },
             BoardFrame = BoardFrame?.Trim().ToLowerInvariant() switch
             {
                 "none" => ScreenPlacement.BoardFrameStyle.None,
@@ -657,6 +669,16 @@ public sealed class ManifestScreen
                     ScreenPlacement.BoardSurface.Chalkboard => "chalk",
                     ScreenPlacement.BoardSurface.DarkSlate => "dark",
                     _ => "white",
+                }
+                : null,
+            BoardInk = s.Kind == ScreenPlacement.EmitterKind.Whiteboard
+                       && s.BoardInk != ScreenPlacement.DefaultInkForSurface(s.BoardStyle)
+                ? s.BoardInk switch
+                {
+                    ScreenPlacement.BoardInkStyle.None => "none",
+                    ScreenPlacement.BoardInkStyle.Marker => "marker",
+                    ScreenPlacement.BoardInkStyle.Chalk => "chalk",
+                    _ => null,
                 }
                 : null,
             BoardFrame = s.Kind == ScreenPlacement.EmitterKind.Whiteboard
