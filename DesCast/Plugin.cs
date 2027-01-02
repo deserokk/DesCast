@@ -94,6 +94,7 @@ public sealed class Plugin : IDalamudPlugin
     internal static DownloadCache Cache { get; private set; } = null!;
 
     private readonly WindowSystem windows = new("DesCast");
+    private readonly WindowSystem focusWindows = new("DesCast.Focus");
     private readonly PlacementWindow placementWindow;
     private readonly BuildWindow buildWindow;
     private readonly SettingsWindow settingsWindow;
@@ -427,7 +428,7 @@ public sealed class Plugin : IDalamudPlugin
         windows.AddWindow(remoteWindow);
         windows.AddWindow(radioWindow);
         windows.AddWindow(sourcesHelpWindow);
-        windows.AddWindow(focusHudWindow);
+        focusWindows.AddWindow(focusHudWindow);
         Focus.OnFocusChanged = open => focusHudWindow.IsOpen = open;
 
         Commands.AddHandler(CommandName, new CommandInfo(OnCommand)
@@ -2639,10 +2640,16 @@ public sealed class Plugin : IDalamudPlugin
                     Deps.Begin();
             });
 
-            Focus.DrawCaptureSurface();
+            Focus.DrawCaptureSurface(false);
             windows.Draw();
+            focusWindows.Draw();
             remoteWindow.DrawQueueManager();
             settingsWindow.DrawOverlays();
+        }
+        else if (Focus.IsFocused)
+        {
+            Focus.DrawCaptureSurface(true);
+            focusWindows.Draw();
         }
         FrameCost.Mark(FrameCost.Slot.Windows);
 
@@ -6471,6 +6478,7 @@ public sealed class Plugin : IDalamudPlugin
         Commands.RemoveHandler(CommandName);
         Commands.RemoveHandler(LegacyCommandName);
         windows.RemoveAllWindows();
+        focusWindows.RemoveAllWindows();
 
         ScreenHint.Forget();
         UiConfig = null;

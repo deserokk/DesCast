@@ -26,7 +26,7 @@ internal sealed class WhiteboardManager : IDisposable
     private const int MaxTextLength = 300;
     private const int MaxTextLines = 12;
     private static int warmedUp;
-    private static readonly ConcurrentDictionary<(int FontIdx, bool Bold), SKTypeface> typefaceCache = new();
+    private static readonly ConcurrentDictionary<(int FontIdx, bool Bold, bool Italic), SKTypeface> typefaceCache = new();
 
     internal static readonly (string Label, string Family)[] TextFonts =
     {
@@ -75,6 +75,7 @@ internal sealed class WhiteboardManager : IDisposable
         public int FontIndex;
         public int TextAlign;
         public bool TextBold;
+        public bool TextItalic;
         public bool TextUnderline;
         public List<Vector2> Points = new();
     }
@@ -152,8 +153,8 @@ internal sealed class WhiteboardManager : IDisposable
                 canvas.DrawRect(0f, 0f, 4f, 4f, paint);
                 canvas.DrawPath(path, paint);
 
-                var sans = GetTypeface(0, false);
-                _ = GetTypeface(1, false);
+                var sans = GetTypeface(0, false, false);
+                _ = GetTypeface(1, false, false);
                 using var font = new SKFont(sans, 12f);
                 canvas.DrawText("A", 0f, 3f, SKTextAlign.Left, font, paint);
             }
@@ -174,6 +175,7 @@ internal sealed class WhiteboardManager : IDisposable
     public int TextSizeIndex { get; set; } = 1;
     public int TextAlign { get; set; }
     public bool TextBold { get; set; }
+    public bool TextItalic { get; set; }
     public bool TextUnderline { get; set; }
 
     public bool HasTextDraft => !string.IsNullOrEmpty(textDraftBoardKey);
@@ -253,10 +255,12 @@ internal sealed class WhiteboardManager : IDisposable
             var fontSize = MathF.Max(10f, TextSizes[sizeIdx].SizeNorm * minDim);
             var lineHeight = fontSize * 1.24f;
 
-            using var font = new SKFont(GetTypeface(TextFontIndex, TextBold), fontSize)
+            var typeface = GetTypeface(TextFontIndex, TextBold, TextItalic);
+            using var font = new SKFont(typeface, fontSize)
             {
                 Subpixel = true,
                 Edging = SKFontEdging.Antialias,
+                SkewX = (TextItalic && typeface.FontSlant == SKFontStyleSlant.Upright) ? -0.22f : 0f,
             };
             font.GetFontMetrics(out var metrics);
 
@@ -355,6 +359,7 @@ internal sealed class WhiteboardManager : IDisposable
             FontIndex = fontIdx,
             TextAlign = Math.Clamp(TextAlign, 0, 2),
             TextBold = TextBold,
+            TextItalic = TextItalic,
             TextUnderline = TextUnderline,
         };
     }
@@ -367,12 +372,18 @@ internal sealed class WhiteboardManager : IDisposable
         return normalized;
     }
 
-    private static SKTypeface GetTypeface(int fontIdx, bool bold)
+    private static SKTypeface GetTypeface(int fontIdx, bool bold, bool italic)
     {
         var idx = Math.Clamp(fontIdx, 0, TextFonts.Length - 1);
-        return typefaceCache.GetOrAdd((idx, bold), static key =>
+        return typefaceCache.GetOrAdd((idx, bold, italic), static key =>
         {
-            var style = key.Bold ? SKFontStyle.Bold : SKFontStyle.Normal;
+            var style = (key.Bold, key.Italic) switch
+            {
+                (true, true) => SKFontStyle.BoldItalic,
+                (true, false) => SKFontStyle.Bold,
+                (false, true) => SKFontStyle.Italic,
+                _ => SKFontStyle.Normal,
+            };
             return SKTypeface.FromFamilyName(TextFonts[key.FontIdx].Family, style) ?? SKTypeface.Default;
         });
     }
@@ -851,6 +862,7 @@ internal sealed class WhiteboardManager : IDisposable
         FontIndex = s.FontIndex,
         TextAlign = s.TextAlign,
         TextBold = s.TextBold,
+        TextItalic = s.TextItalic,
         TextUnderline = s.TextUnderline,
         Points = new List<Vector2>(s.Points),
     };
@@ -1236,11 +1248,12 @@ internal sealed class WhiteboardManager : IDisposable
         var fontSize = MathF.Max(10f, stroke.WidthNorm * minDim);
         var lineHeight = fontSize * 1.24f;
 
-        var typeface = GetTypeface(stroke.FontIndex, stroke.TextBold);
+        var typeface = GetTypeface(stroke.FontIndex, stroke.TextBold, stroke.TextItalic);
         using var font = new SKFont(typeface, fontSize)
         {
             Subpixel = true,
             Edging = SKFontEdging.Antialias,
+            SkewX = (stroke.TextItalic && typeface.FontSlant == SKFontStyleSlant.Upright) ? -0.22f : 0f,
         };
         font.GetFontMetrics(out var metrics);
 
@@ -1385,6 +1398,7 @@ internal sealed class WhiteboardManager : IDisposable
             if (s.FontIndex != 0) obj["f"] = Math.Clamp(s.FontIndex, 0, TextFonts.Length - 1);
             if (s.TextAlign != 0) obj["al"] = Math.Clamp(s.TextAlign, 0, 2);
             if (s.TextBold) obj["b"] = 1;
+            if (s.TextItalic) obj["it"] = 1;
             if (s.TextUnderline) obj["ul"] = 1;
             return obj;
         }
@@ -1447,6 +1461,7 @@ internal sealed class WhiteboardManager : IDisposable
                     FontIndex = fontIdx,
                     TextAlign = align,
                     TextBold = (obj.Value<int?>("b") ?? 0) != 0,
+                    TextItalic = (obj.Value<int?>("it") ?? 0) != 0,
                     TextUnderline = (obj.Value<int?>("ul") ?? 0) != 0,
                 });
                 continue;

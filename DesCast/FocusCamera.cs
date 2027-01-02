@@ -87,6 +87,8 @@ internal sealed unsafe class FocusCamera : IDisposable
     private float hoverU;
     private float hoverV;
     private bool hudHovered;
+    private bool hidGameUiForFocus;
+    private bool? pendingNativeUiVisible;
 
     public bool IsFocused => isFocused;
     public bool HoveringInteractable { get; private set; }
@@ -94,6 +96,34 @@ internal sealed unsafe class FocusCamera : IDisposable
     public bool ProbeArmed { get; set; }
     public ImGuiKey ExitKey { get; set; } = ImGuiKey.Escape;
     internal Action<bool>? OnFocusChanged;
+    internal bool IsGameUiHidden => pendingNativeUiVisible.HasValue ? !pendingNativeUiVisible.Value : Plugin.GameGui.GameUiHidden;
+
+    internal void ToggleHideGameUi()
+    {
+        if (!IsGameUiHidden)
+        {
+            pendingNativeUiVisible = false;
+            hidGameUiForFocus = true;
+        }
+        else
+        {
+            pendingNativeUiVisible = true;
+            hidGameUiForFocus = false;
+        }
+    }
+
+    private void ApplyPendingNativeUiVisibility()
+    {
+        if (pendingNativeUiVisible is not { } wantVisible) return;
+        pendingNativeUiVisible = null;
+        try
+        {
+            var mod = RaptureAtkModule.Instance();
+            if (mod != null)
+                mod->SetUiVisibility(wantVisible);
+        }
+        catch { }
+    }
 
     internal string FocusedDisplayName => focusedScreen is not null ? DisplayName(focusedScreen) : string.Empty;
     internal bool HasHoverUv => hasHoverUv;
@@ -215,6 +245,12 @@ internal sealed unsafe class FocusCamera : IDisposable
         nativeUiHovered = false;
         HoveringInteractable = false;
         ClearHoldState();
+        if (hidGameUiForFocus)
+        {
+            hidGameUiForFocus = false;
+            if (Plugin.GameGui.GameUiHidden || pendingNativeUiVisible == false)
+                pendingNativeUiVisible = true;
+        }
         OnFocusChanged?.Invoke(false);
     }
 
@@ -227,6 +263,8 @@ internal sealed unsafe class FocusCamera : IDisposable
         bool isGPosing,
         GameView.CameraState? cam)
     {
+        ApplyPendingNativeUiVisibility();
+
         var fw = Framework.Instance();
         var windowInactive = fw != null && fw->WindowInactive;
         var escDown = !windowInactive
@@ -262,15 +300,24 @@ internal sealed unsafe class FocusCamera : IDisposable
             return;
         }
 
-        if (!pluginEnabled) { Exit("disabled"); return; }
-        if (!loggedIn) { Exit("logout"); return; }
-        if (location is null || location.Value.Id != focusedHouseId) { Exit("left-house"); return; }
-        if (territoryType != focusedTerritory) { Exit("territory-changed"); return; }
-        if (isGPosing) { Exit("gpose"); return; }
-        if (condition[ConditionFlag.InCombat]) { Exit("combat"); return; }
-        if (condition[ConditionFlag.OccupiedInCutSceneEvent] || condition[ConditionFlag.WatchingCutscene]) { Exit("cutscene"); return; }
-        if (condition[ConditionFlag.BetweenAreas] || condition[ConditionFlag.BetweenAreas51]) { Exit("zone-transition"); return; }
-        if (condition[ConditionFlag.BoundByDuty]) { Exit("duty"); return; }
+        void ExitNow(string reason)
+        {
+            Exit(reason);
+            ApplyPendingNativeUiVisibility();
+        }
+
+        if (hidGameUiForFocus && !pendingNativeUiVisible.HasValue && !Plugin.GameGui.GameUiHidden)
+            hidGameUiForFocus = false;
+
+        if (!pluginEnabled) { ExitNow("disabled"); return; }
+        if (!loggedIn) { ExitNow("logout"); return; }
+        if (location is null || location.Value.Id != focusedHouseId) { ExitNow("left-house"); return; }
+        if (territoryType != focusedTerritory) { ExitNow("territory-changed"); return; }
+        if (isGPosing) { ExitNow("gpose"); return; }
+        if (condition[ConditionFlag.InCombat]) { ExitNow("combat"); return; }
+        if (condition[ConditionFlag.OccupiedInCutSceneEvent] || condition[ConditionFlag.WatchingCutscene]) { ExitNow("cutscene"); return; }
+        if (condition[ConditionFlag.BetweenAreas] || condition[ConditionFlag.BetweenAreas51]) { ExitNow("zone-transition"); return; }
+        if (condition[ConditionFlag.BoundByDuty]) { ExitNow("duty"); return; }
 
         var gameTyping = IsGameTextInputActive();
         if (ExitKey == ImGuiKey.Escape && escJustPressed && !gameTyping)
@@ -288,7 +335,7 @@ internal sealed unsafe class FocusCamera : IDisposable
             swallowEscUntilSec = clock.Elapsed.TotalSeconds + 0.25;
             Plugin.Keys.ClearAll();
             Plugin.Keys.SetRawValue(VirtualKey.ESCAPE, 0);
-            Exit("exit-key");
+            ExitNow("exit-key");
             return;
         }
 
@@ -413,7 +460,7 @@ internal sealed unsafe class FocusCamera : IDisposable
         }
     }
 
-    public void DrawCaptureSurface()
+    public void DrawCaptureSurface(bool uiHidden)
     {
         if (!isFocused)
         {
@@ -431,7 +478,11 @@ internal sealed unsafe class FocusCamera : IDisposable
                          && float.IsFinite(mouse.Y) && mouse.Y > -10000f;
 
         var dragging = activeBoardDrawing || textAnchorDragging || activeProbeStroke is not null;
-        if (!dragging && mouseValid && vp.Size.X > 1f && vp.Size.Y > 1f)
+        if (uiHidden)
+        {
+            nativeUiHovered = false;
+        }
+        else if (!dragging && mouseValid && vp.Size.X > 1f && vp.Size.Y > 1f)
         {
             var mx = mouse.X - vp.Pos.X;
             var my = mouse.Y - vp.Pos.Y;
@@ -1415,6 +1466,7 @@ internal sealed unsafe class FocusCamera : IDisposable
     public void Dispose()
     {
         Exit("dispose");
+        ApplyPendingNativeUiVisibility();
         RestoreDeadzoneVisibility();
         try
         {
@@ -1558,7 +1610,13 @@ internal sealed class FocusHudWindow : Window
             ImGui.SameLine(0f, 10f * scale);
             if (Chrome.NeonButton("Request Drawing##focus-req-draw", Neon.Accent))
                 boardCast.RequestDrawAccess(key);
-            ImGui.SameLine(0f, 8f * scale);
+            var lockedUiHidden = focus.IsGameUiHidden;
+            ImGui.SameLine(0f, 10f * scale);
+            if (Chrome.IconPill("##focus-hide-ui", FontAwesomeIcon.EyeSlash, btnBox, lockedUiHidden ? Neon.Amber : Neon.Accent, lit: lockedUiHidden))
+                focus.ToggleHideGameUi();
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip(lockedUiHidden ? "Show game UI" : "Hide game UI");
+            ImGui.SameLine(0f, 6f * scale);
             if (Chrome.NeonButton("Exit (ESC)##focus-exit", Neon.Red))
                 focus.Exit("exit-button");
             return;
@@ -1628,6 +1686,18 @@ internal sealed class FocusHudWindow : Window
 
         ImGui.SameLine(0f, 10f * scale);
 
+        var markerActive = !boards.EraserMode && !boards.TextMode;
+        if (Chrome.IconPill("##wb-marker", FontAwesomeIcon.Pen, btnBox, Neon.Accent, lit: markerActive))
+        {
+            boards.EraserMode = false;
+            boards.TextMode = false;
+            boards.CancelTextDraft(target);
+        }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Marker");
+
+        ImGui.SameLine(0f, 5f * scale);
+
         if (Chrome.IconPill("##wb-eraser", FontAwesomeIcon.Eraser, btnBox, Neon.Amber, lit: boards.EraserMode))
         {
             boards.EraserMode = !boards.EraserMode;
@@ -1658,11 +1728,18 @@ internal sealed class FocusHudWindow : Window
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip("Undo last stroke");
 
+        var hasStrokes = boards.HasStrokes(target);
+        var clearCtrl = ImGui.GetIO().KeyCtrl;
+        var clearArmed = clearCtrl && hasStrokes;
         ImGui.SameLine(0f, 5f * scale);
-        if (Chrome.IconPill("##wb-clear", FontAwesomeIcon.Trash, btnBox, Neon.Red, disabled: !boards.HasStrokes(target)))
+        if (Chrome.IconPill("##wb-clear", FontAwesomeIcon.Trash, btnBox, Neon.Red,
+                            disabled: !clearArmed,
+                            glow: clearArmed ? MathF.Round(8f * scale) : 0f))
             boards.ClearBoard(target, boardCast);
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Clear board");
+            ImGui.SetTooltip(!hasStrokes ? "Board is already clear"
+                : clearCtrl ? "Clear board"
+                : "Hold Ctrl to clear board");
 
         if (target.Kind == ScreenPlacement.EmitterKind.Video && (isHost || cast.RemotePassed) && cast.Current is { } cur)
         {
@@ -1677,7 +1754,14 @@ internal sealed class FocusHudWindow : Window
                 ImGui.SetTooltip(paused ? "Play video" : "Pause video");
         }
 
+        var uiHidden = focus.IsGameUiHidden;
         ImGui.SameLine(0f, 10f * scale);
+        if (Chrome.IconPill("##wb-hide-ui", FontAwesomeIcon.EyeSlash, btnBox, uiHidden ? Neon.Amber : Neon.Accent, lit: uiHidden))
+            focus.ToggleHideGameUi();
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip(uiHidden ? "Show game UI" : "Hide game UI");
+
+        ImGui.SameLine(0f, 6f * scale);
         if (Chrome.NeonButton("Exit (ESC)##wb-exit", Neon.Red))
             focus.Exit("exit-button");
 
@@ -1716,6 +1800,15 @@ internal sealed class FocusHudWindow : Window
         }
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip("Bold");
+
+        ImGui.SameLine(0f, 4f * scale);
+        if (Chrome.IconPill("##wb-italic", FontAwesomeIcon.Italic, btnBox, Neon.Accent, lit: boards.TextItalic))
+        {
+            boards.TextItalic = !boards.TextItalic;
+            boards.MarkTextDraftStyleChanged(target);
+        }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Italic");
 
         ImGui.SameLine(0f, 4f * scale);
         if (Chrome.IconPill("##wb-ul", FontAwesomeIcon.Underline, btnBox, Neon.Accent, lit: boards.TextUnderline))

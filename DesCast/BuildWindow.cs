@@ -1356,8 +1356,15 @@ public sealed class BuildWindow : Window
                 plugin.Focus.TryFocus(s, plugin.Game.GetLocation(), Plugin.ClientState.TerritoryType, plugin.Game.GetCamera(), out _);
             }
             ImGui.SameLine(0f, 8f * scale);
-            if (Chrome.NeonButton("Clear Board##wb_clr", Neon.Red))
+            var hasStrokes = plugin.Boards.HasStrokes(s);
+            var clearCtrl = ImGui.GetIO().KeyCtrl;
+            var clearArmed = clearCtrl && hasStrokes;
+            if (Chrome.NeonButton("Clear Board##wb_clr", Neon.Red, primary: clearArmed, disabled: !clearArmed))
                 plugin.Boards.ClearBoard(s, plugin.Cast);
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip(!hasStrokes ? "Board is already clear"
+                    : clearCtrl ? "Clear board"
+                    : "Hold Ctrl to clear board");
 
             Chrome.EndCard();
         }

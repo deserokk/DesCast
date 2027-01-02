@@ -704,15 +704,21 @@ public sealed class RemoteWindow : Window
                 : $"Drawing access: {modeLabel}");
         }
 
+        var canClearInk = hasTv && hasInk && (canDraw || isHost);
+        var clearCtrl = ImGui.GetIO().KeyCtrl;
+        var clearArmed = clearCtrl && canClearInk;
         ImGui.SetCursorPos(new Vector2(l.Col2, l.YDraw));
-        if (Chrome.IconPill("draw-clr", FontAwesomeIcon.Eraser, l.Unit, Neon.Red, disabled: !hasTv || !hasInk || (!canDraw && !isHost)))
+        if (Chrome.IconPill("draw-clr", FontAwesomeIcon.Eraser, l.Unit, Neon.Red,
+                            disabled: !clearArmed,
+                            glow: clearArmed ? MathF.Round(9.5f * Chrome.Scale) : 0f))
         {
             if (hasTv) plugin.Boards.ClearBoard(tv!, boardCast);
         }
         Tip(!hasTv ? "Point at a TV first"
             : !canDraw && !isHost ? "Drawing is locked"
             : !hasInk ? "No drawings on this TV"
-            : "Clear TV drawings");
+            : clearCtrl ? "Clear TV drawings"
+            : "Hold Ctrl to clear TV drawings");
     }
 
     private void DrawStatus(
