@@ -116,6 +116,9 @@ public class Configuration : IPluginConfiguration
 
     public string YouTubeCookiesPath { get; set; } = string.Empty;
 
+    [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
+    public List<uint> WhiteboardPalette { get; set; } = new();
+
     [NonSerialized] private IDalamudPluginInterface? pluginInterface;
 
     public void Initialise(IDalamudPluginInterface pi)

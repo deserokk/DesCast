@@ -1275,10 +1275,9 @@ public sealed class Plugin : IDalamudPlugin
         var locNow = Config.Enabled && ClientState.IsLoggedIn ? Game.GetLocation() : null;
         Casts.SetHouse(locNow?.Id ?? 0);
 
-        var drainStart = System.Diagnostics.Stopwatch.GetTimestamp();
-        var drainBudgetTicks = (long)(System.Diagnostics.Stopwatch.Frequency * 0.004);
+        const int maxDrainPerFrame = 64;
         var drained = 0;
-        while (Relay.TryDequeue(out var ev) && ev is not null)
+        while (drained < maxDrainPerFrame && Relay.TryDequeue(out var ev) && ev is not null)
         {
 
             Log.Debug($"[relay] {ev.Type} #{ev.Id} stamped {ev.RelayStampMs}");
@@ -1291,8 +1290,6 @@ public sealed class Plugin : IDalamudPlugin
                 Casts.Handle(ev);
             }
             drained++;
-            if (drained >= 2 || System.Diagnostics.Stopwatch.GetTimestamp() - drainStart >= drainBudgetTicks)
-                break;
         }
 
         if (locNow is { } hereLoc)

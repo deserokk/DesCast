@@ -3,6 +3,8 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
+using System.IO.Compression;
 using System.Numerics;
 using System.Text;
 using System.Threading;
@@ -19,6 +21,9 @@ internal sealed class WhiteboardManager : IDisposable
     private const int MinCanvasEdge = 256;
     private const int MaxStrokesPerBoard = 120;
     private const int MaxTombstonesPerBoard = 96;
+    private const int MaxSavedSnapshots = 64;
+    private const int MaxImportBytes = 256 * 1024;
+    private const string ShareCodePrefix = "DESBOARD1:";
     private const double ReconcileDelayMs = 400.0;
     private const double ReconcileCooldownMs = 1200.0;
     private const float MinAppendStepUv = 0.0035f;
@@ -109,12 +114,24 @@ internal sealed class WhiteboardManager : IDisposable
         public bool Disposed;
         public int UploadedRev;
         public byte[]? ReadyBgra;
+        public byte[]? ReadyInkBgra;
         public int ReadyW;
         public int ReadyH;
         public int ReadyRev;
         public ScreenPlacement.BoardSurface ReadySurface;
         public ScreenPlacement.BoardFrameStyle ReadyFrame;
         public bool ReadyTray;
+        public byte[]? InkBgra;
+        public int InkW;
+        public int InkH;
+    }
+
+    internal sealed class SavedBoardSnapshot
+    {
+        public string Name { get; set; } = string.Empty;
+        public string SavedUtc { get; set; } = string.Empty;
+        public int StrokeCount { get; set; }
+        public JArray Strokes { get; set; } = new();
     }
 
     private readonly Dictionary<string, BoardBuffer> boards = new(StringComparer.OrdinalIgnoreCase);
@@ -135,6 +152,8 @@ internal sealed class WhiteboardManager : IDisposable
     private Vector2 cachedCaretTopUv;
     private Vector2 cachedCaretBotUv;
     private double textCaretActivitySec;
+    private bool eyedropperReturnToText;
+    private List<SavedBoardSnapshot>? savedSnapshots;
     private volatile bool disposed;
 
     public void WarmUpAsync()
@@ -179,12 +198,440 @@ internal sealed class WhiteboardManager : IDisposable
     public int SizeIndex { get; set; } = 1;
     public bool EraserMode { get; set; }
     public bool TextMode { get; set; }
+    public bool EyedropperMode { get; set; }
+    public bool PaletteOpen { get; set; }
     public int TextFontIndex { get; set; }
     public int TextSizeIndex { get; set; } = 1;
     public int TextAlign { get; set; }
     public bool TextBold { get; set; }
     public bool TextItalic { get; set; }
     public bool TextUnderline { get; set; }
+
+    public void EnterEyedropper()
+    {
+        if (EyedropperMode)
+        {
+            CancelEyedropper();
+            return;
+        }
+        eyedropperReturnToText = TextMode;
+        EyedropperMode = true;
+        EraserMode = false;
+        TextMode = false;
+    }
+
+    public void CancelEyedropper()
+    {
+        if (!EyedropperMode) return;
+        EyedropperMode = false;
+        TextMode = eyedropperReturnToText;
+        eyedropperReturnToText = false;
+    }
+
+    public void ApplySampledColor(ScreenPlacement s, Vector3 rgb)
+    {
+        CustomColor = Vector3.Clamp(rgb, Vector3.Zero, Vector3.One);
+        UseCustomColor = true;
+        EraserMode = false;
+        if (EyedropperMode)
+        {
+            EyedropperMode = false;
+            TextMode = eyedropperReturnToText;
+            eyedropperReturnToText = false;
+        }
+        MarkTextDraftStyleChanged(s);
+    }
+
+    public bool TrySampleInkColor(ScreenPlacement s, float u, float v, out Vector3 rgb)
+    {
+        rgb = Vector3.Zero;
+        if (!boards.TryGetValue(s.BoardStateKey(), out var buf)) return false;
+        var pix = buf.InkBgra;
+        var w = buf.InkW;
+        var h = buf.InkH;
+        if (pix is null || w <= 0 || h <= 0 || pix.Length < w * h * 4) return false;
+
+        var cx = Math.Clamp((int)MathF.Round(u * (w - 1)), 0, w - 1);
+        var cy = Math.Clamp((int)MathF.Round(v * (h - 1)), 0, h - 1);
+
+        var cIdx = (cy * w + cx) * 4;
+        if (pix[cIdx + 3] >= 96)
+        {
+            rgb = new Vector3(pix[cIdx + 2] / 255f, pix[cIdx + 1] / 255f, pix[cIdx] / 255f);
+            return true;
+        }
+
+        byte bestA = 0;
+        var bestDistSq = int.MaxValue;
+        var bestIdx = -1;
+        for (var dy = -3; dy <= 3; dy++)
+        {
+            var py = cy + dy;
+            if (py < 0 || py >= h) continue;
+            for (var dx = -3; dx <= 3; dx++)
+            {
+                var px = cx + dx;
+                if (px < 0 || px >= w) continue;
+                var idx = (py * w + px) * 4;
+                var a = pix[idx + 3];
+                if (a < 96) continue;
+                var dSq = dx * dx + dy * dy;
+                if (a > bestA || (a == bestA && dSq < bestDistSq))
+                {
+                    bestA = a;
+                    bestDistSq = dSq;
+                    bestIdx = idx;
+                }
+            }
+        }
+
+        if (bestIdx < 0) return false;
+        rgb = new Vector3(pix[bestIdx + 2] / 255f, pix[bestIdx + 1] / 255f, pix[bestIdx] / 255f);
+        return true;
+    }
+
+    public static string GetExportDirectory()
+    {
+        var pics = Environment.GetFolderPath(Environment.SpecialFolder.MyPictures);
+        var dir = !string.IsNullOrWhiteSpace(pics)
+            ? Path.Combine(pics, "DesHome")
+            : Path.Combine(Plugin.PluginInterface.ConfigDirectory.FullName, "exports");
+        if (!Directory.Exists(dir))
+            Directory.CreateDirectory(dir);
+        return dir;
+    }
+
+    private static string SnapshotsFilePath()
+        => Path.Combine(Plugin.PluginInterface.ConfigDirectory.FullName, "saved_boards.json");
+
+    public bool ExportBoardPng(ScreenPlacement s, out string savedPath, out string status)
+    {
+        savedPath = string.Empty;
+        try
+        {
+            var key = s.BoardStateKey();
+            var isStandalone = s.Kind == ScreenPlacement.EmitterKind.Whiteboard;
+            var snapStrokes = boards.TryGetValue(key, out var buf)
+                ? CloneStrokes(buf.Strokes)
+                : new List<BoardStroke>();
+
+            GetCanvasDims(s, out var w, out var h);
+            using var bmp = RenderBoardToSkBitmap(
+                w, h, isStandalone, s.BoardStyle, s.BoardFrame, s.BoardTray, snapStrokes, null);
+            using var img = SKImage.FromBitmap(bmp);
+            using var encoded = img.Encode(SKEncodedImageFormat.Png, 100);
+            if (encoded is null)
+            {
+                status = "Failed to encode PNG.";
+                return false;
+            }
+
+            var rawName = string.IsNullOrWhiteSpace(s.Name) ? "Whiteboard" : s.Name.Trim();
+            var clean = new StringBuilder(rawName.Length);
+            var invalid = Path.GetInvalidFileNameChars();
+            for (var i = 0; i < rawName.Length; i++)
+            {
+                var ch = rawName[i];
+                clean.Append(Array.IndexOf(invalid, ch) >= 0 || char.IsWhiteSpace(ch) ? '_' : ch);
+            }
+            var stem = clean.ToString().Trim('_');
+            if (stem.Length == 0) stem = "Whiteboard";
+            if (stem.Length > 40) stem = stem[..40];
+
+            var dir = GetExportDirectory();
+            var fileName = $"{stem}_{DateTime.Now:yyyyMMdd_HHmmss}.png";
+            savedPath = Path.Combine(dir, fileName);
+            using (var fs = File.Open(savedPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                encoded.SaveTo(fs);
+
+            status = $"Saved PNG: {fileName}";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            status = $"Export failed: {ex.Message}";
+            return false;
+        }
+    }
+
+    public bool TryBuildShareCode(ScreenPlacement s, out string code, out string status)
+    {
+        code = string.Empty;
+        var key = s.BoardStateKey();
+        if (!boards.TryGetValue(key, out var buf) || buf.Strokes.Count == 0)
+        {
+            status = "Board is empty.";
+            return false;
+        }
+
+        try
+        {
+            var json = SerializeBoard(buf, null).ToString(Newtonsoft.Json.Formatting.None);
+            var rawBytes = Encoding.UTF8.GetBytes(json);
+            using var ms = new MemoryStream();
+            using (var gz = new GZipStream(ms, CompressionLevel.Optimal, leaveOpen: true))
+                gz.Write(rawBytes, 0, rawBytes.Length);
+            code = ShareCodePrefix + Convert.ToBase64String(ms.ToArray());
+            status = $"Copied share code ({buf.Strokes.Count} stroke{(buf.Strokes.Count == 1 ? "" : "s")}).";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            status = $"Share code failed: {ex.Message}";
+            return false;
+        }
+    }
+
+    public bool TryImportShareCode(ScreenPlacement s, string raw, CastSync cast, out string status)
+    {
+        var trimmed = (raw ?? string.Empty).Trim();
+        if (trimmed.Length == 0)
+        {
+            status = "Clipboard is empty.";
+            return false;
+        }
+
+        try
+        {
+            string json;
+            if (trimmed.StartsWith(ShareCodePrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                var b64 = trimmed[ShareCodePrefix.Length..].Trim();
+                var compressed = Convert.FromBase64String(b64);
+                using var input = new MemoryStream(compressed);
+                using var gz = new GZipStream(input, CompressionMode.Decompress);
+                using var output = new MemoryStream();
+                var buffer = new byte[4096];
+                int read;
+                while ((read = gz.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    if (output.Length + read > MaxImportBytes)
+                    {
+                        status = "Share code is too large.";
+                        return false;
+                    }
+                    output.Write(buffer, 0, read);
+                }
+                json = Encoding.UTF8.GetString(output.ToArray());
+            }
+            else if (trimmed.StartsWith('['))
+            {
+                if (trimmed.Length > MaxImportBytes)
+                {
+                    status = "Board data is too large.";
+                    return false;
+                }
+                json = trimmed;
+            }
+            else
+            {
+                status = "Clipboard does not contain a DesHome board code.";
+                return false;
+            }
+
+            var arr = JArray.Parse(json);
+            var parsed = DeserializeBoard(arr);
+            if (parsed.Count == 0)
+            {
+                status = "Board code had no valid strokes.";
+                return false;
+            }
+
+            ReplaceBoardWithStrokes(s, parsed, cast);
+            status = $"Imported {parsed.Count} stroke{(parsed.Count == 1 ? "" : "s")}.";
+            return true;
+        }
+        catch
+        {
+            status = "Could not read board code from clipboard.";
+            return false;
+        }
+    }
+
+    public IReadOnlyList<SavedBoardSnapshot> GetSavedSnapshots()
+    {
+        EnsureSnapshotsLoaded();
+        return savedSnapshots!;
+    }
+
+    public bool SaveBoardSnapshot(ScreenPlacement s, string name, out string status)
+    {
+        var key = s.BoardStateKey();
+        if (!boards.TryGetValue(key, out var buf) || buf.Strokes.Count == 0)
+        {
+            status = "Board is empty.";
+            return false;
+        }
+
+        EnsureSnapshotsLoaded();
+        var cleanName = (name ?? string.Empty).Trim();
+        if (cleanName.Length == 0)
+        {
+            var baseName = string.IsNullOrWhiteSpace(s.Name) ? "Whiteboard" : s.Name.Trim();
+            cleanName = $"{baseName} {DateTime.Now:MM-dd HH:mm}";
+        }
+        if (cleanName.Length > 48) cleanName = cleanName[..48];
+
+        var snap = new SavedBoardSnapshot
+        {
+            Name = cleanName,
+            SavedUtc = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture),
+            StrokeCount = buf.Strokes.Count,
+            Strokes = SerializeBoard(buf, null),
+        };
+
+        for (var i = savedSnapshots!.Count - 1; i >= 0; i--)
+        {
+            if (string.Equals(savedSnapshots[i].Name, cleanName, StringComparison.OrdinalIgnoreCase))
+                savedSnapshots.RemoveAt(i);
+        }
+        savedSnapshots.Insert(0, snap);
+        while (savedSnapshots.Count > MaxSavedSnapshots)
+            savedSnapshots.RemoveAt(savedSnapshots.Count - 1);
+
+        PersistSnapshots();
+        status = $"Saved \"{cleanName}\".";
+        return true;
+    }
+
+    public bool LoadBoardSnapshot(ScreenPlacement s, int index, CastSync cast, out string status)
+    {
+        EnsureSnapshotsLoaded();
+        if (index < 0 || index >= savedSnapshots!.Count)
+        {
+            status = "Snapshot not found.";
+            return false;
+        }
+
+        var snap = savedSnapshots[index];
+        var parsed = DeserializeBoard(snap.Strokes);
+        if (parsed.Count == 0)
+        {
+            status = "Saved board had no valid strokes.";
+            return false;
+        }
+
+        ReplaceBoardWithStrokes(s, parsed, cast);
+        status = $"Loaded \"{snap.Name}\".";
+        return true;
+    }
+
+    public bool DeleteSavedSnapshot(int index)
+    {
+        EnsureSnapshotsLoaded();
+        if (index < 0 || index >= savedSnapshots!.Count) return false;
+        savedSnapshots.RemoveAt(index);
+        PersistSnapshots();
+        return true;
+    }
+
+    private void ReplaceBoardWithStrokes(ScreenPlacement s, List<BoardStroke> parsed, CastSync cast)
+    {
+        var key = s.BoardStateKey();
+        if (string.Equals(activeBoardKey, key, StringComparison.OrdinalIgnoreCase))
+        {
+            activeStroke = null;
+            activeBoardKey = string.Empty;
+        }
+        if (string.Equals(bridgeBoardKey, key, StringComparison.OrdinalIgnoreCase))
+        {
+            bridgeStroke = null;
+            bridgeBoardKey = string.Empty;
+            bridgeRev = 0;
+        }
+        if (IsTextDraftOn(s))
+        {
+            textDraftBoardKey = string.Empty;
+            textDraftContent = string.Empty;
+            textDraftJustOpened = false;
+            textCaretDirty = true;
+        }
+
+        var buf = GetOrCreate(key);
+        buf.ClearEpoch++;
+        buf.Tombstones.Clear();
+        buf.TombstoneOrder.Clear();
+        buf.ReconcileDueTicks = 0;
+        buf.Strokes.Clear();
+
+        var maxId = 0;
+        for (var i = 0; i < parsed.Count && buf.Strokes.Count < MaxStrokesPerBoard; i++)
+        {
+            var st = parsed[i];
+            if (st.Id <= 0) st.Id = i + 1;
+            if (st.Id > maxId) maxId = st.Id;
+            buf.Strokes.Add(st);
+        }
+
+        buf.NextId = Math.Max(buf.NextId, maxId + 1);
+        buf.Revision++;
+        buf.Dirty = true;
+
+        if (ShouldSync(s))
+        {
+            buf.LastPublishTicks = clock.ElapsedTicks;
+            cast.PublishBoardState(key, SerializeBoard(buf, null), buf.Revision, buf.ClearEpoch, new JArray());
+        }
+    }
+
+    private void EnsureSnapshotsLoaded()
+    {
+        if (savedSnapshots is not null) return;
+        savedSnapshots = new List<SavedBoardSnapshot>();
+        try
+        {
+            var path = SnapshotsFilePath();
+            if (!File.Exists(path)) return;
+            var root = JArray.Parse(File.ReadAllText(path, Encoding.UTF8));
+            for (var i = 0; i < root.Count && savedSnapshots.Count < MaxSavedSnapshots; i++)
+            {
+                if (root[i] is not JObject obj) continue;
+                var strokes = obj["s"] as JArray;
+                if (strokes is null || strokes.Count == 0) continue;
+                savedSnapshots.Add(new SavedBoardSnapshot
+                {
+                    Name = obj.Value<string>("name") ?? "Board",
+                    SavedUtc = obj.Value<string>("utc") ?? string.Empty,
+                    StrokeCount = strokes.Count,
+                    Strokes = (JArray)strokes.DeepClone(),
+                });
+            }
+        }
+        catch
+        {
+
+        }
+    }
+
+    private void PersistSnapshots()
+    {
+        try
+        {
+            var dir = Plugin.PluginInterface.ConfigDirectory;
+            if (!dir.Exists) dir.Create();
+            var arr = new JArray();
+            if (savedSnapshots is not null)
+            {
+                for (var i = 0; i < savedSnapshots.Count; i++)
+                {
+                    var snap = savedSnapshots[i];
+                    arr.Add(new JObject
+                    {
+                        ["name"] = snap.Name,
+                        ["utc"] = snap.SavedUtc,
+                        ["s"] = snap.Strokes,
+                    });
+                }
+            }
+            var tmp = SnapshotsFilePath() + ".tmp";
+            File.WriteAllText(tmp, arr.ToString(Newtonsoft.Json.Formatting.None) + "\n", Encoding.UTF8);
+            File.Move(tmp, SnapshotsFilePath(), overwrite: true);
+        }
+        catch
+        {
+
+        }
+    }
 
     public bool HasTextDraft => !string.IsNullOrEmpty(textDraftBoardKey);
     public Vector2 TextDraftAnchor => textDraftAnchor;
@@ -878,6 +1325,7 @@ internal sealed class WhiteboardManager : IDisposable
         buf ??= GetOrCreate(key);
 
         byte[]? readyBgra = null;
+        byte[]? readyInkBgra = null;
         int readyW = 0, readyH = 0, readyRev = 0;
         var readySurface = ScreenPlacement.BoardSurface.MatteWhite;
         var readyFrame = ScreenPlacement.BoardFrameStyle.Aluminum;
@@ -887,6 +1335,7 @@ internal sealed class WhiteboardManager : IDisposable
             if (buf.ReadyBgra is not null)
             {
                 readyBgra = buf.ReadyBgra;
+                readyInkBgra = buf.ReadyInkBgra;
                 readyW = buf.ReadyW;
                 readyH = buf.ReadyH;
                 readyRev = buf.ReadyRev;
@@ -894,6 +1343,7 @@ internal sealed class WhiteboardManager : IDisposable
                 readyFrame = buf.ReadyFrame;
                 readyTray = buf.ReadyTray;
                 buf.ReadyBgra = null;
+                buf.ReadyInkBgra = null;
             }
         }
         if (readyBgra is not null)
@@ -904,6 +1354,9 @@ internal sealed class WhiteboardManager : IDisposable
             old?.Dispose();
             buf.TexW = readyW;
             buf.TexH = readyH;
+            buf.InkBgra = readyInkBgra;
+            buf.InkW = readyW;
+            buf.InkH = readyH;
             buf.LastSurface = readySurface;
             buf.LastFrame = readyFrame;
             buf.LastTray = readyTray;
@@ -972,10 +1425,11 @@ internal sealed class WhiteboardManager : IDisposable
                     Task.Run(() =>
                     {
                         byte[]? bgra = null;
+                        byte[]? inkBgra = null;
                         try
                         {
                             if (!disposed && !targetBuf.Disposed)
-                                bgra = RenderToBgra(snapW, snapH, snapStandalone, snapSurface, snapFrame, snapTray, snapStrokes, snapLive);
+                                (bgra, inkBgra) = RenderBoardBitmaps(snapW, snapH, snapStandalone, snapSurface, snapFrame, snapTray, snapStrokes, snapLive);
                         }
                         catch
                         {
@@ -989,6 +1443,7 @@ internal sealed class WhiteboardManager : IDisposable
                                 if (bgra is not null && !disposed && !targetBuf.Disposed)
                                 {
                                     targetBuf.ReadyBgra = bgra;
+                                    targetBuf.ReadyInkBgra = inkBgra;
                                     targetBuf.ReadyW = snapW;
                                     targetBuf.ReadyH = snapH;
                                     targetBuf.ReadyRev = snapRev;
@@ -1038,7 +1493,7 @@ internal sealed class WhiteboardManager : IDisposable
         Points = new List<Vector2>(s.Points),
     };
 
-    private static byte[] RenderToBgra(
+    private static (byte[] FullBgra, byte[] InkBgra) RenderBoardBitmaps(
         int w,
         int h,
         bool isStandaloneWhiteboard,
@@ -1049,36 +1504,14 @@ internal sealed class WhiteboardManager : IDisposable
         BoardStroke? liveStroke)
     {
         var info = new SKImageInfo(w, h, SKColorType.Bgra8888, SKAlphaType.Unpremul);
-        using var bmp = new SKBitmap(info);
-        using var canvas = new SKCanvas(bmp);
-
-        var (bgTop, bgBot) = surface switch
-        {
-            ScreenPlacement.BoardSurface.Chalkboard => (new SKColor(0x24, 0x37, 0x2C, 0xFF), new SKColor(0x1B, 0x2B, 0x22, 0xFF)),
-            ScreenPlacement.BoardSurface.DarkSlate => (new SKColor(0x1E, 0x24, 0x30, 0xFF), new SKColor(0x14, 0x19, 0x22, 0xFF)),
-            _ => (new SKColor(0xF6, 0xF8, 0xFA, 0xFF), new SKColor(0xE9, 0xED, 0xF2, 0xFF)),
-        };
+        using var inkBmp = new SKBitmap(info);
+        using var inkCanvas = new SKCanvas(inkBmp);
+        inkCanvas.Clear(SKColors.Transparent);
 
         var minDim = MathF.Min(w, h);
         var hasFrame = isStandaloneWhiteboard && frameStyle != ScreenPlacement.BoardFrameStyle.None;
         var border = hasFrame ? Math.Clamp(MathF.Round(minDim * 0.036f), 14f, 28f) : 0f;
         var innerRect = new SKRect(border, border, w - border, h - border);
-
-        if (isStandaloneWhiteboard)
-        {
-            using var bgShader = SKShader.CreateLinearGradient(
-                new SKPoint(0f, 0f),
-                new SKPoint(0f, h),
-                new[] { bgTop, bgBot },
-                null,
-                SKShaderTileMode.Clamp);
-            using var bgPaint = new SKPaint { Shader = bgShader, Style = SKPaintStyle.Fill };
-            canvas.DrawRect(0f, 0f, w, h, bgPaint);
-        }
-        else
-        {
-            canvas.Clear(SKColors.Transparent);
-        }
 
         using var paint = new SKPaint
         {
@@ -1091,29 +1524,121 @@ internal sealed class WhiteboardManager : IDisposable
 
         if (isStandaloneWhiteboard)
         {
-            canvas.Save();
-            canvas.ClipRect(innerRect);
-            canvas.SaveLayer();
+            inkCanvas.Save();
+            inkCanvas.ClipRect(innerRect);
             for (var i = 0; i < strokes.Count; i++)
-                DrawStrokeSkia(canvas, paint, builder, strokes[i], w, h, minDim, isStandaloneWhiteboard: true);
+                DrawStrokeSkia(inkCanvas, paint, builder, strokes[i], w, h, minDim, isStandaloneWhiteboard: true);
             if (liveStroke is not null)
-                DrawStrokeSkia(canvas, paint, builder, liveStroke, w, h, minDim, isStandaloneWhiteboard: true);
-            canvas.Restore();
-            canvas.Restore();
+                DrawStrokeSkia(inkCanvas, paint, builder, liveStroke, w, h, minDim, isStandaloneWhiteboard: true);
+            inkCanvas.Restore();
 
-            if (hasFrame)
-                DrawBoardFrameAndTray(canvas, w, h, minDim, border, innerRect, surface, frameStyle, showTray);
+            var inkBgra = ImageDecode.ToBgra(inkBmp);
+            using var fullBmp = ComposeStandaloneBitmap(w, h, minDim, border, innerRect, surface, frameStyle, showTray, hasFrame, inkBmp);
+            return (ImageDecode.ToBgra(fullBmp), inkBgra);
         }
         else
         {
             for (var i = 0; i < strokes.Count; i++)
-                DrawStrokeSkia(canvas, paint, builder, strokes[i], w, h, minDim, isStandaloneWhiteboard: false);
+                DrawStrokeSkia(inkCanvas, paint, builder, strokes[i], w, h, minDim, isStandaloneWhiteboard: false);
             if (liveStroke is not null)
-                DrawStrokeSkia(canvas, paint, builder, liveStroke, w, h, minDim, isStandaloneWhiteboard: false);
+                DrawStrokeSkia(inkCanvas, paint, builder, liveStroke, w, h, minDim, isStandaloneWhiteboard: false);
+
+            var inkBgra = ImageDecode.ToBgra(inkBmp);
+            return (inkBgra, inkBgra);
+        }
+    }
+
+    private static SKBitmap RenderBoardToSkBitmap(
+        int w,
+        int h,
+        bool isStandaloneWhiteboard,
+        ScreenPlacement.BoardSurface surface,
+        ScreenPlacement.BoardFrameStyle frameStyle,
+        bool showTray,
+        List<BoardStroke> strokes,
+        BoardStroke? liveStroke)
+    {
+        var info = new SKImageInfo(w, h, SKColorType.Bgra8888, SKAlphaType.Unpremul);
+        using var inkBmp = new SKBitmap(info);
+        using var inkCanvas = new SKCanvas(inkBmp);
+        inkCanvas.Clear(SKColors.Transparent);
+
+        var minDim = MathF.Min(w, h);
+        var hasFrame = isStandaloneWhiteboard && frameStyle != ScreenPlacement.BoardFrameStyle.None;
+        var border = hasFrame ? Math.Clamp(MathF.Round(minDim * 0.036f), 14f, 28f) : 0f;
+        var innerRect = new SKRect(border, border, w - border, h - border);
+
+        using var paint = new SKPaint
+        {
+            Style = SKPaintStyle.Stroke,
+            StrokeCap = SKStrokeCap.Round,
+            StrokeJoin = SKStrokeJoin.Round,
+            IsAntialias = true,
+        };
+        using var builder = new SKPathBuilder();
+
+        if (isStandaloneWhiteboard)
+        {
+            inkCanvas.Save();
+            inkCanvas.ClipRect(innerRect);
+            for (var i = 0; i < strokes.Count; i++)
+                DrawStrokeSkia(inkCanvas, paint, builder, strokes[i], w, h, minDim, isStandaloneWhiteboard: true);
+            if (liveStroke is not null)
+                DrawStrokeSkia(inkCanvas, paint, builder, liveStroke, w, h, minDim, isStandaloneWhiteboard: true);
+            inkCanvas.Restore();
+
+            return ComposeStandaloneBitmap(w, h, minDim, border, innerRect, surface, frameStyle, showTray, hasFrame, inkBmp);
         }
 
-        var bgra = ImageDecode.ToBgra(bmp);
-        return bgra;
+        var outBmp = new SKBitmap(info);
+        using var outCanvas = new SKCanvas(outBmp);
+        outCanvas.Clear(SKColors.Transparent);
+        for (var i = 0; i < strokes.Count; i++)
+            DrawStrokeSkia(outCanvas, paint, builder, strokes[i], w, h, minDim, isStandaloneWhiteboard: false);
+        if (liveStroke is not null)
+            DrawStrokeSkia(outCanvas, paint, builder, liveStroke, w, h, minDim, isStandaloneWhiteboard: false);
+        return outBmp;
+    }
+
+    private static SKBitmap ComposeStandaloneBitmap(
+        int w,
+        int h,
+        float minDim,
+        float border,
+        SKRect innerRect,
+        ScreenPlacement.BoardSurface surface,
+        ScreenPlacement.BoardFrameStyle frameStyle,
+        bool showTray,
+        bool hasFrame,
+        SKBitmap inkBmp)
+    {
+        var info = new SKImageInfo(w, h, SKColorType.Bgra8888, SKAlphaType.Unpremul);
+        var bmp = new SKBitmap(info);
+        using var canvas = new SKCanvas(bmp);
+
+        var (bgTop, bgBot) = surface switch
+        {
+            ScreenPlacement.BoardSurface.Chalkboard => (new SKColor(0x24, 0x37, 0x2C, 0xFF), new SKColor(0x1B, 0x2B, 0x22, 0xFF)),
+            ScreenPlacement.BoardSurface.DarkSlate => (new SKColor(0x1E, 0x24, 0x30, 0xFF), new SKColor(0x14, 0x19, 0x22, 0xFF)),
+            _ => (new SKColor(0xF6, 0xF8, 0xFA, 0xFF), new SKColor(0xE9, 0xED, 0xF2, 0xFF)),
+        };
+
+        using var bgShader = SKShader.CreateLinearGradient(
+            new SKPoint(0f, 0f),
+            new SKPoint(0f, h),
+            new[] { bgTop, bgBot },
+            null,
+            SKShaderTileMode.Clamp);
+        using var bgPaint = new SKPaint { Shader = bgShader, Style = SKPaintStyle.Fill };
+        canvas.DrawRect(0f, 0f, w, h, bgPaint);
+
+        using var inkImg = SKImage.FromBitmap(inkBmp);
+        canvas.DrawImage(inkImg, 0f, 0f, SKSamplingOptions.Default);
+
+        if (hasFrame)
+            DrawBoardFrameAndTray(canvas, w, h, minDim, border, innerRect, surface, frameStyle, showTray);
+
+        return bmp;
     }
 
     private static void DrawBoardFrameAndTray(
@@ -1741,8 +2266,12 @@ internal sealed class WhiteboardManager : IDisposable
             lock (buf.RenderLock)
             {
                 buf.ReadyBgra = null;
+                buf.ReadyInkBgra = null;
                 buf.RenderQueued = false;
             }
+            buf.InkBgra = null;
+            buf.InkW = 0;
+            buf.InkH = 0;
             buf.Wrap?.Dispose();
             buf.Wrap = null;
             buf.Dirty = true;
@@ -1766,7 +2295,11 @@ internal sealed class WhiteboardManager : IDisposable
             {
                 buf.Disposed = true;
                 buf.ReadyBgra = null;
+                buf.ReadyInkBgra = null;
             }
+            buf.InkBgra = null;
+            buf.InkW = 0;
+            buf.InkH = 0;
             buf.Wrap?.Dispose();
             buf.Wrap = null;
         }

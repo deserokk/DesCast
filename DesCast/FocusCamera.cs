@@ -89,6 +89,8 @@ internal sealed unsafe class FocusCamera : IDisposable
     private bool hudHovered;
     private bool hidGameUiForFocus;
     private bool? pendingNativeUiVisible;
+    private volatile bool hudPopupOpen;
+    private volatile bool closeHudPopupRequested;
 
     public bool IsFocused => isFocused;
     public bool HoveringInteractable { get; private set; }
@@ -97,6 +99,14 @@ internal sealed unsafe class FocusCamera : IDisposable
     public ImGuiKey ExitKey { get; set; } = ImGuiKey.Escape;
     internal Action<bool>? OnFocusChanged;
     internal bool IsGameUiHidden => pendingNativeUiVisible.HasValue ? !pendingNativeUiVisible.Value : Plugin.GameGui.GameUiHidden;
+    internal void SetHudPopupOpen(bool open) => hudPopupOpen = open;
+
+    internal bool ConsumeCloseHudPopupRequested()
+    {
+        if (!closeHudPopupRequested) return false;
+        closeHudPopupRequested = false;
+        return true;
+    }
 
     internal void ToggleHideGameUi()
     {
@@ -239,9 +249,12 @@ internal sealed unsafe class FocusCamera : IDisposable
         activeBoardDrawing = false;
         textAnchorDragging = false;
         boundBoards?.CancelTextDraft();
+        boundBoards?.CancelEyedropper();
         boundBoards = null;
         hasHoverUv = false;
         hudHovered = false;
+        hudPopupOpen = false;
+        closeHudPopupRequested = false;
         nativeUiHovered = false;
         HoveringInteractable = false;
         ClearHoldState();
@@ -322,6 +335,24 @@ internal sealed unsafe class FocusCamera : IDisposable
         var gameTyping = IsGameTextInputActive();
         if (ExitKey == ImGuiKey.Escape && escJustPressed && !gameTyping)
         {
+            if (hudPopupOpen)
+            {
+                swallowEscAfterExit = true;
+                swallowEscUntilSec = clock.Elapsed.TotalSeconds + 0.25;
+                Plugin.Keys.ClearAll();
+                Plugin.Keys.SetRawValue(VirtualKey.ESCAPE, 0);
+                closeHudPopupRequested = true;
+                return;
+            }
+            if (boundBoards is { EyedropperMode: true })
+            {
+                swallowEscAfterExit = true;
+                swallowEscUntilSec = clock.Elapsed.TotalSeconds + 0.25;
+                Plugin.Keys.ClearAll();
+                Plugin.Keys.SetRawValue(VirtualKey.ESCAPE, 0);
+                boundBoards.CancelEyedropper();
+                return;
+            }
             if (boundBoards is { HasTextDraft: true })
             {
                 swallowEscAfterExit = true;
@@ -623,6 +654,54 @@ internal sealed unsafe class FocusCamera : IDisposable
         var uiClear = captureWindowHovered && !hudHovered && !nativeUiHovered;
 
         hasHoverUv = false;
+        var altDropper = !boards.EyedropperMode && !boards.EraserMode && !boards.TextMode && ImGui.GetIO().KeyAlt;
+        if (boards.EyedropperMode || altDropper)
+        {
+            if (activeBoardDrawing)
+            {
+                activeBoardDrawing = false;
+                boards.EndStroke(target, cast);
+            }
+            textAnchorDragging = false;
+
+            if (mouseValid && uiClear && TryRaycastScreenUv(c, target, mouse, vp, out var eu, out var ev, out _))
+            {
+                hasHoverUv = true;
+                hoverU = eu;
+                hoverV = ev;
+                var hitInk = boards.TrySampleInkColor(target, eu, ev, out var sampledRgb);
+                if (canDrawNow && lmbJustPressed && hitInk)
+                {
+                    boards.ApplySampledColor(target, sampledRgb);
+                    return;
+                }
+
+                if (TryProjectUvToScreen(c, target, vp, eu, ev, out var loupe))
+                {
+                    var dl = ImGui.GetBackgroundDrawList(vp);
+                    var s = Chrome.Scale;
+                    var r = 14f * s;
+                    var dark = ImGui.ColorConvertFloat4ToU32(new Vector4(0f, 0f, 0f, 0.78f));
+                    var light = ImGui.ColorConvertFloat4ToU32(new Vector4(1f, 1f, 1f, 0.92f));
+                    if (hitInk)
+                    {
+                        var col = ImGui.ColorConvertFloat4ToU32(new Vector4(sampledRgb, 1f));
+                        dl.AddCircle(loupe, r, col, 28, MathF.Max(5f, 5.5f * s));
+                    }
+                    else
+                    {
+                        dl.AddCircle(loupe, r, dark, 28, MathF.Max(3f, 3.2f * s));
+                        dl.AddLine(loupe - new Vector2(r * 0.45f, 0f), loupe + new Vector2(r * 0.45f, 0f), light, 1.3f);
+                        dl.AddLine(loupe - new Vector2(0f, r * 0.45f), loupe + new Vector2(0f, r * 0.45f), light, 1.3f);
+                    }
+                    dl.AddCircle(loupe, r + 3.2f * s, dark, 28, 1.4f);
+                    dl.AddCircle(loupe, r + 2.2f * s, light, 28, 1.2f);
+                    dl.AddCircleFilled(loupe, MathF.Max(1.8f, 2f * s), light);
+                }
+            }
+            return;
+        }
+
         if (boards.TextMode)
         {
             if (activeBoardDrawing)
@@ -1483,6 +1562,10 @@ internal sealed class FocusHudWindow : Window
 {
     private readonly Plugin plugin;
     private readonly FocusCamera focus;
+    private readonly Stopwatch hudClock = Stopwatch.StartNew();
+    private string saveNameInput = string.Empty;
+    private string saveStatusMsg = string.Empty;
+    private double saveStatusUntilSec;
 
     public FocusHudWindow(Plugin plugin, FocusCamera focus)
         : base("DesHome Focus##descast-focus-hud")
@@ -1610,8 +1693,13 @@ internal sealed class FocusHudWindow : Window
             ImGui.SameLine(0f, 10f * scale);
             if (Chrome.NeonButton("Request Drawing##focus-req-draw", Neon.Accent))
                 boardCast.RequestDrawAccess(key);
+            ImGui.SameLine(0f, 8f * scale);
+            if (Chrome.IconPill("##focus-save", FontAwesomeIcon.Save, btnBox, Neon.Accent))
+                ImGui.OpenPopup("##wb-save-pop");
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Export PNG / Share code");
             var lockedUiHidden = focus.IsGameUiHidden;
-            ImGui.SameLine(0f, 10f * scale);
+            ImGui.SameLine(0f, 6f * scale);
             if (Chrome.IconPill("##focus-hide-ui", FontAwesomeIcon.EyeSlash, btnBox, lockedUiHidden ? Neon.Amber : Neon.Accent, lit: lockedUiHidden))
                 focus.ToggleHideGameUi();
             if (ImGui.IsItemHovered())
@@ -1619,6 +1707,7 @@ internal sealed class FocusHudWindow : Window
             ImGui.SameLine(0f, 6f * scale);
             if (Chrome.NeonButton("Exit (ESC)##focus-exit", Neon.Red))
                 focus.Exit("exit-button");
+            DrawSavePopup(target, boards, boardCast, canDraw: false, hasStrokes: boards.HasStrokes(target), scale);
             return;
         }
 
@@ -1638,7 +1727,7 @@ internal sealed class FocusHudWindow : Window
                 ((argb >> 8) & 0xFF) / 255f,
                 (argb & 0xFF) / 255f,
                 1f);
-            var active = !boards.EraserMode && !boards.UseCustomColor && boards.PaletteIndex == i;
+            var active = !boards.EraserMode && !boards.EyedropperMode && !boards.UseCustomColor && boards.PaletteIndex == i;
             var swPos = ImGui.GetCursorScreenPos();
             var swSize = new Vector2(btnBox * 0.88f, btnBox);
             if (ImGui.InvisibleButton($"##wb-col-{i}", swSize))
@@ -1646,6 +1735,7 @@ internal sealed class FocusHudWindow : Window
                 boards.PaletteIndex = i;
                 boards.UseCustomColor = false;
                 boards.EraserMode = false;
+                boards.EyedropperMode = false;
                 boards.MarkTextDraftStyleChanged(target);
             }
             var rounding = 6f * scale;
@@ -1660,19 +1750,26 @@ internal sealed class FocusHudWindow : Window
 
         ImGui.SameLine(0f, 5f * scale);
         var customCol = boards.CustomColor;
-        var customActive = !boards.EraserMode && boards.UseCustomColor;
+        var customActive = !boards.EraserMode && !boards.EyedropperMode && boards.UseCustomColor;
         ImGui.SetNextItemWidth(btnBox);
         if (ImGui.ColorEdit3("##wb-custom-col", ref customCol, ImGuiColorEditFlags.NoInputs | ImGuiColorEditFlags.NoLabel))
         {
             boards.CustomColor = customCol;
             boards.UseCustomColor = true;
             boards.EraserMode = false;
+            boards.EyedropperMode = false;
             boards.MarkTextDraftStyleChanged(target);
         }
         if (customActive && ImGui.IsItemHovered())
             ImGui.SetTooltip("Custom marker color (active)");
         else if (ImGui.IsItemHovered())
             ImGui.SetTooltip("Custom marker color");
+
+        ImGui.SameLine(0f, 5f * scale);
+        if (Chrome.IconPill("##wb-palette-toggle", FontAwesomeIcon.Palette, btnBox, Neon.Accent, lit: boards.PaletteOpen))
+            boards.PaletteOpen = !boards.PaletteOpen;
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Custom color palette");
 
         ImGui.SameLine(0f, 10f * scale);
 
@@ -1686,10 +1783,11 @@ internal sealed class FocusHudWindow : Window
 
         ImGui.SameLine(0f, 10f * scale);
 
-        var markerActive = !boards.EraserMode && !boards.TextMode;
+        var markerActive = !boards.EraserMode && !boards.TextMode && !boards.EyedropperMode;
         if (Chrome.IconPill("##wb-marker", FontAwesomeIcon.Pen, btnBox, Neon.Accent, lit: markerActive))
         {
             boards.EraserMode = false;
+            boards.EyedropperMode = false;
             boards.TextMode = false;
             boards.CancelTextDraft(target);
         }
@@ -1703,6 +1801,7 @@ internal sealed class FocusHudWindow : Window
             boards.EraserMode = !boards.EraserMode;
             if (boards.EraserMode)
             {
+                boards.EyedropperMode = false;
                 boards.TextMode = false;
                 boards.CancelTextDraft(target);
             }
@@ -1711,13 +1810,24 @@ internal sealed class FocusHudWindow : Window
             ImGui.SetTooltip("Eraser");
 
         ImGui.SameLine(0f, 5f * scale);
+        if (Chrome.IconPill("##wb-eyedropper", FontAwesomeIcon.EyeDropper, btnBox, Neon.Accent, lit: boards.EyedropperMode))
+            boards.EnterEyedropper();
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Eyedropper (or Alt+Click board)");
+
+        ImGui.SameLine(0f, 5f * scale);
         if (Chrome.IconPill("##wb-text-tool", FontAwesomeIcon.Font, btnBox, Neon.Accent, lit: boards.TextMode))
         {
             boards.TextMode = !boards.TextMode;
             if (boards.TextMode)
+            {
                 boards.EraserMode = false;
+                boards.EyedropperMode = false;
+            }
             else
+            {
                 boards.CancelTextDraft(target);
+            }
         }
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip("Text tool");
@@ -1740,6 +1850,12 @@ internal sealed class FocusHudWindow : Window
             ImGui.SetTooltip(!hasStrokes ? "Board is already clear"
                 : clearCtrl ? "Clear board"
                 : "Hold Ctrl to clear board");
+
+        ImGui.SameLine(0f, 5f * scale);
+        if (Chrome.IconPill("##wb-save", FontAwesomeIcon.Save, btnBox, Neon.Accent))
+            ImGui.OpenPopup("##wb-save-pop");
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Export PNG / Save & Load board");
 
         if (target.Kind == ScreenPlacement.EmitterKind.Video && (isHost || cast.RemotePassed) && cast.Current is { } cur)
         {
@@ -1764,6 +1880,11 @@ internal sealed class FocusHudWindow : Window
         ImGui.SameLine(0f, 6f * scale);
         if (Chrome.NeonButton("Exit (ESC)##wb-exit", Neon.Red))
             focus.Exit("exit-button");
+
+        DrawSavePopup(target, boards, boardCast, canDraw: true, hasStrokes: hasStrokes, scale);
+
+        if (boards.PaletteOpen)
+            DrawCustomPaletteRow(target, boards, btnBox, scale);
 
         if (!boards.TextMode) return;
 
@@ -1880,6 +2001,253 @@ internal sealed class FocusHudWindow : Window
         {
             ImGui.TextColored(Neon.Dim, "Click anywhere on the board to place text");
         }
+    }
+
+    private void DrawCustomPaletteRow(ScreenPlacement target, WhiteboardManager boards, float btnBox, float scale)
+    {
+        ImGui.Separator();
+        ImGui.Spacing();
+
+        var palette = plugin.Config.WhiteboardPalette;
+        while (palette.Count < 12)
+            palette.Add(0u);
+
+        var curArgb = boards.ActiveColorArgb(target);
+        var curRgb24 = curArgb & 0x00FFFFFFu;
+
+        if (Chrome.IconPill("##wb-pal-add", FontAwesomeIcon.Plus, btnBox, Neon.Green))
+        {
+            var slot = -1;
+            for (var i = 0; i < 12; i++)
+            {
+                if (palette[i] == 0u) { slot = i; break; }
+            }
+            if (slot < 0) slot = 11;
+            palette[slot] = 0xFF000000u | curRgb24;
+            plugin.Config.Save();
+        }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Save current color to next empty slot");
+
+        var draw = ImGui.GetWindowDrawList();
+        var swSize = new Vector2(btnBox * 0.88f, btnBox);
+        var rounding = 6f * scale;
+        var shift = ImGui.GetIO().KeyShift;
+
+        for (var i = 0; i < 12; i++)
+        {
+            ImGui.SameLine(0f, 5f * scale);
+            var val = palette[i];
+            var filled = (val & 0xFF000000u) != 0;
+            var swPos = ImGui.GetCursorScreenPos();
+            var clicked = ImGui.InvisibleButton($"##wb-cpal-{i}", swSize);
+            var hovered = ImGui.IsItemHovered();
+            var rightClicked = hovered && ImGui.IsMouseClicked(ImGuiMouseButton.Right);
+
+            if (filled)
+            {
+                var r = ((val >> 16) & 0xFF) / 255f;
+                var g = ((val >> 8) & 0xFF) / 255f;
+                var b = (val & 0xFF) / 255f;
+                var rgb = new Vector3(r, g, b);
+                var active = !boards.EraserMode && !boards.EyedropperMode && boards.UseCustomColor
+                             && MathF.Abs(boards.CustomColor.X - r) < 0.008f
+                             && MathF.Abs(boards.CustomColor.Y - g) < 0.008f
+                             && MathF.Abs(boards.CustomColor.Z - b) < 0.008f;
+
+                if (clicked)
+                {
+                    boards.CustomColor = rgb;
+                    boards.UseCustomColor = true;
+                    boards.EraserMode = false;
+                    boards.EyedropperMode = false;
+                    boards.MarkTextDraftStyleChanged(target);
+                }
+                else if (rightClicked)
+                {
+                    palette[i] = shift ? 0u : (0xFF000000u | curRgb24);
+                    plugin.Config.Save();
+                }
+
+                draw.AddRectFilled(
+                    swPos + new Vector2(2f, 2f),
+                    swPos + swSize - new Vector2(2f, 2f),
+                    ImGui.ColorConvertFloat4ToU32(new Vector4(rgb, 1f)),
+                    rounding);
+                if (active)
+                    draw.AddRect(swPos, swPos + swSize, Neon.U(Neon.Green), rounding, ImDrawFlags.None, MathF.Max(2f, 2f * scale));
+                else
+                    draw.AddRect(swPos + new Vector2(1f, 1f), swPos + swSize - new Vector2(1f, 1f), Neon.U(Neon.EdgeStrong), rounding, ImDrawFlags.None, 1f);
+
+                if (hovered)
+                    ImGui.SetTooltip("Click to use · Right-click to overwrite · Shift+Right-click to clear");
+            }
+            else
+            {
+                if (clicked || rightClicked)
+                {
+                    palette[i] = 0xFF000000u | curRgb24;
+                    plugin.Config.Save();
+                }
+
+                draw.AddRectFilled(swPos + new Vector2(1f, 1f), swPos + swSize - new Vector2(1f, 1f), Neon.U(Neon.Well), rounding);
+                draw.AddRect(swPos + new Vector2(1f, 1f), swPos + swSize - new Vector2(1f, 1f), Neon.U(hovered ? Neon.EdgeStrong : Neon.Edge), rounding, ImDrawFlags.None, 1f);
+                Chrome.IconCentred(swPos, swSize, FontAwesomeIcon.Plus, hovered ? Neon.Body : Neon.Muted);
+
+                if (hovered)
+                    ImGui.SetTooltip("Empty slot · Click to save current color");
+            }
+        }
+    }
+
+    private void DrawSavePopup(
+        ScreenPlacement target,
+        WhiteboardManager boards,
+        CastSync boardCast,
+        bool canDraw,
+        bool hasStrokes,
+        float scale)
+    {
+        var popupOpen = ImGui.BeginPopup("##wb-save-pop");
+        focus.SetHudPopupOpen(popupOpen);
+        if (!popupOpen) return;
+
+        if (focus.ConsumeCloseHudPopupRequested())
+        {
+            focus.SetHudPopupOpen(false);
+            ImGui.CloseCurrentPopup();
+            ImGui.EndPopup();
+            return;
+        }
+
+        if (ImGui.IsWindowHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem))
+            focus.SetHudHovered(true);
+
+        var ctrl = ImGui.GetIO().KeyCtrl;
+
+        Chrome.SectionLabel("Export");
+        if (Chrome.NeonButton("Export PNG##wb-exp-png", Neon.Accent))
+        {
+            boards.ExportBoardPng(target, out _, out var msg);
+            SetSaveStatus(msg);
+        }
+        ImGui.SameLine(0f, 6f * scale);
+        if (Chrome.NeonButton("Open Folder##wb-exp-dir", Neon.Accent))
+        {
+            try
+            {
+                var dir = WhiteboardManager.GetExportDirectory();
+                Process.Start(new ProcessStartInfo { FileName = dir, UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                SetSaveStatus($"Could not open folder: {ex.Message}");
+            }
+        }
+
+        ImGui.Spacing();
+        if (Chrome.NeonButton("Copy Share Code##wb-exp-code", Neon.Accent, disabled: !hasStrokes))
+        {
+            if (boards.TryBuildShareCode(target, out var code, out var msg))
+                ImGui.SetClipboardText(code);
+            SetSaveStatus(msg);
+        }
+        if (canDraw)
+        {
+            var importNeedsCtrl = hasStrokes;
+            var importArmed = !importNeedsCtrl || ctrl;
+            ImGui.SameLine(0f, 6f * scale);
+            if (Chrome.NeonButton("Import Code##wb-imp-code", importNeedsCtrl ? Neon.Amber : Neon.Green,
+                                  primary: importNeedsCtrl && ctrl, disabled: !importArmed))
+            {
+                var raw = ImGui.GetClipboardText() ?? string.Empty;
+                boards.TryImportShareCode(target, raw, boardCast, out var msg);
+                SetSaveStatus(msg);
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip(importNeedsCtrl && !ctrl
+                    ? "Hold Ctrl to replace the current board with clipboard code"
+                    : "Paste and load a DesHome board code from clipboard");
+        }
+
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.Spacing();
+
+        Chrome.SectionLabel("Saved Boards");
+        ImGui.SetNextItemWidth(170f * scale);
+        ImGui.InputTextWithHint("##wb-save-name", "Board name...", ref saveNameInput, 48);
+        ImGui.SameLine(0f, 6f * scale);
+        if (Chrome.NeonButton("Save##wb-save-snap", Neon.Green, disabled: !hasStrokes))
+        {
+            if (boards.SaveBoardSnapshot(target, saveNameInput, out var msg))
+                saveNameInput = string.Empty;
+            SetSaveStatus(msg);
+        }
+
+        var snaps = boards.GetSavedSnapshots();
+        if (snaps.Count == 0)
+        {
+            ImGui.TextColored(Neon.Dim, "No saved boards yet.");
+        }
+        else
+        {
+            ImGui.Spacing();
+            var listH = MathF.Min(180f * scale, snaps.Count * 30f * scale + 8f * scale);
+            if (ImGui.BeginChild("##wb-snap-list", new Vector2(280f * scale, listH), false))
+            {
+                var rowBox = MathF.Round(22f * scale);
+                for (var i = 0; i < snaps.Count; i++)
+                {
+                    var snap = snaps[i];
+                    ImGui.AlignTextToFramePadding();
+                    ImGui.TextColored(Neon.Body, $"{Chrome.Fit(snap.Name, 145f * scale)}");
+                    ImGui.SameLine(0f, 4f * scale);
+                    ImGui.TextColored(Neon.Muted, $"({snap.StrokeCount})");
+
+                    var rightOffset = (canDraw ? 84f : 28f) * scale;
+                    ImGui.SameLine(MathF.Max(160f * scale, ImGui.GetWindowContentRegionMax().X - rightOffset));
+                    if (canDraw)
+                    {
+                        var loadArmed = !hasStrokes || ctrl;
+                        if (Chrome.NeonButton($"Load##wb-ld-{i}", hasStrokes ? Neon.Amber : Neon.Accent, disabled: !loadArmed))
+                        {
+                            boards.LoadBoardSnapshot(target, i, boardCast, out var msg);
+                            SetSaveStatus(msg);
+                        }
+                        if (ImGui.IsItemHovered())
+                            ImGui.SetTooltip(hasStrokes && !ctrl
+                                ? "Hold Ctrl to replace the current board"
+                                : $"Load \"{snap.Name}\" onto this board");
+                        ImGui.SameLine(0f, 4f * scale);
+                    }
+
+                    if (Chrome.IconPill($"##wb-del-{i}", FontAwesomeIcon.Trash, rowBox, Neon.Red, disabled: !ctrl))
+                    {
+                        boards.DeleteSavedSnapshot(i);
+                        SetSaveStatus($"Deleted \"{snap.Name}\".");
+                        break;
+                    }
+                    if (ImGui.IsItemHovered())
+                        ImGui.SetTooltip(ctrl ? "Delete saved board" : "Hold Ctrl to delete");
+                }
+            }
+            ImGui.EndChild();
+        }
+
+        if (saveStatusMsg.Length > 0 && hudClock.Elapsed.TotalSeconds < saveStatusUntilSec)
+        {
+            ImGui.Spacing();
+            ImGui.TextColored(Neon.Green, saveStatusMsg);
+        }
+
+        ImGui.EndPopup();
+    }
+
+    private void SetSaveStatus(string msg)
+    {
+        saveStatusMsg = msg;
+        saveStatusUntilSec = hudClock.Elapsed.TotalSeconds + 3.5;
     }
 
     private static readonly string[] FontLabels = BuildFontLabels();
