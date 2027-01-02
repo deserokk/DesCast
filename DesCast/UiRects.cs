@@ -104,6 +104,11 @@ internal static unsafe class UiRects
     private static bool IsPartyList(string name)
         => name == "_PartyList";
 
+    private static bool IsNonInteractiveHud(string name)
+        => name.StartsWith(GaugePrefix, StringComparison.Ordinal)
+        || IsTargetInfo(name)
+        || name == "_ParameterWidget";
+
     private static int CollectActionBarButtons(AtkUnitBase* unit, Span<Vector4> into)
     {
         const int firstSlot = 9, lastSlot = 20;
@@ -176,8 +181,9 @@ internal static unsafe class UiRects
                 else if (listed || isWindow) produced = CollectPaintedNodes(unit, scratch);
 
                 sb.AppendLine(
-                    $"{name,-28} vis={unit->IsVisible,-5} alpha={unit->Alpha,-4} scale={unit->Scale:0.00} " +
-                    $"pos=({unit->X},{unit->Y}) root={unit->RootNode->Width}x{unit->RootNode->Height} " +
+                    $"{name,-28} vis={unit->IsVisible,-5} vflags=0x{unit->VisibilityFlags:X} hidec={unit->UiFlagsHideCount} " +
+                    $"rvis={((unit->RootNode->NodeFlags & NodeFlags.Visible) != 0 ? "y" : "n")} alpha={unit->Alpha,-4} " +
+                    $"scale={unit->Scale:0.00} pos=({unit->X},{unit->Y}) root={unit->RootNode->Width}x{unit->RootNode->Height} " +
                     $"window={(isWindow ? "y" : "n")} listed={(listed ? "y" : "n")} rects={produced}");
 
                 for (var r = 0; r < produced && r < 4; r++)
@@ -192,7 +198,7 @@ internal static unsafe class UiRects
         return sb.ToString();
     }
 
-    public static int Collect(Span<Vector4> into, float viewportW, float viewportH)
+    public static int Collect(Span<Vector4> into, float viewportW, float viewportH, bool interactiveOnly = false)
     {
         var count = 0;
         try
@@ -206,6 +212,8 @@ internal static unsafe class UiRects
             {
                 var unit = units->Entries[i].Value;
                 if (unit == null || !unit->IsVisible || unit->RootNode == null) continue;
+                if (unit->UiFlagsHideCount > 0) continue;
+                if ((unit->RootNode->NodeFlags & NodeFlags.Visible) == 0 || unit->RootNode->Alpha_2 == 0) continue;
                 if (unit->Scale == 0f || unit->Alpha == 0) continue;
 
                 var name = unit->NameString;
@@ -217,6 +225,7 @@ internal static unsafe class UiRects
                              || name.StartsWith(GaugePrefix, StringComparison.Ordinal)
                              || Array.IndexOf(Hud, name) >= 0;
                 if (!wanted) continue;
+                if (interactiveOnly && !isWindow && IsNonInteractiveHud(name)) continue;
 
                 if (IsActionBar(name))
                 {
@@ -224,7 +233,7 @@ internal static unsafe class UiRects
                     continue;
                 }
 
-                if (IsTargetInfo(name) || IsPartyList(name))
+                if (IsTargetInfo(name) || IsPartyList(name) || name.StartsWith(GaugePrefix, StringComparison.Ordinal))
                 {
                     count += CollectPaintedNodes(unit, into[count..]);
                     continue;

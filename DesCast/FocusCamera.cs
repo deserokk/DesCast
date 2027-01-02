@@ -486,7 +486,7 @@ internal sealed unsafe class FocusCamera : IDisposable
         {
             var mx = mouse.X - vp.Pos.X;
             var my = mouse.Y - vp.Pos.Y;
-            var rectCount = UiRects.Collect(uiRectsScratch, vp.Size.X, vp.Size.Y);
+            var rectCount = UiRects.Collect(uiRectsScratch, vp.Size.X, vp.Size.Y, interactiveOnly: true);
             var hitUi = false;
             for (var i = 0; i < rectCount; i++)
             {
