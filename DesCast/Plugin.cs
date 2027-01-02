@@ -395,7 +395,7 @@ public sealed class Plugin : IDalamudPlugin
         Casts = new CastManager(Relay, LogVideo, DropCastContent);
         Boards.WarmUpAsync();
         WarmUpJitAsync();
-        Cast.OnBoardStateReceived = (key, strokes, rev) => Boards.ApplyRemoteBoard(key, strokes, rev);
+        Cast.OnBoardStateReceived = (key, strokes, rev, ce, hasCe, rm) => Boards.ApplyRemoteBoard(key, strokes, rev, ce, hasCe, rm, Cast.LocalTag);
         Cast.OnCastSourceChanged = _ =>
         {
             if (Game.GetLocation() is { } loc)
@@ -1264,6 +1264,7 @@ public sealed class Plugin : IDalamudPlugin
         {
             castRoom = Relay.Room;
             Casts.OnRoomChanged();
+            Boards.ClearHouse();
             lock (prefetchLock) prefetchedSources.Clear();
             screenFade.Clear();
             screenPowerAnim.Clear();
@@ -1299,6 +1300,7 @@ public sealed class Plugin : IDalamudPlugin
             FillScreensHere(hereLoc, relayScreensScratch);
             EvaluatePriorityGroups(relayScreensScratch);
             TickIdleTvAutoOff(hereLoc, relayScreensScratch);
+            Boards.Tick(relayScreensScratch, Cast);
         }
         else
         {
@@ -2337,7 +2339,7 @@ public sealed class Plugin : IDalamudPlugin
         Lights.ClearAll();
         Collisions.ClearAll();
         Doors.Clear();
-        Boards.ClearHouse();
+        Boards.ReleaseTextures();
         ResetEntryTracking();
     }
 

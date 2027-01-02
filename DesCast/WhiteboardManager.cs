@@ -18,6 +18,9 @@ internal sealed class WhiteboardManager : IDisposable
     private const int MaxCanvasEdge = 1024;
     private const int MinCanvasEdge = 256;
     private const int MaxStrokesPerBoard = 120;
+    private const int MaxTombstonesPerBoard = 96;
+    private const double ReconcileDelayMs = 400.0;
+    private const double ReconcileCooldownMs = 1200.0;
     private const float MinAppendStepUv = 0.0035f;
     private const float SimplifyEpsilonUv = 0.0022f;
     private const double LiveDragPublishIntervalMs = 550.0;
@@ -85,6 +88,11 @@ internal sealed class WhiteboardManager : IDisposable
         public readonly List<BoardStroke> Strokes = new();
         public int NextId = 1;
         public int Revision;
+        public int ClearEpoch;
+        public readonly HashSet<string> Tombstones = new(StringComparer.Ordinal);
+        public readonly Queue<string> TombstoneOrder = new();
+        public long ReconcileDueTicks;
+        public long LastReconcileTicks;
         public bool Dirty = true;
         public ScreenPlacement.BoardSurface LastSurface = ScreenPlacement.BoardSurface.MatteWhite;
         public ScreenPlacement.BoardFrameStyle LastFrame = ScreenPlacement.BoardFrameStyle.Aluminum;
@@ -324,7 +332,7 @@ internal sealed class WhiteboardManager : IDisposable
         if (ShouldSync(s))
         {
             buf.LastPublishTicks = clock.ElapsedTicks;
-            cast.PublishBoardState(key, SerializeBoard(buf, null), buf.Revision);
+            cast.PublishBoardState(key, SerializeBoard(buf, null), buf.Revision, buf.ClearEpoch, SerializeTombstones(buf));
         }
     }
 
@@ -528,7 +536,18 @@ internal sealed class WhiteboardManager : IDisposable
             {
                 buf.LastPublishTicks = clock.ElapsedTicks;
                 buf.Revision++;
-                cast.PublishBoardState(key, SerializeBoard(buf, activeStroke), buf.Revision);
+                var liveSnap = new BoardStroke
+                {
+                    Id = activeStroke.Id,
+                    AuthorTag = activeStroke.AuthorTag,
+                    ColorArgb = activeStroke.ColorArgb,
+                    WidthNorm = activeStroke.WidthNorm,
+                    IsEraser = activeStroke.IsEraser,
+                    Points = activeStroke.Points.Count > 2
+                        ? SimplifyRdp(activeStroke.Points, SimplifyEpsilonUv)
+                        : activeStroke.Points,
+                };
+                cast.PublishBoardState(key, SerializeBoard(buf, liveSnap), buf.Revision, buf.ClearEpoch, SerializeTombstones(buf));
             }
         }
     }
@@ -561,7 +580,7 @@ internal sealed class WhiteboardManager : IDisposable
         if (ShouldSync(s))
         {
             buf.LastPublishTicks = clock.ElapsedTicks;
-            cast.PublishBoardState(key, SerializeBoard(buf, null), buf.Revision);
+            cast.PublishBoardState(key, SerializeBoard(buf, null), buf.Revision, buf.ClearEpoch, SerializeTombstones(buf));
         }
     }
 
@@ -585,14 +604,16 @@ internal sealed class WhiteboardManager : IDisposable
 
         if (removeIdx < 0) return;
 
+        var removed = buf.Strokes[removeIdx];
         buf.Strokes.RemoveAt(removeIdx);
+        AddTombstone(buf, StrokeKey(removed));
         buf.Revision++;
         buf.Dirty = true;
 
         if (ShouldSync(s))
         {
             buf.LastPublishTicks = clock.ElapsedTicks;
-            cast.PublishBoardState(key, SerializeBoard(buf, null), buf.Revision);
+            cast.PublishBoardState(key, SerializeBoard(buf, null), buf.Revision, buf.ClearEpoch, SerializeTombstones(buf));
         }
     }
 
@@ -619,7 +640,11 @@ internal sealed class WhiteboardManager : IDisposable
         }
 
         var buf = GetOrCreate(key);
+        buf.ClearEpoch++;
         buf.Strokes.Clear();
+        buf.Tombstones.Clear();
+        buf.TombstoneOrder.Clear();
+        buf.ReconcileDueTicks = 0;
         buf.Revision++;
         buf.Dirty = true;
 
@@ -632,28 +657,174 @@ internal sealed class WhiteboardManager : IDisposable
         if (ShouldSync(s))
         {
             buf.LastPublishTicks = clock.ElapsedTicks;
-            cast.PublishBoardState(key, new JArray(), buf.Revision);
+            cast.PublishBoardState(key, new JArray(), buf.Revision, buf.ClearEpoch, new JArray());
         }
     }
 
-    public void ApplyRemoteBoard(string key, JArray strokesJson, int rev)
+    private static string StrokeKey(BoardStroke s) => $"{s.AuthorTag}:{s.Id}";
+
+    private static void AddTombstone(BoardBuffer buf, string tKey)
+    {
+        if (string.IsNullOrEmpty(tKey)) return;
+        if (buf.Tombstones.Add(tKey))
+        {
+            buf.TombstoneOrder.Enqueue(tKey);
+            while (buf.TombstoneOrder.Count > MaxTombstonesPerBoard)
+                buf.Tombstones.Remove(buf.TombstoneOrder.Dequeue());
+        }
+        var colon = tKey.LastIndexOf(':');
+        if (colon >= 0 && colon + 1 < tKey.Length
+            && int.TryParse(tKey[(colon + 1)..], NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedId))
+        {
+            buf.NextId = Math.Max(buf.NextId, parsedId + 1);
+        }
+    }
+
+    private static JArray SerializeTombstones(BoardBuffer buf)
+    {
+        var arr = new JArray();
+        foreach (var t in buf.Tombstones)
+            arr.Add(t);
+        return arr;
+    }
+
+    public void ApplyRemoteBoard(
+        string key,
+        JArray strokesJson,
+        int rev,
+        int clearEpoch,
+        bool hasClearEpoch,
+        JArray? tombstonesJson,
+        string localTag)
     {
         if (string.IsNullOrEmpty(key)) return;
         var buf = GetOrCreate(key);
-        if (rev > 0 && rev < buf.Revision && strokesJson.Count > 0) return;
+
+        if (hasClearEpoch && clearEpoch < buf.ClearEpoch)
+            return;
+
+        if (strokesJson.Count == 0)
+        {
+            buf.ClearEpoch = hasClearEpoch ? Math.Max(buf.ClearEpoch, clearEpoch) : buf.ClearEpoch + 1;
+            buf.Strokes.Clear();
+            buf.Tombstones.Clear();
+            buf.TombstoneOrder.Clear();
+            buf.ReconcileDueTicks = 0;
+            buf.Revision = Math.Max(buf.Revision, rev) + 1;
+            buf.Dirty = true;
+            return;
+        }
+
+        if (hasClearEpoch && clearEpoch > buf.ClearEpoch)
+        {
+            buf.ClearEpoch = clearEpoch;
+            buf.Strokes.Clear();
+            buf.Tombstones.Clear();
+            buf.TombstoneOrder.Clear();
+            buf.ReconcileDueTicks = 0;
+        }
+
+        if (tombstonesJson is not null)
+        {
+            for (var i = 0; i < tombstonesJson.Count; i++)
+            {
+                var t = tombstonesJson[i].Value<string>();
+                if (!string.IsNullOrEmpty(t))
+                    AddTombstone(buf, t);
+            }
+        }
 
         var parsed = DeserializeBoard(strokesJson);
-        buf.Strokes.Clear();
+        var incomingKeys = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = 0; i < parsed.Count; i++)
+        {
+            var sk = StrokeKey(parsed[i]);
+            if (!buf.Tombstones.Contains(sk))
+                incomingKeys.Add(sk);
+        }
+
+        for (var i = buf.Strokes.Count - 1; i >= 0; i--)
+        {
+            if (buf.Tombstones.Contains(StrokeKey(buf.Strokes[i])))
+                buf.Strokes.RemoveAt(i);
+        }
+
+        var existingIdx = new Dictionary<string, int>(buf.Strokes.Count, StringComparer.Ordinal);
+        for (var i = 0; i < buf.Strokes.Count; i++)
+            existingIdx[StrokeKey(buf.Strokes[i])] = i;
+
         var maxId = 0;
         for (var i = 0; i < parsed.Count; i++)
         {
-            buf.Strokes.Add(parsed[i]);
-            if (parsed[i].Id > maxId) maxId = parsed[i].Id;
+            var p = parsed[i];
+            if (p.Id > maxId) maxId = p.Id;
+            var sk = StrokeKey(p);
+            if (buf.Tombstones.Contains(sk)) continue;
+            if (existingIdx.TryGetValue(sk, out var idx))
+            {
+                buf.Strokes[idx] = p;
+            }
+            else
+            {
+                existingIdx[sk] = buf.Strokes.Count;
+                buf.Strokes.Add(p);
+            }
         }
 
+        while (buf.Strokes.Count > MaxStrokesPerBoard)
+            buf.Strokes.RemoveAt(0);
+
         buf.NextId = Math.Max(buf.NextId, maxId + 1);
-        buf.Revision = Math.Max(buf.Revision, rev);
+        buf.Revision = Math.Max(buf.Revision, rev) + 1;
         buf.Dirty = true;
+
+        if (!string.IsNullOrEmpty(localTag) && buf.ReconcileDueTicks == 0)
+        {
+            var sinceLastMs = (clock.ElapsedTicks - buf.LastReconcileTicks) * 1000.0 / Stopwatch.Frequency;
+            if (sinceLastMs >= ReconcileCooldownMs)
+            {
+                for (var i = 0; i < buf.Strokes.Count; i++)
+                {
+                    var s = buf.Strokes[i];
+                    if (string.Equals(s.AuthorTag, localTag, StringComparison.Ordinal)
+                        && !incomingKeys.Contains(StrokeKey(s)))
+                    {
+                        buf.ReconcileDueTicks = clock.ElapsedTicks
+                            + (long)(Stopwatch.Frequency * (ReconcileDelayMs / 1000.0));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    public void Tick(IReadOnlyList<ScreenPlacement> screens, CastSync cast)
+    {
+        if (boards.Count == 0) return;
+        var now = clock.ElapsedTicks;
+        foreach (var (key, buf) in boards)
+        {
+            if (buf.ReconcileDueTicks <= 0 || now < buf.ReconcileDueTicks) continue;
+            buf.ReconcileDueTicks = 0;
+
+            ScreenPlacement? matched = null;
+            for (var i = 0; i < screens.Count; i++)
+            {
+                if (string.Equals(screens[i].BoardStateKey(), key, StringComparison.OrdinalIgnoreCase))
+                {
+                    matched = screens[i];
+                    break;
+                }
+            }
+
+            if (matched is not null && ShouldSync(matched))
+            {
+                buf.LastReconcileTicks = now;
+                buf.LastPublishTicks = now;
+                buf.Revision++;
+                cast.PublishBoardState(key, SerializeBoard(buf, null), buf.Revision, buf.ClearEpoch, SerializeTombstones(buf));
+            }
+        }
     }
 
     public void OnTrackChanged(IReadOnlyList<ScreenPlacement> screens, CastSync cast)
@@ -1551,6 +1722,30 @@ internal sealed class WhiteboardManager : IDisposable
             keep[index] = true;
             SimplifyRdpRange(pts, first, index, epsSq, keep);
             SimplifyRdpRange(pts, index, last, epsSq, keep);
+        }
+    }
+
+    public void ReleaseTextures()
+    {
+        activeStroke = null;
+        activeBoardKey = string.Empty;
+        bridgeStroke = null;
+        bridgeBoardKey = string.Empty;
+        bridgeRev = 0;
+        textDraftBoardKey = string.Empty;
+        textDraftContent = string.Empty;
+        textDraftJustOpened = false;
+        textCaretDirty = true;
+        foreach (var buf in boards.Values)
+        {
+            lock (buf.RenderLock)
+            {
+                buf.ReadyBgra = null;
+                buf.RenderQueued = false;
+            }
+            buf.Wrap?.Dispose();
+            buf.Wrap = null;
+            buf.Dirty = true;
         }
     }
 

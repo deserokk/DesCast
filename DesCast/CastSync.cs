@@ -183,7 +183,9 @@ public sealed class CastSync
     private long doorStampMs;
     private long doorId;
 
-    private readonly Dictionary<string, (int Rev, JArray Strokes)> boardStates = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, (int Rev, int ClearEpoch, JArray Strokes, JArray Tombstones)> boardStates = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> recentBoardNonces = new(StringComparer.Ordinal);
+    private readonly Queue<string> recentBoardNonceOrder = new();
     private long boardStampMs;
     private long boardId;
 
@@ -199,7 +201,7 @@ public sealed class CastSync
     public long RelayNowMs() => relay.NowMs();
 
     public string LocalTag => relay.Tag;
-    public Action<string, JArray, int>? OnBoardStateReceived;
+    public Action<string, JArray, int, int, bool, JArray?>? OnBoardStateReceived;
     public Action<string>? OnCastSourceChanged;
 
     public bool BarrierActive => barrierSeq is not null;
@@ -765,13 +767,14 @@ public sealed class CastSync
         return false;
     }
 
-    public void PublishBoardState(string key, JArray strokes, int rev)
+    public void PublishBoardState(string key, JArray strokes, int rev, int clearEpoch = 0, JArray? tombstones = null)
     {
         if (key.Length == 0) return;
 
         var copy = (JArray)strokes.DeepClone();
         TrimBoardToBudget(copy);
-        boardStates[key] = (rev, copy);
+        var rmCopy = tombstones is not null ? (JArray)tombstones.DeepClone() : new JArray();
+        boardStates[key] = (rev, clearEpoch, copy, rmCopy);
 
         if (!relay.Live) return;
         PublishAllBoards(key);
@@ -782,6 +785,14 @@ public sealed class CastSync
 
         var maxPayloadBytes = Math.Max(7000, MaxPublishBytes - 4096);
 
+        var nonce = Nonce();
+        if (recentBoardNonces.Add(nonce))
+        {
+            recentBoardNonceOrder.Enqueue(nonce);
+            while (recentBoardNonceOrder.Count > 64)
+                recentBoardNonces.Remove(recentBoardNonceOrder.Dequeue());
+        }
+
         JObject BuildPayload()
         {
             var map = new JObject();
@@ -789,15 +800,18 @@ public sealed class CastSync
             foreach (var (k, v) in boardStates)
             {
                 if (v.Strokes.Count > 0) hasAnyStrokes = true;
-                map[k] = new JObject
+                var boardObj = new JObject
                 {
                     ["r"] = v.Rev,
                     ["s"] = v.Strokes,
                 };
+                if (v.ClearEpoch > 0) boardObj["ce"] = v.ClearEpoch;
+                if (v.Tombstones.Count > 0) boardObj["rm"] = v.Tombstones;
+                map[k] = boardObj;
             }
             return new JObject
             {
-                ["n"] = Nonce(),
+                ["n"] = nonce,
                 ["by"] = relay.Tag,
                 ["persist"] = hasAnyStrokes,
                 ["b"] = map,
@@ -844,14 +858,20 @@ public sealed class CastSync
     {
         if (!AcceptStamp(ev, ref boardStampMs, ref boardId)) return;
 
+        var nonce = ev.Data.Value<string>("n");
+        if (!string.IsNullOrEmpty(nonce) && recentBoardNonces.Remove(nonce)) return;
+
         if (ev.Data["b"] is not JObject map) return;
         foreach (var prop in map.Properties())
         {
             if (prop.Name.Length == 0 || prop.Value is not JObject entry) continue;
             var rev = entry.Value<int?>("r") ?? 0;
+            var hasCe = entry["ce"] is not null;
+            var ce = entry.Value<int?>("ce") ?? 0;
+            var rm = entry["rm"] as JArray;
             var strokes = entry["s"] as JArray ?? new JArray();
-            boardStates[prop.Name] = (rev, (JArray)strokes.DeepClone());
-            OnBoardStateReceived?.Invoke(prop.Name, strokes, rev);
+            boardStates[prop.Name] = (rev, ce, (JArray)strokes.DeepClone(), rm is not null ? (JArray)rm.DeepClone() : new JArray());
+            OnBoardStateReceived?.Invoke(prop.Name, strokes, rev, ce, hasCe, rm);
             if (boardStates.Count >= 64) break;
         }
     }
@@ -1928,6 +1948,8 @@ public sealed class CastSync
         doorId = 0;
 
         boardStates.Clear();
+        recentBoardNonces.Clear();
+        recentBoardNonceOrder.Clear();
         boardStampMs = 0;
         boardId = 0;
 
