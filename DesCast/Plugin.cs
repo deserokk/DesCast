@@ -1391,6 +1391,7 @@ public sealed class Plugin : IDalamudPlugin
 
             if (nowMs - lastActive >= TvIdleAutoOffMs + jitterMs)
             {
+                if (!CanDriveHere(Game.GetLocation())) continue;
                 SetPower(s, false);
                 tvLastActiveMs.Remove(key);
                 Log.Information($"[tv] auto-off after 1h idle: \"{s.Name}\"");
@@ -2859,6 +2860,15 @@ public sealed class Plugin : IDalamudPlugin
 
     internal bool IsHostOrEditorHere(GameView.HouseLocation? loc)
     {
+        if (loc is { } activeLoc && RelayRoomForHere.Length > 0)
+        {
+            var activeHid = activeLoc.Id.ToString();
+            var activeRoom = Rooms.FindRoom(RelayRoomForHere);
+            if (activeRoom is not null && string.Equals(activeRoom.HouseId, activeHid, StringComparison.Ordinal))
+                return activeRoom.Mine || activeRoom.CanEdit;
+            if (string.Equals(Rooms.MyRoomIdFor(activeHid), RelayRoomForHere, StringComparison.Ordinal))
+                return true;
+        }
         if (Game.CanPlaceHere()) return true;
         if (loc is { } here)
         {
@@ -2873,6 +2883,9 @@ public sealed class Plugin : IDalamudPlugin
         }
         return false;
     }
+
+    internal bool CanDriveHere(GameView.HouseLocation? loc)
+        => IsHostOrEditorHere(loc) || Cast.RemotePassed;
 
     private void DrawHouseLightMarkers(GameView.HouseLocation location)
     {
@@ -4692,6 +4705,11 @@ public sealed class Plugin : IDalamudPlugin
     private void PowerCommand(string verb)
     {
         var location = Game.GetLocation();
+        if (!CanDriveHere(location))
+        {
+            Chat.Print("DesHome: only the room owner or an editor can switch devices on or off (unless the remote is passed).");
+            return;
+        }
 
         var mine = CommandCandidates(location);
 
@@ -4734,18 +4752,38 @@ public sealed class Plugin : IDalamudPlugin
         switch (verb[0].ToLowerInvariant())
         {
             case "pause":
+                if (!CanDriveHere(Game.GetLocation()))
+                {
+                    Chat.Print("DesHome: only the room owner or an editor can control playback (unless the remote is passed).");
+                    return;
+                }
                 Report(Cast.PauseCast(), "paused for the room.");
                 return;
 
             case "resume":
+                if (!CanDriveHere(Game.GetLocation()))
+                {
+                    Chat.Print("DesHome: only the room owner or an editor can control playback (unless the remote is passed).");
+                    return;
+                }
                 Report(Cast.ResumeCast(), "starting the room's clock again.");
                 return;
 
             case "stop":
+                if (!CanDriveHere(Game.GetLocation()))
+                {
+                    Chat.Print("DesHome: only the room owner or an editor can control playback (unless the remote is passed).");
+                    return;
+                }
                 Report(Cast.StopCast(), "taken off the wall for everybody.");
                 return;
 
             case "seek":
+                if (!CanDriveHere(Game.GetLocation()))
+                {
+                    Chat.Print("DesHome: only the room owner or an editor can control playback (unless the remote is passed).");
+                    return;
+                }
                 if (!TryParseTime(rest, out var ms))
                 {
                     Chat.Print("DesHome: give a time, like 1:23 or 83.");
@@ -4756,6 +4794,11 @@ public sealed class Plugin : IDalamudPlugin
                 return;
 
             case "next":
+                if (!CanDriveHere(Game.GetLocation()))
+                {
+                    Chat.Print("DesHome: only the room owner or an editor can control playback (unless the remote is passed).");
+                    return;
+                }
                 Report(Cast.NextInQueue(), "moving on to the next one in the list.");
                 return;
 
@@ -4763,6 +4806,12 @@ public sealed class Plugin : IDalamudPlugin
             case "queue":
                 QueueCommand(verb[0], rest);
                 return;
+        }
+
+        if (!CanDriveHere(Game.GetLocation()))
+        {
+            Chat.Print("DesHome: only the room owner or an editor can control playback (unless the remote is passed).");
+            return;
         }
 
         var music = verb[0].Equals("music", StringComparison.OrdinalIgnoreCase);
@@ -4846,6 +4895,11 @@ public sealed class Plugin : IDalamudPlugin
 
         if (!play && rest.Equals("clear", StringComparison.OrdinalIgnoreCase))
         {
+            if (!CanDriveHere(Game.GetLocation()))
+            {
+                Chat.Print("DesHome: only the room owner or an editor can clear the queue (unless the remote is passed).");
+                return;
+            }
             queue.Clear();
             Chat.Print("DesHome: the list is empty.");
             return;
@@ -4865,6 +4919,18 @@ public sealed class Plugin : IDalamudPlugin
                            + (queue.IndexOf(item.Source) == at ? "  (on now)" : string.Empty));
 
             if (queue.Bucket) Chat.Print("DesHome: anybody in the room may add to this.");
+            return;
+        }
+
+        if (play && !CanDriveHere(Game.GetLocation()))
+        {
+            Chat.Print("DesHome: only the room owner or an editor can control playback (unless the remote is passed).");
+            return;
+        }
+
+        if (!play && !CanDriveHere(Game.GetLocation()) && !queue.Bucket)
+        {
+            Chat.Print("DesHome: only the room owner or an editor can add to the queue right now.");
             return;
         }
 

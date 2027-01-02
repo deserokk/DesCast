@@ -51,12 +51,13 @@ public sealed class RemoteWindow : Window
         }
 
         plugin.TargetHere(out var location, out _);
-        var canDrive = plugin.Game.CanPlaceHere() || plugin.Cast.RemotePassed;
+        var isHost = plugin.IsHostOrEditorHere(location);
+        var canDrive = isHost || plugin.Cast.RemotePassed;
 
         Neon.Push();
         using (Chrome.PushSurface())
         {
-            DrawSongs(location, canDrive);
+            DrawSongs(location, isHost, canDrive);
         }
         Neon.Pop();
     }
@@ -238,7 +239,7 @@ public sealed class RemoteWindow : Window
             dragging = false;
         }
 
-        var isHost = plugin.Game.CanPlaceHere();
+        var isHost = plugin.IsHostOrEditorHere(location);
         var passed = plugin.Cast.RemotePassed;
         var canDrive = isHost || passed;
         var devicesHereCount = location is { } loc ? plugin.DeviceCountHere(loc) : 0;
@@ -262,15 +263,14 @@ public sealed class RemoteWindow : Window
         draw.AddRectFilled(new Vector2(barX, barY), new Vector2(barX + barW, barY + barH),
                            Neon.U(accent with { W = 0.55f }), 999f);
 
-        DrawPowerRow(l, at, draw, accent);
+        DrawPowerRow(l, at, draw, canDrive, accent);
         DrawPosition(l, at, draw, cast, canDrive, accent);
         DrawTransport(l, cast, canDrive, location, accent);
         DrawAddRow(l, cast, canDrive, location, accent);
         Chrome.Rule(new Vector2(at.X + l.Pad, at.Y + l.YRule), l.Inner);
         DrawVolumeRow(l, at, draw, accent);
         DrawHandRow(l, passed, canDrive, isHost, accent);
-        var isDrawHost = plugin.IsHostOrEditorHere(location);
-        DrawTelestratorRow(l, location, isDrawHost, accent);
+        DrawTelestratorRow(l, location, isHost, accent);
 
         DrawStatus(l, at, draw, location, devicesHereCount);
         DrawBodyMenu(location);
@@ -350,19 +350,20 @@ public sealed class RemoteWindow : Window
         }
     }
 
-    private void DrawPowerRow(RemoteLayout l, Vector2 at, ImDrawListPtr draw, Vector4 accent)
+    private void DrawPowerRow(RemoteLayout l, Vector2 at, ImDrawListPtr draw, bool canDrive, Vector4 accent)
     {
         var on = device?.Powered ?? false;
 
         ImGui.SetCursorPos(new Vector2(l.Col0, l.YPower));
         if (Chrome.IconPill("pwr", FontAwesomeIcon.PowerOff, l.Unit, accent,
-                            disabled: device is null, lit: on)
-            && device is not null)
+                            disabled: device is null || !canDrive, lit: on)
+            && device is not null && canDrive)
             plugin.TogglePower(device);
 
         if (Hovered())
             ImGui.SetTooltip(device is null
                 ? "Look at a screen first"
+                : !canDrive ? "Ask the room owner to pass the remote"
                 : on ? $"Switch “{Short(device.Name)}” off"
                      : $"Switch “{Short(device.Name)}” on");
 
@@ -484,7 +485,7 @@ public sealed class RemoteWindow : Window
             return;
         }
 
-        var isHost = plugin.Game.CanPlaceHere();
+        var isHost = plugin.IsHostOrEditorHere(location);
         var passed = plugin.Cast.RemotePassed;
         var canDrive = isHost || passed;
         var usable = canDrive && total > 0;
@@ -566,9 +567,10 @@ public sealed class RemoteWindow : Window
 
                 ImGui.SetCursorPos(new Vector2(x, y));
                 if (Chrome.IconPill("adv-pp", paused ? FontAwesomeIcon.Play : FontAwesomeIcon.Pause,
-                                    btn, Neon.Green, lit: paused))
+                                    btn, Neon.Green, disabled: !canDrive, lit: paused)
+                    && canDrive)
                     Report(paused ? ActiveCast.ResumeCast() : ActiveCast.PauseCast());
-                Tip(paused ? "Play" : "Pause");
+                Tip(canDrive ? (paused ? "Play" : "Pause") : "Ask the room owner to pass the remote");
                 x += btn + g;
 
                 ImGui.SetCursorPos(new Vector2(x, y));
@@ -800,13 +802,13 @@ public sealed class RemoteWindow : Window
                      : "Repeat: OFF — click to loop the queue");
 
         ImGui.SetCursorPos(new Vector2(l.Col1, l.YAdd));
-        var cannotAdd = CannotAdd(location);
+        var cannotOpen = CannotOpenQueue(location);
         if (Chrome.IconPill("add", FontAwesomeIcon.Plus, l.Unit, accent,
-                            disabled: cannotAdd is not null))
+                            disabled: cannotOpen is not null))
         {
             OpenQueueFor(device);
         }
-        Tip(cannotAdd ?? "Open Queue Manager");
+        Tip(cannotOpen ?? "Open Queue Manager");
 
         ImGui.SetCursorPos(new Vector2(l.Col2, l.YAdd));
         if (Chrome.IconPill("next", FontAwesomeIcon.StepForward, l.Unit, accent,
@@ -855,13 +857,14 @@ public sealed class RemoteWindow : Window
     {
         ImGui.SetCursorPos(new Vector2(l.Col0, l.YHand));
         if (Chrome.IconPill("take", passed ? FontAwesomeIcon.Undo : FontAwesomeIcon.HandPaper,
-                            l.Unit, accent, disabled: !(isHost || passed), lit: passed))
+                            l.Unit, accent, disabled: !isHost, lit: passed)
+            && isHost)
             Report(plugin.Cast.SetRemotePassed(!passed));
 
         Tip(isHost
             ? (passed ? "Take the remote back" : "Pass the remote to the room")
-            : (passed ? "Remote passed to the room — click to hand it back"
-                      : "Only the house owner can pass the remote"));
+            : (passed ? "Remote is passed to the room"
+                      : "Only the room owner or an editor can pass the remote"));
 
         var qCount = ActiveCast.Queue.Items.Count;
         var playingIdx = ActiveCast.Current is { } curCast ? ActiveCast.Queue.IndexOf(curCast.Source) : -1;
@@ -1069,7 +1072,7 @@ public sealed class RemoteWindow : Window
         ImGui.EndPopup();
     }
 
-    private void DrawSongs(GameView.HouseLocation? location, bool canDrive)
+    private void DrawSongs(GameView.HouseLocation? location, bool isHost, bool canDrive)
     {
         if (!songsOpen)
         {
@@ -1311,7 +1314,7 @@ public sealed class RemoteWindow : Window
                         ImGui.Separator();
                         ImGui.Spacing();
 
-                        var cannotAdd = CannotAdd(location);
+                        var cannotAdd = CannotAdd(location, canDrive);
                         var ready = preview is { Reading: false, Failure: null, Count: > 0 };
 
                         if (Chrome.NeonButton("Add to queue", Neon.Accent, primary: false,
@@ -1375,7 +1378,7 @@ public sealed class RemoteWindow : Window
                         }
 
                         ImGui.Spacing();
-                        DrawQueue(canDrive, location);
+                        DrawQueue(isHost, canDrive, location);
                     }
                 }
                 ImGui.EndChild();
@@ -1433,7 +1436,7 @@ public sealed class RemoteWindow : Window
         ImGui.EndChild();
     }
 
-    private void DrawQueue(bool canDrive, GameView.HouseLocation? location)
+    private void DrawQueue(bool isHost, bool canDrive, GameView.HouseLocation? location)
     {
         var queue = QueueCast.Queue;
         var count = queue.Items.Count;
@@ -1443,29 +1446,32 @@ public sealed class RemoteWindow : Window
         var toggleY = ImGui.GetCursorPosY();
 
         var bucket = queue.Bucket;
+        if (!isHost) ImGui.BeginDisabled();
         if (Chrome.Toggle("##bucket", ref bucket)) queue.SetBucket(bucket);
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip(
-                "Everybody in the room gets this window, and can take their own items back "
-                + "out.\nPlay, skip and reordering stay with whoever is holding the remote.\n"
-                + "Pause is everybody's either way.");
+        if (!isHost) ImGui.EndDisabled();
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip(isHost
+                ? "Everybody in the room gets this window, and can take their own items back "
+                  + "out.\nPlay, skip and reordering stay with whoever is holding the remote."
+                : "Only the room owner or an editor can change who may add.");
         ImGui.SameLine(0f, 8f * Chrome.Scale);
         ImGui.SetCursorPosY(toggleY + labelOffY);
-        ImGui.TextUnformatted("Let everyone add");
+        if (isHost) ImGui.TextUnformatted("Let everyone add");
+        else ImGui.TextDisabled("Let everyone add");
 
         var autoplay = queue.Autoplay;
         ImGui.SameLine(0f, 18f * Chrome.Scale);
         ImGui.SetCursorPosY(toggleY);
-        if (!canDrive) ImGui.BeginDisabled();
+        if (!isHost) ImGui.BeginDisabled();
         if (Chrome.Toggle("##autoplay", ref autoplay)) queue.SetAutoplay(autoplay);
-        if (!canDrive) ImGui.EndDisabled();
+        if (!isHost) ImGui.EndDisabled();
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip(canDrive
+            ImGui.SetTooltip(isHost
                 ? "Continuously run this queue against UTC time, even when entering an empty room."
-                : "Ask the house owner to pass the remote to change Autoplay.");
+                : "Only the room owner or an editor can change Autoplay.");
         ImGui.SameLine(0f, 8f * Chrome.Scale);
         ImGui.SetCursorPosY(toggleY + labelOffY);
-        if (canDrive) ImGui.TextUnformatted("Autoplay (UTC)");
+        if (isHost) ImGui.TextUnformatted("Autoplay (UTC)");
         else ImGui.TextDisabled("Autoplay (UTC)");
 
         ImGui.SetCursorPosY(toggleY + toggleLine + 6f * Chrome.Scale);
@@ -1673,7 +1679,7 @@ public sealed class RemoteWindow : Window
     {
         var favs = ActiveFavorites;
         var isMusic = QueuePrefix();
-        var cannotAdd = CannotAdd(location);
+        var cannotAdd = CannotAdd(location, canDrive);
         var canAdd = cannotAdd is null;
         var cannotCastFav = CannotCast(location, queueDevice);
         var showPlay = canDrive && queueDevice is not null && location is not null;
@@ -1807,7 +1813,7 @@ public sealed class RemoteWindow : Window
     {
         var savedQueues = ActiveSavedCollections;
         var isMusic = QueuePrefix();
-        var cannotAdd = CannotAdd(location);
+        var cannotAdd = CannotAdd(location, canDrive);
         var canAdd = cannotAdd is null;
         var cannotCastSq = CannotCast(location, queueDevice);
         var showPlay = canDrive && queueDevice is not null && location is not null;
@@ -2213,11 +2219,18 @@ public sealed class RemoteWindow : Window
     private static string Short(string name)
         => name.Length <= 28 ? name : name[..27] + "…";
 
-    private string? CannotAdd(GameView.HouseLocation? location)
+    private string? CannotOpenQueue(GameView.HouseLocation? location)
     {
         if (location is null) return "(only inside a house)";
         if (plugin.RelayRoomForHere.Length == 0) return "(share this room first)";
         if (!plugin.Relay.Live) return "(not connected)";
+        return null;
+    }
+
+    private string? CannotAdd(GameView.HouseLocation? location, bool canDrive)
+    {
+        if (CannotOpenQueue(location) is { } openErr) return openErr;
+        if (!canDrive && !QueueCast.Queue.Bucket) return "Only editors can add right now";
         return null;
     }
 

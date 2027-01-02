@@ -378,6 +378,8 @@ public sealed class RelayClient : IDisposable, ICastRelay
                     {
                         System.Net.HttpStatusCode.Unauthorized =>
                             "The relay would not accept your identity, so nothing was sent.",
+                        System.Net.HttpStatusCode.Forbidden =>
+                            "Only the room owner or an editor can do that right now.",
                         System.Net.HttpStatusCode.NotFound => NoSuchRoom,
                         System.Net.HttpStatusCode.TooManyRequests =>
                             "Sending too fast — the relay asked us to slow down, and kept asking.",

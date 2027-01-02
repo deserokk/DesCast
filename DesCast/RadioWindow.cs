@@ -117,7 +117,7 @@ public sealed class RadioWindow : Window
             dragging = false;
         }
 
-        var isHost = plugin.Game.CanPlaceHere();
+        var isHost = plugin.IsHostOrEditorHere(location);
         var passed = plugin.Cast.RemotePassed;
         var canDrive = isHost || passed;
         var s = Chrome.Scale;
@@ -238,11 +238,13 @@ public sealed class RadioWindow : Window
 
         var pwrOn = device?.Powered ?? false;
         ImGui.SetCursorPos(new Vector2(x, deckY));
-        if (Chrome.IconPill("rpwr", FontAwesomeIcon.PowerOff, unit, accent, disabled: device is null, lit: pwrOn)
-            && device is not null)
+        if (Chrome.IconPill("rpwr", FontAwesomeIcon.PowerOff, unit, accent, disabled: device is null || !canDrive, lit: pwrOn)
+            && device is not null && canDrive)
             plugin.TogglePower(device);
         if (Hovered())
-            ImGui.SetTooltip(device is null ? "No radio nearby" : pwrOn ? $"Switch “{Short(device.Name)}” off" : $"Switch “{Short(device.Name)}” on");
+            ImGui.SetTooltip(device is null ? "No radio nearby"
+                : !canDrive ? "Ask the room owner to pass the remote"
+                : pwrOn ? $"Switch “{Short(device.Name)}” off" : $"Switch “{Short(device.Name)}” on");
         x += unit + gap;
 
         var live = !isBoosting && ActiveCast.Current is not null;
