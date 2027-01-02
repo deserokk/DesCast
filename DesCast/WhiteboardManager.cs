@@ -111,6 +111,7 @@ internal sealed class WhiteboardManager : IDisposable
         public bool IsStamp;
         public string StampId = string.Empty;
         public float StampRotationDeg;
+        public bool StampFlipX;
         public List<Vector2> Points = new();
     }
 
@@ -228,6 +229,7 @@ internal sealed class WhiteboardManager : IDisposable
     public int StampIndex { get; set; }
     public int StampSizeIndex { get; set; } = 1;
     public float StampRotationDeg { get; set; }
+    public bool StampFlipX { get; set; }
     public bool EyedropperMode { get; set; }
     public bool PaletteOpen { get; set; }
     public int TextFontIndex { get; set; }
@@ -266,6 +268,7 @@ internal sealed class WhiteboardManager : IDisposable
             StampId = ActiveStampId(),
             TextAnchor = ClampUv(uv),
             StampRotationDeg = ((StampRotationDeg % 360f) + 360f) % 360f,
+            StampFlipX = StampFlipX,
         };
         if (buf.Strokes.Count >= MaxStrokesPerBoard)
             buf.Strokes.RemoveAt(0);
@@ -1569,6 +1572,7 @@ internal sealed class WhiteboardManager : IDisposable
         IsStamp = s.IsStamp,
         StampId = s.StampId,
         StampRotationDeg = s.StampRotationDeg,
+        StampFlipX = s.StampFlipX,
         Points = new List<Vector2>(s.Points),
     };
 
@@ -2303,10 +2307,10 @@ internal sealed class WhiteboardManager : IDisposable
             var shadowCol = luma < 40f
                 ? new SKColor(0xFF, 0xFF, 0xFF, 0x70)
                 : new SKColor(0x00, 0x00, 0x00, 0x99);
-            DrawStampLayerSkia(canvas, shape, cx + shadowOff, cy + shadowOff, radius, stroke.StampRotationDeg, shadowCol);
+            DrawStampLayerSkia(canvas, shape, cx + shadowOff, cy + shadowOff, radius, stroke.StampRotationDeg, stroke.StampFlipX, shadowCol);
         }
 
-        DrawStampLayerSkia(canvas, shape, cx, cy, radius, stroke.StampRotationDeg, new SKColor(stroke.ColorArgb));
+        DrawStampLayerSkia(canvas, shape, cx, cy, radius, stroke.StampRotationDeg, stroke.StampFlipX, new SKColor(stroke.ColorArgb));
     }
 
     private static void DrawStampLayerSkia(
@@ -2316,6 +2320,7 @@ internal sealed class WhiteboardManager : IDisposable
         float cy,
         float radius,
         float rotationDeg,
+        bool flipX,
         SKColor color)
     {
         var pad = radius * 1.25f;
@@ -2324,6 +2329,8 @@ internal sealed class WhiteboardManager : IDisposable
         canvas.Translate(cx, cy);
         if (MathF.Abs(rotationDeg) > 0.01f)
             canvas.RotateDegrees(rotationDeg);
+        if (flipX)
+            canvas.Scale(-1f, 1f);
 
         using var fillPaint = new SKPaint
         {
@@ -2405,6 +2412,7 @@ internal sealed class WhiteboardManager : IDisposable
         float radius,
         string stampId,
         float rotationDeg,
+        bool flipX,
         uint colorU32,
         uint cutoutU32)
     {
@@ -2412,10 +2420,15 @@ internal sealed class WhiteboardManager : IDisposable
         var rad = rotationDeg * (MathF.PI / 180f);
         var cos = MathF.Cos(rad);
         var sin = MathF.Sin(rad);
+        var sx = flipX ? -1f : 1f;
 
-        Vector2 Xform(Vector2 v) => new(
-            center.X + (v.X * cos - v.Y * sin) * radius,
-            center.Y + (v.X * sin + v.Y * cos) * radius);
+        Vector2 Xform(Vector2 v)
+        {
+            var vx = v.X * sx;
+            return new(
+                center.X + (vx * cos - v.Y * sin) * radius,
+                center.Y + (vx * sin + v.Y * cos) * radius);
+        }
 
         void RenderImGuiPrims(List<StampPrim> prims, uint col)
         {
@@ -2570,6 +2583,7 @@ internal sealed class WhiteboardManager : IDisposable
             };
             var rot = ((int)MathF.Round(s.StampRotationDeg) % 360 + 360) % 360;
             if (rot != 0) obj["rot"] = rot;
+            if (s.StampFlipX) obj["fx"] = 1;
             return obj;
         }
 
@@ -2654,6 +2668,7 @@ internal sealed class WhiteboardManager : IDisposable
                     StampId = stampRaw.ToLowerInvariant(),
                     TextAnchor = new Vector2(sxInt / 1000f, syInt / 1000f),
                     StampRotationDeg = rotInt,
+                    StampFlipX = (obj.Value<int?>("fx") ?? 0) != 0,
                 });
                 continue;
             }

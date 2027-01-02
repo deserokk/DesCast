@@ -818,6 +818,9 @@ internal sealed unsafe class FocusCamera : IDisposable
                 if (MathF.Abs(wheel) > 0.001f)
                     boards.RotateStampStep(wheel > 0f ? 1 : -1);
 
+                if (!windowInactive && ImGui.IsMouseClicked(ImGuiMouseButton.Right))
+                    boards.StampFlipX = !boards.StampFlipX;
+
                 WhiteboardManager.GetInnerClipUv(target, out var padU, out var padV);
                 su = Math.Clamp(su, padU, 1f - padU);
                 sv = Math.Clamp(sv, padV, 1f - padV);
@@ -850,7 +853,7 @@ internal sealed unsafe class FocusCamera : IDisposable
                         ? ImGui.ColorConvertFloat4ToU32(new Vector4(1f, 1f, 1f, 0.40f))
                         : ImGui.ColorConvertFloat4ToU32(new Vector4(0f, 0f, 0f, 0.40f));
                     WhiteboardManager.DrawStampImGui(
-                        dl, ghostPos, radiusPx, boards.ActiveStampId(), boards.StampRotationDeg, ghostCol, cutoutCol);
+                        dl, ghostPos, radiusPx, boards.ActiveStampId(), boards.StampRotationDeg, boards.StampFlipX, ghostCol, cutoutCol);
                 }
             }
             return;
@@ -2118,7 +2121,7 @@ internal sealed class FocusHudWindow : Window
 
             var center = pos + sz * 0.5f;
             var ink = selected ? activeColU32 : bodyColU32;
-            WhiteboardManager.DrawStampImGui(draw, center, btnBox * 0.34f, id, 0f, ink, wellColU32);
+            WhiteboardManager.DrawStampImGui(draw, center, btnBox * 0.34f, id, 0f, boards.StampFlipX, ink, wellColU32);
 
             if (hovered)
                 ImGui.SetTooltip(label);
@@ -2140,6 +2143,12 @@ internal sealed class FocusHudWindow : Window
             boards.StampRotationDeg = 0f;
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip("Scroll wheel on board to rotate · Click to reset to 0°");
+
+        ImGui.SameLine(0f, 4f * scale);
+        if (Chrome.NeonButton("Flip##wb-st-flip", Neon.Accent, primary: boards.StampFlipX))
+            boards.StampFlipX = !boards.StampFlipX;
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Mirror stamp horizontally · Right-click on board to flip");
     }
 
     private void DrawCustomPaletteRow(ScreenPlacement target, WhiteboardManager boards, float btnBox, float scale)
