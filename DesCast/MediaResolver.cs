@@ -48,6 +48,19 @@ public sealed class MediaListing
     public bool CanBeScheduled => TotalSeconds > 0 && Items.All(i => i.Shape == MediaShape.Timelined);
 }
 
+public sealed class StoryboardSpec
+{
+    public int CellWidth { get; init; }
+    public int CellHeight { get; init; }
+    public int Rows { get; init; }
+    public int Columns { get; init; }
+    public double CellIntervalSeconds { get; init; }
+    public IReadOnlyList<(string Url, double StartSec, double DurationSec)> Sheets { get; init; }
+        = Array.Empty<(string, double, double)>();
+    public IReadOnlyDictionary<string, string> Headers { get; init; }
+        = new Dictionary<string, string>();
+}
+
 public sealed class ResolvedStream
 {
 
@@ -64,6 +77,8 @@ public sealed class ResolvedStream
     public double Fps { get; init; }
 
     public bool IsLive { get; init; }
+
+    public StoryboardSpec? Storyboard { get; init; }
 
     public IReadOnlyDictionary<string, string> Headers { get; init; }
         = new Dictionary<string, string>();
@@ -719,6 +734,8 @@ internal sealed class MediaResolver
 
         if (!wantVideo) video = null;
 
+        var headers = HeadersFrom(root);
+
         return new ResolvedStream
         {
             VideoUrl = video,
@@ -728,8 +745,76 @@ internal sealed class MediaResolver
             Height = height,
             Fps = fps,
             IsLive = live,
+            Storyboard = wantVideo && !live ? ParseStoryboard(root, headers) : null,
             ExpiresAt = ExpiryOf(video) ?? ExpiryOf(audio),
-            Headers = HeadersFrom(root),
+            Headers = headers,
+        };
+    }
+
+    private static StoryboardSpec? ParseStoryboard(JObject root, IReadOnlyDictionary<string, string> headers)
+    {
+        if (root["formats"] is not JArray formats) return null;
+
+        JObject? best = null;
+        var bestW = -1;
+        foreach (var token in formats)
+        {
+            if (token is not JObject f) continue;
+            var ext = f.Value<string>("ext") ?? string.Empty;
+            var fid = f.Value<string>("format_id") ?? string.Empty;
+            if (!string.Equals(ext, "mhtml", StringComparison.OrdinalIgnoreCase)
+                && !fid.StartsWith("sb", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var w = f.Value<int?>("width") ?? 0;
+            var h = f.Value<int?>("height") ?? 0;
+            var rows = f.Value<int?>("rows") ?? 0;
+            var cols = f.Value<int?>("columns") ?? 0;
+            if (w <= 0 || h <= 0 || rows <= 0 || cols <= 0) continue;
+            if (f["fragments"] is not JArray frags || frags.Count == 0) continue;
+
+            var fitsCap = w <= 320;
+            var bestFitsCap = bestW > 0 && bestW <= 320;
+            if (best is null
+                || (fitsCap && !bestFitsCap)
+                || (fitsCap == bestFitsCap && w > bestW))
+            {
+                best = f;
+                bestW = w;
+            }
+        }
+
+        if (best is null || best["fragments"] is not JArray bestFrags) return null;
+
+        var cellW = best.Value<int>("width");
+        var cellH = best.Value<int>("height");
+        var cellRows = best.Value<int>("rows");
+        var cellCols = best.Value<int>("columns");
+        var sheets = new List<(string Url, double StartSec, double DurationSec)>(bestFrags.Count);
+        var startSec = 0.0;
+
+        for (var i = 0; i < bestFrags.Count; i++)
+        {
+            if (bestFrags[i] is not JObject frag) continue;
+            var url = frag.Value<string>("url") ?? string.Empty;
+            var dur = frag.Value<double?>("duration") ?? 0.0;
+            if (url.Length == 0 || dur <= 0.01) continue;
+            sheets.Add((url, startSec, dur));
+            startSec += dur;
+        }
+
+        if (sheets.Count == 0) return null;
+        var interval = Math.Max(0.01, sheets[0].DurationSec / Math.Max(1, cellRows * cellCols));
+
+        return new StoryboardSpec
+        {
+            CellWidth = cellW,
+            CellHeight = cellH,
+            Rows = cellRows,
+            Columns = cellCols,
+            CellIntervalSeconds = interval,
+            Sheets = sheets,
+            Headers = headers,
         };
     }
 

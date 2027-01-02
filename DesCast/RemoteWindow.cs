@@ -100,6 +100,13 @@ public sealed class RemoteWindow : Window
 
     private long scrubMs;
 
+    private bool advancedSeekOpen;
+    private bool advDragging;
+    private float advDragAnchorMouseX;
+    private long advDragAnchorMs;
+
+    internal bool IsAdvancedSeekOpen => advancedSeekOpen;
+
     private long? pendingSeekMs;
 
     private double settleLeft;
@@ -421,12 +428,15 @@ public sealed class RemoteWindow : Window
         var stripX = l.Pad + l.BezelPad;
         var stripY = l.YBezel + l.BezelPad + l.Line + MathF.Round(4f * Chrome.Scale);
         var stripW = l.Inner - l.BezelPad * 2f;
+        var expandSize = l.StripH;
+        var expandGap = MathF.Round(5f * Chrome.Scale);
+        var barW = MathF.Max(20f, stripW - expandSize - expandGap);
         ImGui.SetCursorPos(new Vector2(stripX, stripY));
 
         var usable = cast is not null && total > 0 && canDrive;
         var frac = total > 0 ? Math.Clamp((float)(scrubMs / (double)total), 0f, 1f) : 0f;
 
-        Chrome.ScrubStrip("##scrub", stripW, l.StripH, frac, accent, usable,
+        Chrome.ScrubStrip("##scrub", barW, l.StripH, frac, accent, usable,
                           out var nextFrac, out var stripActive, out var stripReleased);
 
         if (usable && stripActive)
@@ -444,6 +454,276 @@ public sealed class RemoteWindow : Window
             : total <= 0 ? "No length is known for this one"
             : canDrive ? "Drag to move the room's position"
             : "Take the remote to move the position");
+
+        var canExpand = cast is not null && total > 0;
+        ImGui.SetCursorPos(new Vector2(stripX + barW + expandGap, stripY));
+        if (Chrome.IconPill("adv-seek", FontAwesomeIcon.ArrowsLeftRight, expandSize, accent,
+                            disabled: !canExpand, lit: advancedSeekOpen, subtle: !advancedSeekOpen)
+            && canExpand)
+            advancedSeekOpen = !advancedSeekOpen;
+
+        Tip(!canExpand ? "Play a video to use advanced seek"
+            : advancedSeekOpen ? "Collapse advanced seek bar"
+            : "Expand wide seek bar with frame preview");
+    }
+
+    public void DrawAdvancedSeekBar()
+    {
+        if (!advancedSeekOpen) return;
+
+        plugin.TargetHere(out var location, out _);
+        ResolveDevice(location);
+
+        var cast = ActiveCast.Current;
+        var total = cast is null ? 0 : TotalMs(cast);
+        if (cast is null || total <= 0)
+        {
+            Flush(force: false);
+            advDragging = false;
+            advancedSeekOpen = false;
+            return;
+        }
+
+        var isHost = plugin.Game.CanPlaceHere();
+        var passed = plugin.Cast.RemotePassed;
+        var canDrive = isHost || passed;
+        var usable = canDrive && total > 0;
+        var paused = cast.HeldAtMs is not null;
+        var room = pendingSeekMs ?? ActiveCast.PositionMs;
+        if (!dragging && !advDragging) scrubMs = room;
+
+        Flush(force: false);
+
+        var scale = Chrome.Scale;
+        var vp = ImGui.GetMainViewport();
+        var pad = MathF.Round(10f * scale);
+        var btn = MathF.Round(24f * scale);
+        var scrubH = MathF.Round(22f * scale);
+        var barWinW = Math.Clamp(vp.Size.X * 0.62f, 520f * scale, 940f * scale);
+        var barWinH = pad * 2f + btn + MathF.Round(8f * scale) + scrubH;
+        var winX = vp.Pos.X + (vp.Size.X - barWinW) * 0.5f;
+        var winY = vp.Pos.Y + vp.Size.Y - barWinH - MathF.Round(18f * scale);
+        var accent = Neon.Accent;
+
+        ImGui.SetNextWindowPos(new Vector2(winX, winY), ImGuiCond.Always);
+        ImGui.SetNextWindowSize(new Vector2(barWinW, barWinH), ImGuiCond.Always);
+
+        const ImGuiWindowFlags flags =
+            ImGuiWindowFlags.NoDecoration
+            | ImGuiWindowFlags.NoMove
+            | ImGuiWindowFlags.NoResize
+            | ImGuiWindowFlags.NoSavedSettings
+            | ImGuiWindowFlags.NoFocusOnAppearing
+            | ImGuiWindowFlags.NoNav;
+
+        Neon.Push();
+        try
+        {
+            using var surface = Chrome.PushSurface();
+            ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
+            ImGui.PushStyleColor(ImGuiCol.WindowBg, Vector4.Zero);
+            ImGui.PushStyleColor(ImGuiCol.Border, Vector4.Zero);
+            var opened = ImGui.Begin("##descast-adv-seek", flags);
+            ImGui.PopStyleColor(2);
+            ImGui.PopStyleVar();
+
+            if (opened)
+            {
+                if (ImGui.IsWindowHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem))
+                    plugin.Focus.SetHudHovered(true);
+
+                var at = ImGui.GetWindowPos();
+                var size = new Vector2(barWinW, barWinH);
+                var draw = ImGui.GetWindowDrawList();
+                var rounding = Chrome.WindowRounding;
+
+                draw.AddRectFilled(at, at + size, Neon.U(Neon.Chassis), rounding);
+                draw.AddRect(at, at + size, Neon.U(Neon.EdgeStrong), rounding, ImDrawFlags.None, MathF.Max(1f, scale));
+
+                var accentBarW = 36f * scale;
+                var accentBarH = MathF.Max(2f, 2f * scale);
+                draw.AddRectFilled(
+                    new Vector2(at.X + (size.X - accentBarW) * 0.5f, at.Y + 4f * scale),
+                    new Vector2(at.X + (size.X + accentBarW) * 0.5f, at.Y + 4f * scale + accentBarH),
+                    Neon.U(accent with { W = 0.55f }),
+                    999f);
+
+                var x = pad;
+                var y = pad;
+                var g = MathF.Round(5f * scale);
+
+                ImGui.SetCursorPos(new Vector2(x, y));
+                if (Chrome.NeonButton("-30s##adv-b30", accent, disabled: !canDrive) && canDrive)
+                    Want((pendingSeekMs ?? ActiveCast.PositionMs) - 30_000, total);
+                Tip(canDrive ? "Back 30 seconds" : "Ask the house owner to pass the remote");
+                x += ImGui.GetItemRectSize().X + g;
+
+                ImGui.SetCursorPos(new Vector2(x, y));
+                if (Chrome.IconPill("adv-b10", FontAwesomeIcon.Backward, btn, accent, disabled: !canDrive) && canDrive)
+                    Want((pendingSeekMs ?? ActiveCast.PositionMs) - SkipMs, total);
+                Tip(canDrive ? "Back 10 seconds" : "Ask the house owner to pass the remote");
+                x += btn + g;
+
+                ImGui.SetCursorPos(new Vector2(x, y));
+                if (Chrome.IconPill("adv-pp", paused ? FontAwesomeIcon.Play : FontAwesomeIcon.Pause,
+                                    btn, Neon.Green, lit: paused))
+                    Report(paused ? ActiveCast.ResumeCast() : ActiveCast.PauseCast());
+                Tip(paused ? "Play" : "Pause");
+                x += btn + g;
+
+                ImGui.SetCursorPos(new Vector2(x, y));
+                if (Chrome.IconPill("adv-f10", FontAwesomeIcon.Forward, btn, accent, disabled: !canDrive) && canDrive)
+                    Want((pendingSeekMs ?? ActiveCast.PositionMs) + SkipMs, total);
+                Tip(canDrive ? "Forward 10 seconds" : "Ask the house owner to pass the remote");
+                x += btn + g;
+
+                ImGui.SetCursorPos(new Vector2(x, y));
+                if (Chrome.NeonButton("+30s##adv-f30", accent, disabled: !canDrive) && canDrive)
+                    Want((pendingSeekMs ?? ActiveCast.PositionMs) + 30_000, total);
+                Tip(canDrive ? "Forward 30 seconds" : "Ask the house owner to pass the remote");
+                x += ImGui.GetItemRectSize().X + MathF.Round(12f * scale);
+
+                var shownMs = Math.Clamp(scrubMs, 0, total);
+                var readout = Clock(shownMs) + "  /  " + Clock(total);
+                using (Chrome.PushLabelFont())
+                {
+                    var rs = ImGui.CalcTextSize(readout);
+                    var ry = at.Y + y + (btn - rs.Y) * 0.5f;
+                    draw.AddText(new Vector2(at.X + x, ry), Neon.U(Neon.Body), readout);
+                    x += rs.X + MathF.Round(12f * scale);
+
+                    if (canDrive)
+                    {
+                        var hint = "Hold Shift for fine scrub";
+                        var hs = ImGui.CalcTextSize(hint);
+                        if (x + hs.X < barWinW - pad - btn - g)
+                            draw.AddText(new Vector2(at.X + x, ry), Neon.U(Neon.Muted), hint);
+                    }
+                }
+
+                ImGui.SetCursorPos(new Vector2(barWinW - pad - btn, y));
+                if (Chrome.IconPill("adv-close", FontAwesomeIcon.Times, btn, accent, subtle: true))
+                {
+                    advancedSeekOpen = false;
+                    Flush(force: true);
+                }
+                Tip("Collapse advanced seek bar");
+
+                var scrubY = pad + btn + MathF.Round(8f * scale);
+                var scrubW = barWinW - pad * 2f;
+                ImGui.SetCursorPos(new Vector2(pad, scrubY));
+                var scrubOrigin = ImGui.GetCursorScreenPos();
+                var frac = Math.Clamp((float)(scrubMs / (double)total), 0f, 1f);
+
+                Chrome.ScrubStrip("##adv-scrub", scrubW, scrubH, frac, accent, usable,
+                                  out var nextFrac, out var stripActive, out var stripReleased);
+                var stripHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+
+                var io = ImGui.GetIO();
+                if (usable && stripActive)
+                {
+                    if (!advDragging)
+                    {
+                        advDragging = true;
+                        advDragAnchorMouseX = io.MousePos.X;
+                        advDragAnchorMs = (long)Math.Round(nextFrac * total);
+                        scrubMs = advDragAnchorMs;
+                    }
+                    else if (io.KeyShift)
+                    {
+                        var dx = io.MousePos.X - advDragAnchorMouseX;
+                        var deltaMs = (long)Math.Round((dx / MathF.Max(1f, scrubW)) * total * 0.15);
+                        scrubMs = Math.Clamp(advDragAnchorMs + deltaMs, 0, total);
+                    }
+                    else
+                    {
+                        scrubMs = (long)Math.Round(nextFrac * total);
+                        advDragAnchorMouseX = io.MousePos.X;
+                        advDragAnchorMs = scrubMs;
+                    }
+                }
+                else if (advDragging || stripReleased)
+                {
+                    var commitMs = advDragging ? scrubMs : (long)Math.Round(nextFrac * total);
+                    advDragging = false;
+                    if (stripReleased) Want(commitMs, total);
+                }
+
+                if (stripHovered || advDragging)
+                {
+                    var hoverFrac = Math.Clamp((io.MousePos.X - scrubOrigin.X) / MathF.Max(1f, scrubW), 0f, 1f);
+                    var previewMs = advDragging ? scrubMs : (long)Math.Round(hoverFrac * total);
+                    var previewX = advDragging
+                        ? scrubOrigin.X + scrubW * (float)(Math.Clamp(scrubMs, 0, total) / (double)total)
+                        : Math.Clamp(io.MousePos.X, scrubOrigin.X, scrubOrigin.X + scrubW);
+
+                    var fg = ImGui.GetForegroundDrawList(vp);
+                    draw.AddLine(
+                        new Vector2(previewX, scrubOrigin.Y + 2f * scale),
+                        new Vector2(previewX, scrubOrigin.Y + scrubH - 2f * scale),
+                        Neon.U(Neon.Body with { W = 0.85f }),
+                        MathF.Max(1.5f, 1.5f * scale));
+
+                    var label = Clock(previewMs);
+                    if (plugin.Storyboards.TryGetPreview(
+                            cast.Source, previewMs / 1000.0,
+                            out var texWrap, out var uv0, out var uv1, out var aspect, out var sbLoading)
+                        && texWrap is not null)
+                    {
+                        var thumbW = MathF.Round(224f * scale);
+                        var thumbH = MathF.Round(thumbW / Math.Clamp(aspect, 0.5f, 2.5f));
+                        var cardPad = MathF.Round(4f * scale);
+                        var cardW = thumbW + cardPad * 2f;
+                        var cardH = thumbH + cardPad * 2f;
+                        var cardX = Math.Clamp(previewX - cardW * 0.5f, vp.Pos.X + 10f * scale, vp.Pos.X + vp.Size.X - cardW - 10f * scale);
+                        var cardY = winY - cardH - MathF.Round(10f * scale);
+                        var cardMin = new Vector2(cardX, cardY);
+                        var cardMax = cardMin + new Vector2(cardW, cardH);
+                        var imgMin = cardMin + new Vector2(cardPad, cardPad);
+                        var imgMax = imgMin + new Vector2(thumbW, thumbH);
+
+                        fg.AddRectFilled(cardMin, cardMax, Neon.U(Neon.Chassis), 8f * scale);
+                        fg.AddImage(texWrap.Handle, imgMin, imgMax, uv0, uv1);
+                        fg.AddRect(cardMin, cardMax, Neon.U(Neon.EdgeStrong), 8f * scale, ImDrawFlags.None, MathF.Max(1f, scale));
+
+                        using (Chrome.PushLabelFont())
+                        {
+                            var ls = ImGui.CalcTextSize(label);
+                            var bxPadX = MathF.Round(7f * scale);
+                            var bxPadY = MathF.Round(2f * scale);
+                            var pillMin = new Vector2(imgMin.X + (thumbW - ls.X) * 0.5f - bxPadX, imgMax.Y - ls.Y - bxPadY * 2f - 4f * scale);
+                            var pillMax = new Vector2(imgMin.X + (thumbW + ls.X) * 0.5f + bxPadX, imgMax.Y - 4f * scale);
+                            fg.AddRectFilled(pillMin, pillMax, ImGui.ColorConvertFloat4ToU32(new Vector4(0.03f, 0.03f, 0.04f, 0.86f)), 4f * scale);
+                            fg.AddText(new Vector2(pillMin.X + bxPadX, pillMin.Y + bxPadY), Neon.U(Neon.Body), label);
+                        }
+                    }
+                    else
+                    {
+                        var text = sbLoading ? $"{label} ..." : label;
+                        using (Chrome.PushLabelFont())
+                        {
+                            var ls = ImGui.CalcTextSize(text);
+                            var px = MathF.Round(8f * scale);
+                            var py = MathF.Round(4f * scale);
+                            var pw = ls.X + px * 2f;
+                            var ph = ls.Y + py * 2f;
+                            var cx = Math.Clamp(previewX - pw * 0.5f, vp.Pos.X + 10f * scale, vp.Pos.X + vp.Size.X - pw - 10f * scale);
+                            var cy = winY - ph - MathF.Round(10f * scale);
+                            var pMin = new Vector2(cx, cy);
+                            var pMax = pMin + new Vector2(pw, ph);
+                            fg.AddRectFilled(pMin, pMax, Neon.U(Neon.Chassis), 6f * scale);
+                            fg.AddRect(pMin, pMax, Neon.U(Neon.EdgeStrong), 6f * scale, ImDrawFlags.None, MathF.Max(1f, scale));
+                            fg.AddText(new Vector2(pMin.X + px, pMin.Y + py), Neon.U(Neon.Body), text);
+                        }
+                    }
+                }
+            }
+            ImGui.End();
+        }
+        finally
+        {
+            Neon.Pop();
+        }
     }
 
     private void DrawTransport(

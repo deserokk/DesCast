@@ -116,6 +116,8 @@ public sealed class Plugin : IDalamudPlugin
         set => remoteWindow.IsOpen = value;
     }
 
+    internal bool IsAdvancedSeekOpen => remoteWindow.IsAdvancedSeekOpen;
+
     internal VlcVideo? PlayerFor(string source)
         => content.TryGetValue(source, out var entry) ? entry.Video : null;
 
@@ -334,7 +336,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly Action openSettings;
 
     private void OpenRemote() => remoteWindow.IsOpen = true;
-    private void OpenRemoteFor(ScreenPlacement? target) => remoteWindow.OpenFor(target);
+    internal void OpenRemoteFor(ScreenPlacement? target) => remoteWindow.OpenFor(target);
     private void OpenRadioFor(ScreenPlacement? target) => radioWindow.OpenFor(target);
     internal void OpenQueueFor(ScreenPlacement? target) => remoteWindow.OpenQueueFor(target);
     internal void OpenBuild() { buildWindow.IsOpen = true; buildWindow.Minimized = false; }
@@ -2164,6 +2166,7 @@ public sealed class Plugin : IDalamudPlugin
     internal readonly DoorManager Doors = new();
     internal readonly FocusCamera Focus = new();
     internal readonly WhiteboardManager Boards = new();
+    internal readonly StoryboardManager Storyboards = new();
     private readonly List<ScreenPlacement> collisionScreensScratch = new(32);
 
     internal void ToggleDoor(ScreenPlacement? s)
@@ -2632,16 +2635,20 @@ public sealed class Plugin : IDalamudPlugin
                     Deps.Begin();
             });
 
+            Storyboards.DrainUploads();
             Focus.DrawCaptureSurface(false);
             windows.Draw();
             focusWindows.Draw();
             remoteWindow.DrawQueueManager();
+            remoteWindow.DrawAdvancedSeekBar();
             settingsWindow.DrawOverlays();
         }
         else if (Focus.IsFocused)
         {
+            Storyboards.DrainUploads();
             Focus.DrawCaptureSurface(true);
             focusWindows.Draw();
+            remoteWindow.DrawAdvancedSeekBar();
         }
         FrameCost.Mark(FrameCost.Slot.Windows);
 
@@ -5623,6 +5630,9 @@ public sealed class Plugin : IDalamudPlugin
                     var preTrim = loudnessTask.IsCompletedSuccessfully && loudnessTask.Result is { } pt ? pt : 0f;
                     var initAudio = await SnapshotInitialAudioAsync(source, preTrim).ConfigureAwait(false);
 
+                    if (stream?.Storyboard is { } sb)
+                        Storyboards.Register(source, sb);
+
                     var video = new VlcVideo(Game, LogVideo);
                     video.KnownDurationSeconds = item.DurationSeconds ?? 0;
 
@@ -6501,6 +6511,7 @@ public sealed class Plugin : IDalamudPlugin
         try { Lights.ClearAll(); } catch { }
         try { Focus.Dispose(); } catch { }
         try { Boards.Dispose(); } catch { }
+        try { Storyboards.Dispose(); } catch { }
         try { Collisions.Dispose(); } catch { }
         preUi.ClearFrameAndDeactivate();
         preUi.Dispose();

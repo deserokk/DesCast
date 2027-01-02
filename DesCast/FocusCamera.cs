@@ -87,6 +87,8 @@ internal sealed unsafe class FocusCamera : IDisposable
     private float hoverU;
     private float hoverV;
     private bool hudHovered;
+    private Vector2 lastWatchMousePos;
+    private double watchUiAwakeUntilSec;
     private bool hidGameUiForFocus;
     private bool? pendingNativeUiVisible;
     private volatile bool hudPopupOpen;
@@ -96,6 +98,7 @@ internal sealed unsafe class FocusCamera : IDisposable
     public bool HoveringInteractable { get; private set; }
     public ScreenPlacement? FocusedScreen => focusedScreen;
     public bool ProbeArmed { get; set; }
+    public bool WatchPillAwake => clock.Elapsed.TotalSeconds < watchUiAwakeUntilSec || hudHovered;
     public ImGuiKey ExitKey { get; set; } = ImGuiKey.Escape;
     internal Action<bool>? OnFocusChanged;
     internal bool IsGameUiHidden => pendingNativeUiVisible.HasValue ? !pendingNativeUiVisible.Value : Plugin.GameGui.GameUiHidden;
@@ -215,6 +218,8 @@ internal sealed unsafe class FocusCamera : IDisposable
         hasHoverUv = false;
         hudHovered = false;
         nativeUiHovered = false;
+        lastWatchMousePos = ImGui.GetMousePos();
+        watchUiAwakeUntilSec = clock.Elapsed.TotalSeconds + 3.0;
         ClearHoldState();
 
         isFocused = true;
@@ -601,6 +606,15 @@ internal sealed unsafe class FocusCamera : IDisposable
         if (isFocused && focusedScreen is { } target)
         {
             HoveringInteractable = false;
+            var curMouse = ImGui.GetMousePos();
+            if (!windowInactive
+                && float.IsFinite(curMouse.X) && float.IsFinite(curMouse.Y)
+                && Vector2.DistanceSquared(curMouse, lastWatchMousePos) > 9f)
+            {
+                lastWatchMousePos = curMouse;
+                watchUiAwakeUntilSec = clock.Elapsed.TotalSeconds + 2.8;
+            }
+
             if (ExitKey != ImGuiKey.Escape
                 && !windowInactive
                 && !ImGui.GetIO().WantTextInput
@@ -654,6 +668,17 @@ internal sealed unsafe class FocusCamera : IDisposable
         var uiClear = captureWindowHovered && !hudHovered && !nativeUiHovered;
 
         hasHoverUv = false;
+        if (!canDrawNow && target.Kind == ScreenPlacement.EmitterKind.Video)
+        {
+            if (activeBoardDrawing)
+            {
+                activeBoardDrawing = false;
+                boards.EndStroke(target, cast);
+            }
+            textAnchorDragging = false;
+            return;
+        }
+
         var altDropper = !boards.EyedropperMode && !boards.EraserMode && !boards.TextMode && ImGui.GetIO().KeyAlt;
         if (boards.EyedropperMode || altDropper)
         {
@@ -1233,7 +1258,7 @@ internal sealed unsafe class FocusCamera : IDisposable
         if (s.Kind == ScreenPlacement.EmitterKind.Whiteboard)
             return boards.CanDraw(s, isHostOrEditor, cast) || ProbeArmed;
         if (s.Kind == ScreenPlacement.EmitterKind.Video)
-            return boards.CanDraw(s, isHostOrEditor, cast) || ProbeArmed;
+            return true;
         return ProbeArmed && s.Kind == ScreenPlacement.EmitterKind.Info;
     }
 
@@ -1641,6 +1666,22 @@ internal sealed class FocusHudWindow : Window
               | ImGuiWindowFlags.NoNav;
     }
 
+    public override bool DrawConditions()
+    {
+        if (!focus.IsFocused || focus.FocusedScreen is not { } target)
+            return false;
+
+        if (target.Kind == ScreenPlacement.EmitterKind.Video
+            && !plugin.Boards.CanDraw(target, plugin.IsHostOrEditorHere(plugin.Game.GetLocation()), plugin.Cast))
+        {
+            if (plugin.IsAdvancedSeekOpen)
+                return false;
+            return focus.WatchPillAwake;
+        }
+
+        return true;
+    }
+
     public override void PreDraw()
     {
         Neon.Push();
@@ -1649,9 +1690,10 @@ internal sealed class FocusHudWindow : Window
         var scale = Chrome.Scale;
         var pad = 10f * scale;
         var vp = ImGui.GetMainViewport();
+        var bottomOffset = plugin.IsAdvancedSeekOpen ? 104f * scale : 34f * scale;
 
         ImGui.SetNextWindowPos(
-            new Vector2(vp.Pos.X + vp.Size.X * 0.5f, vp.Pos.Y + vp.Size.Y - 34f * scale),
+            new Vector2(vp.Pos.X + vp.Size.X * 0.5f, vp.Pos.Y + vp.Size.Y - bottomOffset),
             ImGuiCond.Always,
             new Vector2(0.5f, 1f));
         ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, 12f * scale);
@@ -1748,6 +1790,44 @@ internal sealed class FocusHudWindow : Window
 
         if (!canDraw)
         {
+            if (target.Kind == ScreenPlacement.EmitterKind.Video)
+            {
+                if (Chrome.IconPill("##focus-remote", FontAwesomeIcon.Tv, btnBox, Neon.Accent, lit: plugin.RemoteWindowOpen))
+                    plugin.OpenRemoteFor(target);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Open TV Remote");
+
+                if (!isHost && target.DrawMode != ScreenPlacement.DrawPermission.Off)
+                {
+                    ImGui.SameLine(0f, 6f * scale);
+                    if (Chrome.NeonButton("Request Drawing##focus-req-draw", Neon.Accent))
+                        boardCast.RequestDrawAccess(key);
+                }
+
+                if (boards.HasStrokes(target))
+                {
+                    ImGui.SameLine(0f, 6f * scale);
+                    if (Chrome.IconPill("##focus-save", FontAwesomeIcon.Save, btnBox, Neon.Accent))
+                        ImGui.OpenPopup("##wb-save-pop");
+                    if (ImGui.IsItemHovered())
+                        ImGui.SetTooltip("Export PNG / Share code");
+                }
+
+                var watchUiHidden = focus.IsGameUiHidden;
+                ImGui.SameLine(0f, 6f * scale);
+                if (Chrome.IconPill("##focus-hide-ui", FontAwesomeIcon.EyeSlash, btnBox, watchUiHidden ? Neon.Amber : Neon.Accent, lit: watchUiHidden))
+                    focus.ToggleHideGameUi();
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip(watchUiHidden ? "Show game UI" : "Hide game UI");
+
+                ImGui.SameLine(0f, 6f * scale);
+                if (Chrome.NeonButton("Exit (ESC)##focus-exit", Neon.Red))
+                    focus.Exit("exit-button");
+
+                DrawSavePopup(target, boards, boardCast, canDraw: false, hasStrokes: boards.HasStrokes(target), scale);
+                return;
+            }
+
             ImGui.AlignTextToFramePadding();
             ImGui.TextColored(Neon.Dim, $"Viewing '{focus.FocusedDisplayName}' (drawing locked)");
             ImGui.SameLine(0f, 10f * scale);
