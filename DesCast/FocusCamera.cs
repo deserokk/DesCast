@@ -799,6 +799,63 @@ internal sealed unsafe class FocusCamera : IDisposable
             return;
         }
 
+        if (boards.StampMode)
+        {
+            if (activeBoardDrawing)
+            {
+                activeBoardDrawing = false;
+                boards.EndStroke(target, cast);
+            }
+            textAnchorDragging = false;
+
+            if (mouseValid && uiClear && TryRaycastScreenUv(c, target, mouse, vp, out var su, out var sv, out _))
+            {
+                hasHoverUv = true;
+                hoverU = su;
+                hoverV = sv;
+
+                var wheel = ImGui.GetIO().MouseWheel;
+                if (MathF.Abs(wheel) > 0.001f)
+                    boards.RotateStampStep(wheel > 0f ? 1 : -1);
+
+                WhiteboardManager.GetInnerClipUv(target, out var padU, out var padV);
+                su = Math.Clamp(su, padU, 1f - padU);
+                sv = Math.Clamp(sv, padV, 1f - padV);
+
+                if (canDrawNow && lmbJustPressed)
+                    boards.PlaceStamp(target, new Vector2(su, sv), cast.LocalTag, cast);
+
+                var minScreenSpan = 480f;
+                if (TryProjectUvToScreen(c, target, vp, 0.5f, 0f, out var topMid)
+                    && TryProjectUvToScreen(c, target, vp, 0.5f, 1f, out var botMid)
+                    && TryProjectUvToScreen(c, target, vp, 0f, 0.5f, out var leftMid)
+                    && TryProjectUvToScreen(c, target, vp, 1f, 0.5f, out var rightMid))
+                {
+                    var hPx = Vector2.Distance(topMid, botMid);
+                    var wPx = Vector2.Distance(leftMid, rightMid);
+                    minScreenSpan = MathF.Max(64f, MathF.Min(wPx, hPx));
+                }
+                var radiusPx = Math.Clamp(boards.ActiveStampSizeNorm() * minScreenSpan * 0.5f, 6f, 220f);
+
+                if (TryProjectUvToScreen(c, target, vp, su, sv, out var ghostPos))
+                {
+                    var dl = ImGui.GetBackgroundDrawList(vp);
+                    var argb = boards.ActiveColorArgb(target);
+                    var gr = ((argb >> 16) & 0xFF) / 255f;
+                    var gg = ((argb >> 8) & 0xFF) / 255f;
+                    var gb = (argb & 0xFF) / 255f;
+                    var ghostCol = ImGui.ColorConvertFloat4ToU32(new Vector4(gr, gg, gb, 0.72f));
+                    var luma = 0.2126f * gr + 0.7152f * gg + 0.0722f * gb;
+                    var cutoutCol = luma < 0.25f
+                        ? ImGui.ColorConvertFloat4ToU32(new Vector4(1f, 1f, 1f, 0.40f))
+                        : ImGui.ColorConvertFloat4ToU32(new Vector4(0f, 0f, 0f, 0.40f));
+                    WhiteboardManager.DrawStampImGui(
+                        dl, ghostPos, radiusPx, boards.ActiveStampId(), boards.StampRotationDeg, ghostCol, cutoutCol);
+                }
+            }
+            return;
+        }
+
         textAnchorDragging = false;
         if (mouseValid && uiClear && TryRaycastScreenUv(c, target, mouse, vp, out var u, out var v, out _))
         {
@@ -1783,12 +1840,13 @@ internal sealed class FocusHudWindow : Window
 
         ImGui.SameLine(0f, 10f * scale);
 
-        var markerActive = !boards.EraserMode && !boards.TextMode && !boards.EyedropperMode;
+        var markerActive = !boards.EraserMode && !boards.TextMode && !boards.EyedropperMode && !boards.StampMode;
         if (Chrome.IconPill("##wb-marker", FontAwesomeIcon.Pen, btnBox, Neon.Accent, lit: markerActive))
         {
             boards.EraserMode = false;
             boards.EyedropperMode = false;
             boards.TextMode = false;
+            boards.StampMode = false;
             boards.CancelTextDraft(target);
         }
         if (ImGui.IsItemHovered())
@@ -1803,6 +1861,7 @@ internal sealed class FocusHudWindow : Window
             {
                 boards.EyedropperMode = false;
                 boards.TextMode = false;
+                boards.StampMode = false;
                 boards.CancelTextDraft(target);
             }
         }
@@ -1823,6 +1882,7 @@ internal sealed class FocusHudWindow : Window
             {
                 boards.EraserMode = false;
                 boards.EyedropperMode = false;
+                boards.StampMode = false;
             }
             else
             {
@@ -1831,6 +1891,21 @@ internal sealed class FocusHudWindow : Window
         }
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip("Text tool");
+
+        ImGui.SameLine(0f, 5f * scale);
+        if (Chrome.IconPill("##wb-stamp-tool", FontAwesomeIcon.Stamp, btnBox, Neon.Accent, lit: boards.StampMode))
+        {
+            boards.StampMode = !boards.StampMode;
+            if (boards.StampMode)
+            {
+                boards.EraserMode = false;
+                boards.EyedropperMode = false;
+                boards.TextMode = false;
+                boards.CancelTextDraft(target);
+            }
+        }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Stamps (scroll wheel to rotate)");
 
         ImGui.SameLine(0f, 5f * scale);
         if (Chrome.IconPill("##wb-undo", FontAwesomeIcon.Undo, btnBox, Neon.Accent, disabled: !boards.HasStrokes(target)))
@@ -1885,6 +1960,9 @@ internal sealed class FocusHudWindow : Window
 
         if (boards.PaletteOpen)
             DrawCustomPaletteRow(target, boards, btnBox, scale);
+
+        if (boards.StampMode)
+            DrawStampRow(target, boards, btnBox, scale);
 
         if (!boards.TextMode) return;
 
@@ -2001,6 +2079,67 @@ internal sealed class FocusHudWindow : Window
         {
             ImGui.TextColored(Neon.Dim, "Click anywhere on the board to place text");
         }
+    }
+
+    private void DrawStampRow(ScreenPlacement target, WhiteboardManager boards, float btnBox, float scale)
+    {
+        ImGui.Separator();
+        ImGui.Spacing();
+
+        var draw = ImGui.GetWindowDrawList();
+        var rounding = 6f * scale;
+        var activeArgb = boards.ActiveColorArgb(target);
+        var ar = ((activeArgb >> 16) & 0xFF) / 255f;
+        var ag = ((activeArgb >> 8) & 0xFF) / 255f;
+        var ab = (activeArgb & 0xFF) / 255f;
+        var activeColU32 = ImGui.ColorConvertFloat4ToU32(new Vector4(ar, ag, ab, 1f));
+        var bodyColU32 = Neon.U(Neon.Body);
+        var wellColU32 = Neon.U(Neon.Well);
+
+        for (var i = 0; i < WhiteboardManager.Stamps.Length; i++)
+        {
+            if (i > 0) ImGui.SameLine(0f, 4f * scale);
+            var (id, label) = WhiteboardManager.Stamps[i];
+            var selected = boards.StampIndex == i;
+            var pos = ImGui.GetCursorScreenPos();
+            var sz = new Vector2(btnBox, btnBox);
+            if (ImGui.InvisibleButton($"##wb-st-{i}", sz))
+                boards.StampIndex = i;
+            var hovered = ImGui.IsItemHovered();
+
+            draw.AddRectFilled(pos, pos + sz, wellColU32, rounding);
+            draw.AddRect(
+                pos,
+                pos + sz,
+                Neon.U(selected ? Neon.Green : hovered ? Neon.Accent : Neon.Edge),
+                rounding,
+                ImDrawFlags.None,
+                MathF.Max(1f, selected ? 2f * scale : scale));
+
+            var center = pos + sz * 0.5f;
+            var ink = selected ? activeColU32 : bodyColU32;
+            WhiteboardManager.DrawStampImGui(draw, center, btnBox * 0.34f, id, 0f, ink, wellColU32);
+
+            if (hovered)
+                ImGui.SetTooltip(label);
+        }
+
+        ImGui.SameLine(0f, 10f * scale);
+        for (var sIdx = 0; sIdx < WhiteboardManager.StampSizes.Length; sIdx++)
+        {
+            if (sIdx > 0) ImGui.SameLine(0f, 4f * scale);
+            var (label, _) = WhiteboardManager.StampSizes[sIdx];
+            if (Chrome.NeonButton($"{label}##wb-ssz-{sIdx}", Neon.Accent, primary: boards.StampSizeIndex == sIdx))
+                boards.StampSizeIndex = sIdx;
+        }
+
+        ImGui.SameLine(0f, 10f * scale);
+        var rotDeg = (int)MathF.Round(boards.StampRotationDeg) % 360;
+        if (rotDeg < 0) rotDeg += 360;
+        if (Chrome.NeonButton($"{rotDeg}°##wb-st-rot", Neon.Accent, primary: rotDeg != 0))
+            boards.StampRotationDeg = 0f;
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Scroll wheel on board to rotate · Click to reset to 0°");
     }
 
     private void DrawCustomPaletteRow(ScreenPlacement target, WhiteboardManager boards, float btnBox, float scale)

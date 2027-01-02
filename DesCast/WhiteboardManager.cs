@@ -9,6 +9,7 @@ using System.Numerics;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Textures.TextureWraps;
 using Newtonsoft.Json.Linq;
 using SkiaSharp;
@@ -52,6 +53,28 @@ internal sealed class WhiteboardManager : IDisposable
         ("XL", 0.118f),
     };
 
+    internal static readonly (string Id, string Label)[] Stamps =
+    {
+        ("check", "Check"),
+        ("x",     "X"),
+        ("box",   "Box"),
+        ("arrow", "Arrow"),
+        ("pin",   "Pin"),
+        ("skull", "Skull"),
+        ("star",  "Star"),
+        ("heart", "Heart"),
+        ("egg",   "Egg"),
+        ("bee",   "Bee"),
+    };
+
+    internal static readonly (string Label, float SizeNorm)[] StampSizes =
+    {
+        ("S",  0.042f),
+        ("M",  0.072f),
+        ("L",  0.120f),
+        ("XL", 0.180f),
+    };
+
     internal static readonly (string Name, uint Argb)[] Palette =
     {
         ("Red",    0xFFFF3B30u),
@@ -85,6 +108,9 @@ internal sealed class WhiteboardManager : IDisposable
         public bool TextBold;
         public bool TextItalic;
         public bool TextUnderline;
+        public bool IsStamp;
+        public string StampId = string.Empty;
+        public float StampRotationDeg;
         public List<Vector2> Points = new();
     }
 
@@ -152,7 +178,7 @@ internal sealed class WhiteboardManager : IDisposable
     private Vector2 cachedCaretTopUv;
     private Vector2 cachedCaretBotUv;
     private double textCaretActivitySec;
-    private bool eyedropperReturnToText;
+    private int eyedropperReturnMode;
     private List<SavedBoardSnapshot>? savedSnapshots;
     private volatile bool disposed;
 
@@ -198,6 +224,10 @@ internal sealed class WhiteboardManager : IDisposable
     public int SizeIndex { get; set; } = 1;
     public bool EraserMode { get; set; }
     public bool TextMode { get; set; }
+    public bool StampMode { get; set; }
+    public int StampIndex { get; set; }
+    public int StampSizeIndex { get; set; } = 1;
+    public float StampRotationDeg { get; set; }
     public bool EyedropperMode { get; set; }
     public bool PaletteOpen { get; set; }
     public int TextFontIndex { get; set; }
@@ -207,6 +237,49 @@ internal sealed class WhiteboardManager : IDisposable
     public bool TextItalic { get; set; }
     public bool TextUnderline { get; set; }
 
+    public string ActiveStampId() => Stamps[Math.Clamp(StampIndex, 0, Stamps.Length - 1)].Id;
+    public float ActiveStampSizeNorm() => StampSizes[Math.Clamp(StampSizeIndex, 0, StampSizes.Length - 1)].SizeNorm;
+
+    public void RotateStampStep(int deltaSteps)
+        => StampRotationDeg = ((StampRotationDeg + deltaSteps * 15f) % 360f + 360f) % 360f;
+
+    public static bool IsKnownStamp(string id)
+    {
+        if (string.IsNullOrEmpty(id)) return false;
+        for (var i = 0; i < Stamps.Length; i++)
+            if (string.Equals(Stamps[i].Id, id, StringComparison.OrdinalIgnoreCase))
+                return true;
+        return false;
+    }
+
+    public void PlaceStamp(ScreenPlacement s, Vector2 uv, string authorTag, CastSync cast)
+    {
+        var key = s.BoardStateKey();
+        var buf = GetOrCreate(key);
+        var stroke = new BoardStroke
+        {
+            Id = buf.NextId++,
+            AuthorTag = authorTag ?? string.Empty,
+            ColorArgb = ActiveColorArgb(s),
+            WidthNorm = ActiveStampSizeNorm(),
+            IsStamp = true,
+            StampId = ActiveStampId(),
+            TextAnchor = ClampUv(uv),
+            StampRotationDeg = ((StampRotationDeg % 360f) + 360f) % 360f,
+        };
+        if (buf.Strokes.Count >= MaxStrokesPerBoard)
+            buf.Strokes.RemoveAt(0);
+        buf.Strokes.Add(stroke);
+        buf.Revision++;
+        buf.Dirty = true;
+
+        if (ShouldSync(s))
+        {
+            buf.LastPublishTicks = clock.ElapsedTicks;
+            cast.PublishBoardState(key, SerializeBoard(buf, null), buf.Revision, buf.ClearEpoch, SerializeTombstones(buf));
+        }
+    }
+
     public void EnterEyedropper()
     {
         if (EyedropperMode)
@@ -214,18 +287,20 @@ internal sealed class WhiteboardManager : IDisposable
             CancelEyedropper();
             return;
         }
-        eyedropperReturnToText = TextMode;
+        eyedropperReturnMode = TextMode ? 1 : StampMode ? 2 : 0;
         EyedropperMode = true;
         EraserMode = false;
         TextMode = false;
+        StampMode = false;
     }
 
     public void CancelEyedropper()
     {
         if (!EyedropperMode) return;
         EyedropperMode = false;
-        TextMode = eyedropperReturnToText;
-        eyedropperReturnToText = false;
+        TextMode = eyedropperReturnMode == 1;
+        StampMode = eyedropperReturnMode == 2;
+        eyedropperReturnMode = 0;
     }
 
     public void ApplySampledColor(ScreenPlacement s, Vector3 rgb)
@@ -236,8 +311,9 @@ internal sealed class WhiteboardManager : IDisposable
         if (EyedropperMode)
         {
             EyedropperMode = false;
-            TextMode = eyedropperReturnToText;
-            eyedropperReturnToText = false;
+            TextMode = eyedropperReturnMode == 1;
+            StampMode = eyedropperReturnMode == 2;
+            eyedropperReturnMode = 0;
         }
         MarkTextDraftStyleChanged(s);
     }
@@ -1490,6 +1566,9 @@ internal sealed class WhiteboardManager : IDisposable
         TextBold = s.TextBold,
         TextItalic = s.TextItalic,
         TextUnderline = s.TextUnderline,
+        IsStamp = s.IsStamp,
+        StampId = s.StampId,
+        StampRotationDeg = s.StampRotationDeg,
         Points = new List<Vector2>(s.Points),
     };
 
@@ -1877,6 +1956,12 @@ internal sealed class WhiteboardManager : IDisposable
             return;
         }
 
+        if (stroke.IsStamp)
+        {
+            DrawStampSkia(canvas, stroke, w, h, minDim, isStandaloneWhiteboard);
+            return;
+        }
+
         if (stroke.Points.Count == 0) return;
 
         var strokePx = MathF.Max(2f, stroke.WidthNorm * minDim);
@@ -2051,6 +2136,378 @@ internal sealed class WhiteboardManager : IDisposable
         }
     }
 
+    private enum StampPrimKind { FillPoly, FillEllipse, StrokeLine, StrokeEllipse, StrokeRoundRect }
+
+    private sealed class StampPrim
+    {
+        public StampPrimKind Kind;
+        public Vector2[] Pts = Array.Empty<Vector2>();
+        public Vector2 Center;
+        public float Rx;
+        public float Ry;
+        public float StrokeW;
+    }
+
+    private sealed class StampShape
+    {
+        public readonly List<StampPrim> Solids = new();
+        public readonly List<StampPrim> Cutouts = new();
+    }
+
+    private static readonly Dictionary<string, StampShape> StampShapes = BuildStampShapes();
+
+    private static StampPrim Poly(params float[] xy)
+    {
+        var pts = new Vector2[xy.Length / 2];
+        for (var i = 0; i < pts.Length; i++)
+            pts[i] = new Vector2(xy[i * 2], xy[i * 2 + 1]);
+        return new StampPrim { Kind = StampPrimKind.FillPoly, Pts = pts };
+    }
+
+    private static StampPrim Line(float strokeW, params float[] xy)
+    {
+        var pts = new Vector2[xy.Length / 2];
+        for (var i = 0; i < pts.Length; i++)
+            pts[i] = new Vector2(xy[i * 2], xy[i * 2 + 1]);
+        return new StampPrim { Kind = StampPrimKind.StrokeLine, Pts = pts, StrokeW = strokeW };
+    }
+
+    private static StampPrim EllipseFill(float cx, float cy, float rx, float ry)
+        => new() { Kind = StampPrimKind.FillEllipse, Center = new Vector2(cx, cy), Rx = rx, Ry = ry };
+
+    private static StampPrim EllipseStroke(float cx, float cy, float rx, float ry, float strokeW)
+        => new() { Kind = StampPrimKind.StrokeEllipse, Center = new Vector2(cx, cy), Rx = rx, Ry = ry, StrokeW = strokeW };
+
+    private static StampPrim RoundRectStroke(float cx, float cy, float rx, float ry, float strokeW)
+        => new() { Kind = StampPrimKind.StrokeRoundRect, Center = new Vector2(cx, cy), Rx = rx, Ry = ry, StrokeW = strokeW };
+
+    private static Dictionary<string, StampShape> BuildStampShapes()
+    {
+        var map = new Dictionary<string, StampShape>(StringComparer.OrdinalIgnoreCase);
+
+        var check = new StampShape();
+        check.Solids.Add(Line(0.28f, -0.78f, 0.04f, -0.22f, 0.60f, 0.82f, -0.58f));
+        map["check"] = check;
+
+        var x = new StampShape();
+        x.Solids.Add(Line(0.26f, -0.66f, -0.66f, 0.66f, 0.66f));
+        x.Solids.Add(Line(0.26f, 0.66f, -0.66f, -0.66f, 0.66f));
+        map["x"] = x;
+
+        var box = new StampShape();
+        box.Solids.Add(RoundRectStroke(0f, 0f, 0.72f, 0.72f, 0.18f));
+        map["box"] = box;
+
+        var arrow = new StampShape();
+        arrow.Solids.Add(Line(0.22f, -0.84f, 0f, 0.44f, 0f));
+        arrow.Solids.Add(Poly(0.88f, 0f, 0.18f, -0.52f, 0.34f, 0f, 0.18f, 0.52f));
+        map["arrow"] = arrow;
+
+        var pin = new StampShape();
+        pin.Solids.Add(Line(0.22f, -0.46f, -0.78f, 0.46f, -0.78f));
+        pin.Solids.Add(Poly(-0.24f, -0.68f, 0.24f, -0.68f, 0.44f, -0.10f, -0.44f, -0.10f));
+        pin.Solids.Add(Line(0.18f, -0.62f, -0.06f, 0.62f, -0.06f));
+        pin.Solids.Add(Line(0.14f, 0f, -0.02f, 0f, 0.88f));
+        map["pin"] = pin;
+
+        var skull = new StampShape();
+        skull.Solids.Add(EllipseFill(0f, -0.18f, 0.70f, 0.60f));
+        skull.Solids.Add(Poly(-0.38f, 0.26f, 0.38f, 0.26f, 0.34f, 0.76f, -0.34f, 0.76f));
+        skull.Cutouts.Add(EllipseFill(-0.26f, -0.08f, 0.17f, 0.17f));
+        skull.Cutouts.Add(EllipseFill(0.26f, -0.08f, 0.17f, 0.17f));
+        skull.Cutouts.Add(Poly(0f, 0.12f, -0.09f, 0.30f, 0.09f, 0.30f));
+        skull.Cutouts.Add(Line(0.10f, -0.13f, 0.52f, -0.13f, 0.82f));
+        skull.Cutouts.Add(Line(0.10f, 0.13f, 0.52f, 0.13f, 0.82f));
+        map["skull"] = skull;
+
+        var star = new StampShape();
+        var starPts = new float[20];
+        for (var i = 0; i < 10; i++)
+        {
+            var ang = -MathF.PI * 0.5f + i * MathF.PI / 5f;
+            var r = (i % 2 == 0) ? 0.88f : 0.38f;
+            starPts[i * 2] = MathF.Cos(ang) * r;
+            starPts[i * 2 + 1] = MathF.Sin(ang) * r;
+        }
+        star.Solids.Add(Poly(starPts));
+        map["star"] = star;
+
+        var heart = new StampShape();
+        const int hCount = 28;
+        var hPts = new float[hCount * 2];
+        for (var i = 0; i < hCount; i++)
+        {
+            var t = (i / (float)hCount) * MathF.PI * 2f;
+            var hx = 16f * MathF.Pow(MathF.Sin(t), 3f);
+            var hy = -(13f * MathF.Cos(t) - 5f * MathF.Cos(2f * t) - 2f * MathF.Cos(3f * t) - MathF.Cos(4f * t));
+            hPts[i * 2] = hx / 18.5f;
+            hPts[i * 2 + 1] = (hy - 1.5f) / 18.5f;
+        }
+        heart.Solids.Add(Poly(hPts));
+        map["heart"] = heart;
+
+        var egg = new StampShape();
+        const int eCount = 28;
+        var ePts = new float[eCount * 2];
+        for (var i = 0; i < eCount; i++)
+        {
+            var t = (i / (float)eCount) * MathF.PI * 2f;
+            var sy = MathF.Sin(t);
+            var widthScale = 0.62f + 0.14f * MathF.Max(0f, sy) - 0.10f * MathF.Max(0f, -sy);
+            ePts[i * 2] = MathF.Cos(t) * widthScale;
+            ePts[i * 2 + 1] = sy * 0.84f;
+        }
+        egg.Solids.Add(Poly(ePts));
+        egg.Cutouts.Add(Line(0.10f, -0.34f, -0.22f, -0.28f, -0.44f, -0.14f, -0.56f));
+        map["egg"] = egg;
+
+        var bee = new StampShape();
+        bee.Solids.Add(EllipseStroke(-0.20f, -0.56f, 0.22f, 0.28f, 0.12f));
+        bee.Solids.Add(EllipseStroke(0.12f, -0.52f, 0.20f, 0.24f, 0.12f));
+        bee.Solids.Add(Poly(-0.66f, -0.05f, -0.94f, 0.08f, -0.66f, 0.21f));
+        bee.Solids.Add(Line(0.09f, 0.44f, -0.28f, 0.68f, -0.58f));
+        bee.Solids.Add(Line(0.09f, 0.56f, -0.18f, 0.84f, -0.40f));
+        bee.Solids.Add(EllipseFill(0.70f, -0.60f, 0.07f, 0.07f));
+        bee.Solids.Add(EllipseFill(0.86f, -0.42f, 0.07f, 0.07f));
+        bee.Solids.Add(EllipseFill(0.0f, 0.08f, 0.68f, 0.46f));
+        bee.Cutouts.Add(Line(0.15f, -0.28f, -0.42f, -0.28f, 0.58f));
+        bee.Cutouts.Add(Line(0.15f, 0.02f, -0.42f, 0.02f, 0.58f));
+        bee.Cutouts.Add(EllipseFill(0.42f, -0.02f, 0.08f, 0.08f));
+        bee.Cutouts.Add(Line(0.07f, 0.40f, 0.20f, 0.50f, 0.23f, 0.58f, 0.16f));
+        map["bee"] = bee;
+
+        return map;
+    }
+
+    private static void DrawStampSkia(
+        SKCanvas canvas,
+        BoardStroke stroke,
+        int w,
+        int h,
+        float minDim,
+        bool isStandaloneWhiteboard)
+    {
+        if (!StampShapes.TryGetValue(stroke.StampId, out var shape)) return;
+
+        var cx = stroke.TextAnchor.X * w;
+        var cy = stroke.TextAnchor.Y * h;
+        var radius = MathF.Max(6f, stroke.WidthNorm * minDim * 0.5f);
+
+        if (!isStandaloneWhiteboard)
+        {
+            var shadowOff = MathF.Max(2f, radius * 0.06f);
+            var r = (stroke.ColorArgb >> 16) & 0xFF;
+            var g = (stroke.ColorArgb >> 8) & 0xFF;
+            var b = stroke.ColorArgb & 0xFF;
+            var luma = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+            var shadowCol = luma < 40f
+                ? new SKColor(0xFF, 0xFF, 0xFF, 0x70)
+                : new SKColor(0x00, 0x00, 0x00, 0x99);
+            DrawStampLayerSkia(canvas, shape, cx + shadowOff, cy + shadowOff, radius, stroke.StampRotationDeg, shadowCol);
+        }
+
+        DrawStampLayerSkia(canvas, shape, cx, cy, radius, stroke.StampRotationDeg, new SKColor(stroke.ColorArgb));
+    }
+
+    private static void DrawStampLayerSkia(
+        SKCanvas canvas,
+        StampShape shape,
+        float cx,
+        float cy,
+        float radius,
+        float rotationDeg,
+        SKColor color)
+    {
+        var pad = radius * 1.25f;
+        var bounds = new SKRect(cx - pad, cy - pad, cx + pad, cy + pad);
+        canvas.SaveLayer(bounds, null);
+        canvas.Translate(cx, cy);
+        if (MathF.Abs(rotationDeg) > 0.01f)
+            canvas.RotateDegrees(rotationDeg);
+
+        using var fillPaint = new SKPaint
+        {
+            Color = color,
+            Style = SKPaintStyle.Fill,
+            IsAntialias = true,
+            BlendMode = SKBlendMode.SrcOver,
+        };
+        using var strokePaint = new SKPaint
+        {
+            Color = color,
+            Style = SKPaintStyle.Stroke,
+            StrokeCap = SKStrokeCap.Round,
+            StrokeJoin = SKStrokeJoin.Round,
+            IsAntialias = true,
+            BlendMode = SKBlendMode.SrcOver,
+        };
+        using var builder = new SKPathBuilder();
+
+        void RenderPrims(List<StampPrim> prims, SKBlendMode mode)
+        {
+            fillPaint.BlendMode = mode;
+            strokePaint.BlendMode = mode;
+            for (var i = 0; i < prims.Count; i++)
+            {
+                var p = prims[i];
+                switch (p.Kind)
+                {
+                    case StampPrimKind.FillPoly:
+                        if (p.Pts.Length < 3) break;
+                        builder.Reset();
+                        builder.MoveTo(p.Pts[0].X * radius, p.Pts[0].Y * radius);
+                        for (var k = 1; k < p.Pts.Length; k++)
+                            builder.LineTo(p.Pts[k].X * radius, p.Pts[k].Y * radius);
+                        builder.Close();
+                        using (var path = builder.Detach())
+                            canvas.DrawPath(path, fillPaint);
+                        break;
+                    case StampPrimKind.FillEllipse:
+                        canvas.DrawOval(p.Center.X * radius, p.Center.Y * radius, p.Rx * radius, p.Ry * radius, fillPaint);
+                        break;
+                    case StampPrimKind.StrokeLine:
+                        if (p.Pts.Length < 2) break;
+                        strokePaint.StrokeWidth = MathF.Max(1.5f, p.StrokeW * radius);
+                        builder.Reset();
+                        builder.MoveTo(p.Pts[0].X * radius, p.Pts[0].Y * radius);
+                        for (var k = 1; k < p.Pts.Length; k++)
+                            builder.LineTo(p.Pts[k].X * radius, p.Pts[k].Y * radius);
+                        using (var path = builder.Detach())
+                            canvas.DrawPath(path, strokePaint);
+                        break;
+                    case StampPrimKind.StrokeEllipse:
+                        strokePaint.StrokeWidth = MathF.Max(1.5f, p.StrokeW * radius);
+                        canvas.DrawOval(p.Center.X * radius, p.Center.Y * radius, p.Rx * radius, p.Ry * radius, strokePaint);
+                        break;
+                    case StampPrimKind.StrokeRoundRect:
+                        strokePaint.StrokeWidth = MathF.Max(1.5f, p.StrokeW * radius);
+                        var rr = new SKRect(
+                            (p.Center.X - p.Rx) * radius,
+                            (p.Center.Y - p.Ry) * radius,
+                            (p.Center.X + p.Rx) * radius,
+                            (p.Center.Y + p.Ry) * radius);
+                        canvas.DrawRoundRect(rr, radius * 0.20f, radius * 0.20f, strokePaint);
+                        break;
+                }
+            }
+        }
+
+        RenderPrims(shape.Solids, SKBlendMode.SrcOver);
+        if (shape.Cutouts.Count > 0)
+            RenderPrims(shape.Cutouts, SKBlendMode.DstOut);
+
+        canvas.Restore();
+    }
+
+    internal static void DrawStampImGui(
+        ImDrawListPtr dl,
+        Vector2 center,
+        float radius,
+        string stampId,
+        float rotationDeg,
+        uint colorU32,
+        uint cutoutU32)
+    {
+        if (!StampShapes.TryGetValue(stampId, out var shape)) return;
+        var rad = rotationDeg * (MathF.PI / 180f);
+        var cos = MathF.Cos(rad);
+        var sin = MathF.Sin(rad);
+
+        Vector2 Xform(Vector2 v) => new(
+            center.X + (v.X * cos - v.Y * sin) * radius,
+            center.Y + (v.X * sin + v.Y * cos) * radius);
+
+        void RenderImGuiPrims(List<StampPrim> prims, uint col)
+        {
+            for (var i = 0; i < prims.Count; i++)
+            {
+                var p = prims[i];
+                switch (p.Kind)
+                {
+                    case StampPrimKind.FillPoly:
+                        if (p.Pts.Length < 3) break;
+
+                        var origin = Xform(Vector2.Zero);
+                        var first = Xform(p.Pts[0]);
+                        var prev = first;
+                        for (var k = 1; k < p.Pts.Length; k++)
+                        {
+                            var cur = Xform(p.Pts[k]);
+                            dl.AddTriangleFilled(origin, prev, cur, col);
+                            prev = cur;
+                        }
+                        dl.AddTriangleFilled(origin, prev, first, col);
+                        break;
+                    case StampPrimKind.FillEllipse:
+                        {
+                            const int seg = 20;
+                            var eOrigin = Xform(p.Center);
+                            var eFirst = Xform(new Vector2(p.Center.X + p.Rx, p.Center.Y));
+                            var ePrev = eFirst;
+                            for (var s = 1; s < seg; s++)
+                            {
+                                var a = (s / (float)seg) * MathF.PI * 2f;
+                                var cur = Xform(new Vector2(p.Center.X + MathF.Cos(a) * p.Rx, p.Center.Y + MathF.Sin(a) * p.Ry));
+                                dl.AddTriangleFilled(eOrigin, ePrev, cur, col);
+                                ePrev = cur;
+                            }
+                            dl.AddTriangleFilled(eOrigin, ePrev, eFirst, col);
+                            break;
+                        }
+                    case StampPrimKind.StrokeLine:
+                        if (p.Pts.Length < 2) break;
+                        var lw = MathF.Max(1.2f, p.StrokeW * radius);
+                        for (var k = 0; k < p.Pts.Length - 1; k++)
+                        {
+                            var a = Xform(p.Pts[k]);
+                            var b = Xform(p.Pts[k + 1]);
+                            dl.AddLine(a, b, col, lw);
+                            dl.AddCircleFilled(a, lw * 0.5f, col, 8);
+                        }
+                        dl.AddCircleFilled(Xform(p.Pts[^1]), lw * 0.5f, col, 8);
+                        break;
+                    case StampPrimKind.StrokeEllipse:
+                        {
+                            const int seg = 24;
+                            var elw = MathF.Max(1.2f, p.StrokeW * radius);
+                            var eFirst = Xform(new Vector2(p.Center.X + p.Rx, p.Center.Y));
+                            var ePrev = eFirst;
+                            for (var s = 1; s < seg; s++)
+                            {
+                                var a = (s / (float)seg) * MathF.PI * 2f;
+                                var cur = Xform(new Vector2(p.Center.X + MathF.Cos(a) * p.Rx, p.Center.Y + MathF.Sin(a) * p.Ry));
+                                dl.AddLine(ePrev, cur, col, elw);
+                                ePrev = cur;
+                            }
+                            dl.AddLine(ePrev, eFirst, col, elw);
+                            break;
+                        }
+                    case StampPrimKind.StrokeRoundRect:
+                        {
+                            var rlw = MathF.Max(1.2f, p.StrokeW * radius);
+                            var c0 = Xform(new Vector2(p.Center.X - p.Rx, p.Center.Y - p.Ry));
+                            var c1 = Xform(new Vector2(p.Center.X + p.Rx, p.Center.Y - p.Ry));
+                            var c2 = Xform(new Vector2(p.Center.X + p.Rx, p.Center.Y + p.Ry));
+                            var c3 = Xform(new Vector2(p.Center.X - p.Rx, p.Center.Y + p.Ry));
+                            dl.AddLine(c0, c1, col, rlw);
+                            dl.AddLine(c1, c2, col, rlw);
+                            dl.AddLine(c2, c3, col, rlw);
+                            dl.AddLine(c3, c0, col, rlw);
+                            dl.AddCircleFilled(c0, rlw * 0.5f, col, 8);
+                            dl.AddCircleFilled(c1, rlw * 0.5f, col, 8);
+                            dl.AddCircleFilled(c2, rlw * 0.5f, col, 8);
+                            dl.AddCircleFilled(c3, rlw * 0.5f, col, 8);
+                            break;
+                        }
+                }
+            }
+        }
+
+        RenderImGuiPrims(shape.Solids, colorU32);
+        if (cutoutU32 != 0 && shape.Cutouts.Count > 0)
+            RenderImGuiPrims(shape.Cutouts, cutoutU32);
+    }
+
     private BoardBuffer GetOrCreate(string key)
     {
         if (!boards.TryGetValue(key, out var buf))
@@ -2096,6 +2553,23 @@ internal sealed class WhiteboardManager : IDisposable
             if (s.TextBold) obj["b"] = 1;
             if (s.TextItalic) obj["it"] = 1;
             if (s.TextUnderline) obj["ul"] = 1;
+            return obj;
+        }
+
+        if (s.IsStamp)
+        {
+            var obj = new JObject
+            {
+                ["i"] = s.Id,
+                ["u"] = s.AuthorTag,
+                ["c"] = (s.ColorArgb & 0x00FFFFFFu).ToString("X6", CultureInfo.InvariantCulture),
+                ["w"] = Math.Clamp((int)MathF.Round(s.WidthNorm * 1000f), 15, 350),
+                ["st"] = s.StampId,
+                ["x"] = Math.Clamp((int)MathF.Round(s.TextAnchor.X * 1000f), 0, 1000),
+                ["y"] = Math.Clamp((int)MathF.Round(s.TextAnchor.Y * 1000f), 0, 1000),
+            };
+            var rot = ((int)MathF.Round(s.StampRotationDeg) % 360 + 360) % 360;
+            if (rot != 0) obj["rot"] = rot;
             return obj;
         }
 
@@ -2159,6 +2633,27 @@ internal sealed class WhiteboardManager : IDisposable
                     TextBold = (obj.Value<int?>("b") ?? 0) != 0,
                     TextItalic = (obj.Value<int?>("it") ?? 0) != 0,
                     TextUnderline = (obj.Value<int?>("ul") ?? 0) != 0,
+                });
+                continue;
+            }
+
+            var stampRaw = obj.Value<string>("st");
+            if (!string.IsNullOrEmpty(stampRaw) && IsKnownStamp(stampRaw))
+            {
+                var swInt = Math.Clamp(obj.Value<int?>("w") ?? 72, 15, 350);
+                var sxInt = Math.Clamp(obj.Value<int?>("x") ?? 500, 0, 1000);
+                var syInt = Math.Clamp(obj.Value<int?>("y") ?? 500, 0, 1000);
+                var rotInt = ((obj.Value<int?>("rot") ?? 0) % 360 + 360) % 360;
+                list.Add(new BoardStroke
+                {
+                    Id = obj.Value<int?>("i") ?? (i + 1),
+                    AuthorTag = obj.Value<string>("u") ?? string.Empty,
+                    ColorArgb = 0xFF000000u | (rgb & 0x00FFFFFFu),
+                    WidthNorm = swInt / 1000f,
+                    IsStamp = true,
+                    StampId = stampRaw.ToLowerInvariant(),
+                    TextAnchor = new Vector2(sxInt / 1000f, syInt / 1000f),
+                    StampRotationDeg = rotInt,
                 });
                 continue;
             }
