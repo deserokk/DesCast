@@ -1601,14 +1601,7 @@ public sealed class Plugin : IDalamudPlugin
                                 () => !ct.IsCancellationRequested, ct).ConfigureAwait(false);
                         }
                     }
-                    else if (stream.VideoUrl is { Length: > 0 } videoUrl)
-                    {
-                        await MediaFetch.EnsureAsync(
-                            ffmpeg!, VideoCacheDirectory, key, videoUrl, stream.AudioUrl,
-                            stream.Headers, LogVideo, null,
-                            () => !ct.IsCancellationRequested, ct,
-                            waitForComplete: false).ConfigureAwait(false);
-                    }
+
                 }
                 catch (OperationCanceledException) { }
                 catch (Exception ex)
@@ -5485,8 +5478,9 @@ public sealed class Plugin : IDalamudPlugin
 
                     var streaming = !music && (preferStreaming || item.IsDirectLink);
 
-                    string mediaPath;
+                    string mediaPath = string.Empty;
                     string? slave = null;
+                    SlidingStreamProxy? streamProxy = null;
 
                     var startAt = 0.0;
 
@@ -5507,58 +5501,98 @@ public sealed class Plugin : IDalamudPlugin
                     }
                     else
                     {
-                        if (!music) attemptedFetch = true;
-
-                        var key = MediaFetch.CacheKey(item.Id);
-
-                        await UpdateVideoEntryAsync(
-                            entry, music ? "starting — fetching the track"
-                                         : "starting — fetching the video").ConfigureAwait(false);
-
-                        void Progress(long done)
+                        var resolvedItem = item;
+                        if (!music && !string.IsNullOrEmpty(ffmpeg) && stream?.VideoUrl is { Length: > 0 } proxyVideoUrl)
                         {
-                            var mb = done / (1024 * 1024);
+                            var candidateProxy = new SlidingStreamProxy(
+                                ffmpeg,
+                                proxyVideoUrl,
+                                stream.AudioUrl,
+                                stream.Headers,
+                                async ct =>
+                                {
+                                    var (fresh, _) = await resolver
+                                        .ResolveAsync(resolvedItem, wantVideo: true, ct)
+                                        .ConfigureAwait(false);
+                                    if (fresh?.VideoUrl is not { Length: > 0 })
+                                        return null;
+                                    return (fresh.VideoUrl, fresh.AudioUrl, fresh.Headers);
+                                },
+                                LogVideo);
 
-                            _ = Framework.RunOnFrameworkThread(() =>
+                            if (await candidateProxy.StartAsync(videoShutdown.Token).ConfigureAwait(false))
                             {
-                                entry.DownloadMb = mb;
-                                entry.VideoState = $"downloading — {mb} MB so far";
-                            });
+                                streamProxy = candidateProxy;
+                            }
+                            else
+                            {
+                                candidateProxy.Dispose();
+                                LogVideo("proxy: upstream does not support byte ranges — falling back to local fetch");
+                            }
                         }
 
-                        var earlyCastAt = Casts.StartOffsetSeconds(source, item.DurationSeconds ?? 0);
-                        var waitForComplete = !music && earlyCastAt >= 5.0
-                                           && (item.DurationSeconds ?? 0) <= 1800;
-
-                        var fetched = music
-                            ? await MediaFetch.EnsureAudioAsync(
-                                VideoCacheDirectory, key, stream!.AudioUrl!, stream.AudioExt,
-                                stream.Headers, LogVideo, Progress,
-                                () => !entry.Dropped,
-                                videoShutdown.Token).ConfigureAwait(false)
-
-                            : await MediaFetch.EnsureAsync(
-                                ffmpeg, VideoCacheDirectory, key,
-                                stream!.VideoUrl!, stream.AudioUrl, stream.Headers, LogVideo,
-                                Progress,
-
-                                () => !entry.Dropped,
-                                videoShutdown.Token,
-                                waitForComplete: waitForComplete).ConfigureAwait(false);
-
-                        if (fetched is null)
-                            throw new InvalidOperationException(
-                                music ? "the track could not be fetched — see video.log"
-                                      : "the video could not be fetched — see video.log");
-
-                        if (entry.Dropped)
+                        if (streamProxy is null)
                         {
-                            LogVideo("the screen was swept while it was downloading; "
-                                     + "the file is kept for next time");
+                            if (!music) attemptedFetch = true;
+
+                            var key = MediaFetch.CacheKey(item.Id);
+
+                            await UpdateVideoEntryAsync(
+                                entry, music ? "starting — fetching the track"
+                                             : "starting — fetching the video").ConfigureAwait(false);
+
+                            void Progress(long done)
+                            {
+                                var mb = done / (1024 * 1024);
+
+                                _ = Framework.RunOnFrameworkThread(() =>
+                                {
+                                    entry.DownloadMb = mb;
+                                    entry.VideoState = $"downloading — {mb} MB so far";
+                                });
+                            }
+
+                            var earlyCastAt = Casts.StartOffsetSeconds(source, item.DurationSeconds ?? 0);
+                            var waitForComplete = !music && earlyCastAt >= 5.0
+                                               && (item.DurationSeconds ?? 0) <= 1800;
+
+                            var fetched = music
+                                ? await MediaFetch.EnsureAudioAsync(
+                                    VideoCacheDirectory, key, stream!.AudioUrl!, stream.AudioExt,
+                                    stream.Headers, LogVideo, Progress,
+                                    () => !entry.Dropped,
+                                    videoShutdown.Token).ConfigureAwait(false)
+
+                                : await MediaFetch.EnsureAsync(
+                                    ffmpeg, VideoCacheDirectory, key,
+                                    stream!.VideoUrl!, stream.AudioUrl, stream.Headers, LogVideo,
+                                    Progress,
+
+                                    () => !entry.Dropped,
+                                    videoShutdown.Token,
+                                    waitForComplete: waitForComplete).ConfigureAwait(false);
+
+                            if (fetched is null)
+                                throw new InvalidOperationException(
+                                    music ? "the track could not be fetched — see video.log"
+                                          : "the video could not be fetched — see video.log");
+
+                            if (entry.Dropped)
+                            {
+                                LogVideo("the screen was swept while it was downloading; "
+                                         + "the file is kept for next time");
+                                return;
+                            }
+
+                            mediaPath = fetched;
+                        }
+                        else if (entry.Dropped)
+                        {
+                            streamProxy.Dispose();
+                            streamProxy = null;
+                            LogVideo("the screen was swept while starting the stream");
                             return;
                         }
-
-                        mediaPath = fetched;
                     }
 
                     var castAt = Casts.StartOffsetSeconds(source, item.DurationSeconds ?? 0);
@@ -5595,7 +5629,8 @@ public sealed class Plugin : IDalamudPlugin
                     if (!video.Start(mediaPath, isUrl: streaming, slave, stream?.Headers,
                                      volumePercent: 0,
                                      audioOnly: music, startAtSeconds: startAt,
-                                     initialAudio: initAudio))
+                                     initialAudio: initAudio,
+                                     proxy: streamProxy))
                     {
                         var why = video.Error ?? "VLC would not start";
                         video.Dispose();

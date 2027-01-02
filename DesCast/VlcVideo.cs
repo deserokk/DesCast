@@ -48,7 +48,9 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
 
                     "--no-video-title-show",
 
-                    "--http-reconnect");
+                    "--http-reconnect",
+
+                    "--prefetch-buffer-size=4096");
 
                 instance.Log += (_, e) =>
                 {
@@ -110,6 +112,8 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
     private string? openedPath;
     private bool openedIsUrl;
     private bool openedComplete;
+    private SlidingStreamProxy? streamProxy;
+    private double streamAnchorSeconds;
     private volatile bool reopening;
     private volatile bool recoveringWriteHead;
     private double lastPresentedSeconds;
@@ -294,9 +298,12 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
         {
             try
             {
-                if (player is { } p && p.Time > 0)
+                if (player is { } p
+                    && (p.Time > 0
+                        || (streamProxy is not null && p.Time == 0
+                            && p.State is VLCState.Playing or VLCState.Paused)))
                 {
-                    var sec = p.Time / 1000.0;
+                    var sec = Volatile.Read(ref streamAnchorSeconds) + p.Time / 1000.0;
                     Volatile.Write(ref lastPresentedSeconds, sec);
                     return sec;
                 }
@@ -449,8 +456,12 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
     public bool Start(string mediaPath, bool isUrl, string? audioSlaveUrl,
                       IReadOnlyDictionary<string, string>? headers, int volumePercent,
                       bool audioOnly = false, double startAtSeconds = 0,
-                      InitialAudio? initialAudio = null)
+                      InitialAudio? initialAudio = null,
+                      SlidingStreamProxy? proxy = null)
     {
+
+        streamProxy = proxy;
+
         LibVLC instance;
         lock (SharedLock)
         {
@@ -461,6 +472,21 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
             }
 
             instance = shared;
+        }
+
+        var proxyAnchor = 0.0;
+        if (proxy is not null)
+        {
+            proxyAnchor = Math.Max(0.0, startAtSeconds);
+            Volatile.Write(ref streamAnchorSeconds, proxyAnchor);
+            mediaPath = proxy.StreamUrl(proxyAnchor);
+            isUrl = true;
+            audioSlaveUrl = null;
+            headers = null;
+        }
+        else
+        {
+            Volatile.Write(ref streamAnchorSeconds, 0.0);
         }
 
         this.audioOnly = audioOnly;
@@ -476,7 +502,7 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
             if (isUrl)
             {
 
-                media.AddOption(":network-caching=3000");
+                media.AddOption(proxy is not null ? ":network-caching=2000" : ":network-caching=3000");
                 media.AddOption(":clock-jitter=0");
 
                 if (headers is { Count: > 0 })
@@ -493,8 +519,10 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
                 media.AddOption(":file-caching=3000");
             }
 
-            log($"vlc: handing over {(isUrl ? MediaResolver.Redact(mediaPath) : System.IO.Path.GetFileName(mediaPath))}"
-                + $" ({(isUrl ? "url" : "local file")})");
+            log(proxy is not null
+                ? $"vlc: handing over sliding-window stream at {proxyAnchor:F1}s"
+                : $"vlc: handing over {(isUrl ? MediaResolver.Redact(mediaPath) : System.IO.Path.GetFileName(mediaPath))}"
+                  + $" ({(isUrl ? "url" : "local file")})");
 
             media.AddOption(":avcodec-hw=none");
             media.AddOption(":no-input-fast-seek");
@@ -502,7 +530,7 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
             if (audioOnly)
                 media.AddOption(":no-video");
 
-            if (startAtSeconds > 0.001)
+            if (proxy is null && startAtSeconds > 0.001)
                 media.AddOption(":start-time="
                     + startAtSeconds.ToString("0.000", CultureInfo.InvariantCulture));
 
@@ -964,6 +992,17 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
         var p = player;
         if (p is null) return false;
 
+        if (streamProxy is { } proxy)
+        {
+            var clamped = Math.Max(0.0, seconds);
+            if (KnownDurationSeconds > 2.0)
+                clamped = Math.Min(clamped, KnownDurationSeconds - 1.0);
+            ReopenStreamProxyAt(proxy, clamped);
+            stallFromPosition = -1;
+            stallClock.Restart();
+            return true;
+        }
+
         try
         {
             var targetMs = (long)Math.Max(0, seconds * 1000.0);
@@ -991,6 +1030,79 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
         catch
         {
             return false;
+        }
+    }
+
+    private void ReopenStreamProxyAt(SlidingStreamProxy proxy, double seconds)
+    {
+        if (reopening || stopping || disposed) return;
+        reopening = true;
+
+        Task.Run(() =>
+        {
+            try
+            {
+                ReopenStreamProxySync(proxy, seconds);
+            }
+            finally
+            {
+                reopening = false;
+            }
+        });
+    }
+
+    private void ReopenStreamProxySync(SlidingStreamProxy proxy, double seconds)
+    {
+        try
+        {
+            LibVLC? instance;
+            lock (SharedLock) instance = shared;
+            if (instance is null || stopping || disposed) return;
+
+            var next = new Media(instance, proxy.StreamUrl(seconds), FromType.FromLocation);
+            next.AddOption(":network-caching=2000");
+            next.AddOption(":clock-jitter=0");
+            next.AddOption(":avcodec-hw=none");
+            next.AddOption(":no-input-fast-seek");
+            if (audioOnly)
+                next.AddOption(":no-video");
+
+            lock (mediaLock)
+            {
+                var p = player;
+                if (stopping || disposed || p is null)
+                {
+                    try { next.Dispose(); } catch { }
+                    return;
+                }
+
+                var old = media;
+                try { p.Stop(); } catch { }
+                Volatile.Write(ref streamAnchorSeconds, seconds);
+                p.Media = next;
+                media = next;
+                appliedVolume = -1;
+                appliedMute = -1;
+                audioOutputSynced = false;
+                audioSyncAttempts = 0;
+                needEqReapply = true;
+                try
+                {
+                    p.Mute = !isWatched;
+                    appliedMute = isWatched ? 0 : 1;
+                    if (eqInstalled && eq is not null)
+                        p.SetEqualizer(eq);
+                }
+                catch { }
+                p.Play();
+                try { old?.Dispose(); } catch { }
+            }
+
+            log($"vlc: jumped sliding stream to {seconds:F1}s");
+        }
+        catch (Exception ex)
+        {
+            log($"vlc: sliding stream seek failed: {ex.Message}");
         }
     }
 
@@ -1475,6 +1587,10 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
             try { media?.Dispose(); } catch { }
             media = null;
         }
+
+        var proxy = streamProxy;
+        streamProxy = null;
+        try { proxy?.Dispose(); } catch { }
 
         try { eq?.Dispose(); } catch { }
         eq = null;
