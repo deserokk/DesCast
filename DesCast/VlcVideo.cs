@@ -142,11 +142,13 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
 
     private bool spatialAimed;
 
-    private int appliedVolume = -1;
+    private volatile int appliedVolume = -1;
 
     private volatile bool focusMuted = VolumeControl.FocusMuted;
 
-    private bool volumeSyncedPlaying;
+    private volatile bool audioOutputSynced;
+    private volatile bool needEqReapply;
+    private int audioSyncAttempts;
 
     private Equalizer? eq;
 
@@ -213,7 +215,7 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
 
     private volatile bool heardSomething;
     private volatile bool isWatched = true;
-    private int appliedMute = -1;
+    private volatile int appliedMute = -1;
 
     private long firstFrameAtMs = -1;
     private volatile bool endReached;
@@ -913,6 +915,7 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
 
     public void SetWatched(bool watched)
     {
+        var wasWatched = isWatched;
         isWatched = watched;
         if (stopping) return;
         var p = player;
@@ -920,20 +923,33 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
 
         try
         {
-            var wantMute = watched ? 0 : 1;
-            if (appliedMute != wantMute)
-            {
-                p.Mute = !watched;
-                appliedMute = wantMute;
-            }
-
             if (!watched)
             {
+                if (appliedMute != 1 || (p.State == VLCState.Playing && !p.Mute))
+                {
+                    p.Mute = true;
+                    appliedMute = 1;
+                }
                 if (p.State == VLCState.Playing) p.SetPause(true);
+                audioOutputSynced = false;
+                audioSyncAttempts = 0;
             }
-            else if (p.State == VLCState.Paused)
+            else
             {
-                p.SetPause(false);
+                if (!wasWatched)
+                {
+                    audioOutputSynced = false;
+                    audioSyncAttempts = 0;
+                }
+
+                if (p.State == VLCState.Paused)
+                    p.SetPause(false);
+
+                if (appliedMute != 0 || p.Mute)
+                {
+                    p.Mute = false;
+                    if (!p.Mute) appliedMute = 0;
+                }
             }
         }
         catch
@@ -1071,7 +1087,18 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
                 media = next;
                 openedComplete = !System.IO.File.Exists(path + ".incomplete");
                 appliedVolume = -1;
-                volumeSyncedPlaying = false;
+                appliedMute = -1;
+                audioOutputSynced = false;
+                audioSyncAttempts = 0;
+                needEqReapply = true;
+                try
+                {
+                    p.Mute = !isWatched;
+                    appliedMute = isWatched ? 0 : 1;
+                    if (eqInstalled && eq is not null)
+                        p.SetEqualizer(eq);
+                }
+                catch { }
                 p.Play();
                 try { old?.Dispose(); } catch { }
             }
@@ -1191,16 +1218,54 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
 
             var baseline = volume;
 
-            var needSync = !volumeSyncedPlaying && p.State == VLCState.Playing;
-            if (volume != appliedVolume || needSync)
+            var isPlaying = p.State == VLCState.Playing;
+            if (!audioOutputSynced && isWatched && isPlaying)
             {
-                appliedVolume = volume;
-                if (needSync) volumeSyncedPlaying = true;
-                p.Volume = volume;
-                volumeWrites++;
-            }
+                var liveVol = p.Volume;
+                var wasMuted = p.Mute;
+                if (wasMuted || appliedMute != 0)
+                {
+                    p.Mute = false;
+                    appliedMute = 0;
+                }
+                if (appliedVolume != volume || liveVol != volume)
+                {
+                    appliedVolume = volume;
+                    p.Volume = volume;
+                    volumeWrites++;
+                }
+                if (needEqReapply && eqInstalled && eq is not null)
+                {
+                    needEqReapply = false;
+                    appliedPreampDb = float.NaN;
+                    if (appliedAmps is not null)
+                        Array.Fill(appliedAmps, float.NaN);
+                }
+                ApplyEqualizer(p, preampDb, extraBoostDb, spatialMuffle, spatialDull);
 
-            ApplyEqualizer(p, preampDb, extraBoostDb, spatialMuffle, spatialDull);
+                if (liveVol >= 0)
+                {
+                    var afterVol = p.Volume;
+                    var afterMuted = p.Mute;
+                    if ((afterVol == volume && !afterMuted) || ++audioSyncAttempts >= 60)
+                    {
+                        audioOutputSynced = true;
+                        audioSyncAttempts = 0;
+                        if (wasMuted || (liveVol >= 0 && liveVol != volume))
+                            log($"vlc: synced live audio output (vol {liveVol}->{afterVol}, muted {wasMuted}->{afterMuted})");
+                    }
+                }
+            }
+            else
+            {
+                if (volume != appliedVolume)
+                {
+                    appliedVolume = volume;
+                    p.Volume = volume;
+                    volumeWrites++;
+                }
+                ApplyEqualizer(p, preampDb, extraBoostDb, spatialMuffle, spatialDull);
+            }
 
             if (traceTaken < TraceSamples)
             {
@@ -1343,8 +1408,10 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
             ? "--"
             : (appliedPreampDb - EqualizerUnityPreampDb).ToString("0.0", CultureInfo.InvariantCulture);
         var muted = player?.Mute == true;
+        var liveVol = player?.Volume ?? -1;
 
         return $"gain {spatialGain:0.000} ({db} dB) = preamp {pre} dB + vol {appliedVolume}"
+             + (liveVol != appliedVolume ? $" (vlc {liveVol})" : string.Empty)
              + $"; local {VolumeControl.Percent}%"
              + $"; muffle {spatialMuffle:0.00} dull {spatialDull:0.00}"
              + $" eq {(eqInstalled ? "in-chain" : "pending")}{(muted ? " MUTED" : string.Empty)}";
