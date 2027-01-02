@@ -92,6 +92,7 @@ public sealed class ScreenRenderer : IDisposable
     private struct LightsBlock
     {
         public Vector4 LightMeta;
+        public Vector4 EnvAmbient;
         public LightGpuArray Lights;
     }
 
@@ -160,6 +161,7 @@ struct SceneLightGpu
 cbuffer SceneLights : register(b1)
 {
     float4 LightMeta; // x = count, y = hasSceneColor, z = sceneW, w = sceneH
+    float4 EnvAmbient; // rgb = stable room ambient from EnvManager
     SceneLightGpu Lights[64];
 };
 
@@ -208,13 +210,15 @@ Texture2D<float4> NextContent : register(t2);
 Texture2D<float>  SceneDepth  : register(t1);
 Texture2D<float4> SceneColor  : register(t3);
 Texture2D<float4> GlowTex     : register(t4);
+Texture2D<float4> OverlayTex  : register(t5);
 SamplerState      LinearClamp : register(s0);
 
 static const float GlowPad = 0.22;
 
 float3 EvaluateDynamicLighting(float3 worldPos, float3 surfNormal, float2 screenUv)
 {
-    float3 accum = float3(0.24, 0.24, 0.26);
+    float hemi = lerp(0.90, 1.08, saturate(surfNormal.y * 0.5 + 0.5));
+    float3 accum = EnvAmbient.rgb * hemi;
     int count = clamp((int)LightMeta.x, 0, 16);
     [loop] for (int li = 0; li < count; li++)
     {
@@ -249,23 +253,7 @@ float3 EvaluateDynamicLighting(float3 worldPos, float3 surfNormal, float2 screen
         accum += Lights[li].ColorInt.rgb * (Lights[li].ColorInt.w * atten * cone * ndl * 0.85);
     }
 
-    if (LightMeta.y > 0.5 && LightMeta.z > 4.0 && LightMeta.w > 4.0)
-    {
-        int2 maxSc = int2((int)LightMeta.z - 1, (int)LightMeta.w - 1);
-        int2 sc = clamp(int2(screenUv * LightMeta.zw), int2(0, 0), maxSc);
-        float3 s0 = SceneColor.Load(int3(sc, 0)).rgb;
-        float3 s1 = SceneColor.Load(int3(clamp(sc + int2(-6, 0), int2(0, 0), maxSc), 0)).rgb;
-        float3 s2 = SceneColor.Load(int3(clamp(sc + int2( 6, 0), int2(0, 0), maxSc), 0)).rgb;
-        float3 s3 = SceneColor.Load(int3(clamp(sc + int2(0, -6), int2(0, 0), maxSc), 0)).rgb;
-        float3 s4 = SceneColor.Load(int3(clamp(sc + int2(0,  6), int2(0, 0), maxSc), 0)).rgb;
-        float3 sceneAvg = (s0 * 2.0 + s1 + s2 + s3 + s4) * (1.0 / 6.0);
-        float sceneLuma = dot(sceneAvg, float3(0.2126, 0.7152, 0.0722));
-        float3 sceneTint = clamp(sceneAvg / max(sceneLuma, 0.06), 0.55, 1.55);
-        float sceneBoost = smoothstep(0.05, 0.72, sceneLuma) * 0.62;
-        accum += lerp(float3(1.0, 1.0, 1.0), sceneTint, 0.55) * sceneBoost;
-    }
-
-    return clamp(accum, float3(0.18, 0.18, 0.20), float3(1.40, 1.40, 1.40));
+    return clamp(accum, float3(0.28, 0.28, 0.30), float3(1.40, 1.40, 1.40));
 }
 
 float3 EvaluateGlassSpecular(float3 worldPos, float3 surfNormal, float3 viewDir)
@@ -859,7 +847,7 @@ float3 GradePanelRgb(float3 rgb, float3 hitPos, float3 hitN, float2 screenUv)
     float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
     rgb = lerp(luma.xxx, rgb, Grade.y);
     rgb = saturate(rgb);
-    if (Tint.w > 0.5 && Tint.w < 1.5)
+    if ((Tint.w > 0.5 && Tint.w < 1.5) || Tint.w > 2.5)
         rgb = saturate(rgb * EvaluateDynamicLighting(hitPos, hitN, screenUv));
     return rgb;
 }
@@ -2189,7 +2177,7 @@ float4 PSMain(VSOut i) : SV_Target
     if (!onFace)
     {
         float3 sideCol = Edge.rgb;
-        if (Tint.w > 0.5) sideCol *= EvaluateDynamicLighting(hit, hitNormal, i.uv);
+        if ((Tint.w > 0.5 && Tint.w < 1.5) || Tint.w > 2.5) sideCol *= EvaluateDynamicLighting(hit, hitNormal, i.uv);
         return float4(saturate(sideCol), Center.w);
     }
 
@@ -2206,6 +2194,12 @@ float4 PSMain(VSOut i) : SV_Target
         bool insideLogo = (luv.x >= 0.0 && luv.x <= 1.0 && luv.y >= 0.0 && luv.y <= 1.0);
         float logoA = insideLogo ? Content.SampleLevel(LinearClamp, luv, 0).a : 0.0;
         c = float4(lerp(bg, Tint.rgb, logoA) * Flags2.y, 1.0);
+        if (Curve.z > 0.5)
+        {
+            float4 ov = OverlayTex.SampleLevel(LinearClamp, baseUv, 0);
+            c.rgb = lerp(c.rgb, ov.rgb, ov.a);
+            c.a = max(c.a, ov.a);
+        }
     }
     else
     {
@@ -2263,6 +2257,13 @@ float4 PSMain(VSOut i) : SV_Target
 
             // Colour only. Scaling alpha too would make dimming and fading the same control.
             c.rgb = GradePanelRgb(c.rgb, hit, hitNormal, i.uv);
+        }
+
+        if (Curve.z > 0.5)
+        {
+            float4 ov = OverlayTex.SampleLevel(LinearClamp, baseUv, 0);
+            c.rgb = lerp(c.rgb, ov.rgb, ov.a);
+            c.a = max(c.a, ov.a);
         }
     }
 
@@ -2451,8 +2452,9 @@ float4 PSMain(VSOut i) : SV_Target
         }
     }
 
-    // Subtle obsidian glass sheen on powered-off Video screens (glare-free while powered on).
-    if (Tint.w > 1.5 && onFace)
+    // Subtle obsidian glass sheen on powered-off Video screens (Tint.w == 2)
+    // and satin melamine glare/SSR on lit Whiteboards (Tint.w == 3).
+    if (Tint.w > 1.5 && Tint.w < 2.5 && onFace)
     {
         float3 faceN = (dot(hitNormal, -dir) >= 0.0) ? hitNormal : -hitNormal;
         float ndv = saturate(dot(faceN, -dir));
@@ -2462,6 +2464,19 @@ float4 PSMain(VSOut i) : SV_Target
         float3 sceneRefl = SampleSceneReflection(hit, reflDir, i.uv) * (0.04 + 0.22 * fresnel);
         float envSheen = (0.012 + 0.065 * fresnel) * (0.4 + 0.6 * saturate(reflDir.y * 0.65 + 0.45));
         c.rgb = saturate(c.rgb + spec + sceneRefl + float3(0.75, 0.82, 0.90) * envSheen);
+    }
+    else if (Tint.w > 2.5 && onFace)
+    {
+        float sheen = clamp(Curve.w, 0.0, 1.5);
+        float3 faceN = (dot(hitNormal, -dir) >= 0.0) ? hitNormal : -hitNormal;
+        float ndv = saturate(dot(faceN, -dir));
+        float fresnel = pow(1.0 - ndv, 3.0);
+        float3 reflDir = reflect(dir, faceN);
+        float3 spec = EvaluateGlassSpecular(hit, faceN, dir) * (0.48 * sheen);
+        float3 sceneRefl = SampleSceneReflection(hit, reflDir, i.uv) * ((0.03 + 0.24 * fresnel) * sheen);
+        float overhead = pow(saturate(reflDir.y * 0.85 + 0.25), 2.2) * (0.04 + 0.14 * fresnel) * sheen;
+        float3 overheadTint = lerp(float3(0.92, 0.94, 0.98), EnvAmbient.rgb / max(dot(EnvAmbient.rgb, float3(0.2126, 0.7152, 0.0722)), 0.08), 0.35);
+        c.rgb = saturate(c.rgb + spec + sceneRefl + overheadTint * overhead);
     }
 
     // Soften the panel edge in panel space, not image space, so the fade stays put when
@@ -3108,7 +3123,9 @@ float4 PSBeam(VSOut i) : SV_Target
         int GlassFrameSides = 0,
         float GlassFrameWidth = 0.035f,
         int GlassFrameStyle = 0,
-        float CurveDegrees = 0f);
+        float CurveDegrees = 0f,
+        nint OverlaySrv = 0,
+        float SheenStrength = 0f);
 
     public bool Render(
         int width, int height,
@@ -3118,7 +3135,8 @@ float4 PSBeam(VSOut i) : SV_Target
         ReadOnlySpan<VolumetricBeam> beams = default,
         ReadOnlySpan<SceneLightData> sceneLights = default,
         float timeSeconds = 0f,
-        ID3D11RenderTargetView? directTargetRtv = null)
+        ID3D11RenderTargetView? directTargetRtv = null,
+        Vector3? envAmbient = null)
     {
         if (!Initialised || (screens.Length == 0 && beams.Length == 0)) return false;
         if (game.DepthSrv == null && !disableOcclusion) return false;
@@ -3164,12 +3182,14 @@ float4 PSBeam(VSOut i) : SV_Target
             unsafe
             {
                 var lDst = (byte*)mappedLights.DataPointer;
+                var amb = envAmbient ?? new Vector3(0.42f, 0.42f, 0.44f);
                 *(Vector4*)lDst = new Vector4(
                     lightCount,
                     game.SceneColorSrv != null ? 1f : 0f,
                     game.SceneColorWidth,
                     game.SceneColorHeight);
-                var gDst = (LightGpu*)(lDst + sizeof(Vector4));
+                *(Vector4*)(lDst + sizeof(Vector4)) = new Vector4(amb, 0f);
+                var gDst = (LightGpu*)(lDst + 2 * sizeof(Vector4));
                 for (var li = 0; li < lightCount; li++)
                 {
                     var sl = sceneLights[li];
@@ -3292,7 +3312,7 @@ float4 PSBeam(VSOut i) : SV_Target
                             MathF.Max(panel.Saturation, 0f),
                             Math.Clamp(panel.EdgeSoftness, 0f, 0.5f),
                             modeGradeW),
-                        Tint = new Vector4(panel.Tint, panel.OffGlassSheen ? 2f : (panel.ReceiveLighting ? 1f : 0f)),
+                        Tint = new Vector4(panel.Tint, panel.OffGlassSheen ? (panel.ReceiveLighting ? 3f : 2f) : (panel.ReceiveLighting ? 1f : 0f)),
                         Uv = new Vector4(panel.UvScale, MathF.Max(panel.Thickness, 0f) * 0.5f, panel.FixtureMode > 0 ? panel.FixtureLevel : extraStandoff),
                         Edge = new Vector4(panel.EdgeColour, panel.PowerAnim),
                         Change = new Vector4(
@@ -3314,7 +3334,7 @@ float4 PSBeam(VSOut i) : SV_Target
                         MountParams = (panel.FixtureMode >= 2 || panel.MountParams.X > 0.01f)
                             ? panel.MountParams
                             : new Vector4(0.85f, 0.85f, 0f, 2f),
-                        Curve = new Vector4(effectiveCurveRad, panel.FixtureMode == 2 ? panel.GlassFrameStyle : 0f, 0f, 0f),
+                        Curve = new Vector4(effectiveCurveRad, panel.FixtureMode == 2 ? panel.GlassFrameStyle : 0f, panel.OverlaySrv != 0 ? 1f : 0f, Math.Clamp(panel.SheenStrength, 0f, 1.5f)),
                     };
 
                     if (!TryGetScissor(panel, cam, width, height, expandForGlow: false, out var sx, out var sy, out var sw, out var sh))
@@ -3331,6 +3351,17 @@ float4 PSBeam(VSOut i) : SV_Target
                         for (var r = 0; r < uiRectCount; r++) rectDst[r] = uiRects[r];
                     }
                     ctx.Unmap(cb!, 0);
+
+                    if (panel.OverlaySrv != 0)
+                    {
+                        Marshal.AddRef(panel.OverlaySrv);
+                        using var overlayContent = new ID3D11ShaderResourceView(panel.OverlaySrv);
+                        ctx.PSSetShaderResource(5, overlayContent);
+                    }
+                    else
+                    {
+                        ctx.PSSetShaderResource(5, null!);
+                    }
 
                     if (panel.ContentSrv != 0)
                     {
@@ -3351,6 +3382,7 @@ float4 PSBeam(VSOut i) : SV_Target
                         ctx.PSSetShaderResource(2, null!);
                         ctx.Draw(3, 0);
                     }
+                    ctx.PSSetShaderResource(5, null!);
                     drew = true;
                     drewSinceSceneCapture = true;
                 }
@@ -3433,6 +3465,7 @@ float4 PSBeam(VSOut i) : SV_Target
             ctx.PSSetShaderResource(2, null!);
             ctx.PSSetShaderResource(3, null!);
             ctx.PSSetShaderResource(4, null!);
+            ctx.PSSetShaderResource(5, null!);
             ctx.OMSetRenderTargets(savedRtvs, savedDsv);
             foreach (var r in savedRtvs) r?.Dispose();
             savedRtvs[0] = null!;

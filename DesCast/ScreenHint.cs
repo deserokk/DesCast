@@ -127,7 +127,8 @@ internal static class ScreenHint
                                       or ScreenPlacement.EmitterKind.HouseLight
                                       or ScreenPlacement.EmitterKind.PropSwap
                                       or ScreenPlacement.EmitterKind.GlassPane
-                                      or ScreenPlacement.EmitterKind.SkySwap))
+                                      or ScreenPlacement.EmitterKind.SkySwap
+                                      or ScreenPlacement.EmitterKind.Whiteboard))
             gazed = null;
 
         var remoteUp = RemotePip.Advance(gazed, dt);

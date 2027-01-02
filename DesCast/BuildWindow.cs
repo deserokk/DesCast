@@ -92,6 +92,7 @@ public sealed class BuildWindow : Window
         "Prop Swap",
         "Glass Pane",
         "Exterior Sky",
+        "Whiteboard",
     };
 
     private static readonly (ScreenPlacement.EmitterKind Kind, string Label, string Description, string DefaultName)[]
@@ -105,6 +106,7 @@ public sealed class BuildWindow : Window
             (ScreenPlacement.EmitterKind.PropSwap,   "Prop Swap",      "Swap vanilla housing props (Everkeep Bell)", "Prop Swap"),
             (ScreenPlacement.EmitterKind.GlassPane,  "Glass Pane",     "Clear, tinted, frosted, or rainy window glass", "Glass Pane"),
             (ScreenPlacement.EmitterKind.SkySwap,    "Exterior Sky",   "Live vanilla skybox outside your windows", "Exterior Sky"),
+            (ScreenPlacement.EmitterKind.Whiteboard, "Whiteboard",     "Drawable shared board with markers & eraser", "Whiteboard"),
         };
 
     private static readonly float[] PosStepPresets = { 0.01f, 0.05f, 0.25f };
@@ -180,9 +182,10 @@ public sealed class BuildWindow : Window
         "Prop Swaps",
         "Glass Panes",
         "Exterior Skies",
+        "Whiteboards",
     };
 
-    private readonly bool[] kindExpanded = new bool[8];
+    private readonly bool[] kindExpanded = new bool[KindGroupLabels.Length];
     private readonly List<int> groupIndicesScratch = new();
 
     private static readonly string[] PriorityLabels = { "Low", "Normal", "High", "Top" };
@@ -1052,19 +1055,20 @@ public sealed class BuildWindow : Window
             var nextKind = (ScreenPlacement.EmitterKind)kindIdx;
             ApplyKindDefaults(s, nextKind, s.Kind);
             s.Kind = nextKind;
-            kindExpanded[kindIdx] = true;
+            if ((uint)kindIdx < (uint)kindExpanded.Length)
+                kindExpanded[kindIdx] = true;
             dirty = true;
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Video Screen: synced video + audio · Poster / Sign: images, neon & notices · Music Player: room audio · Sound Dampener: 3D quiet zone · House Light: dimmable room light & lasers · Prop Swap: replace vanilla housing props · Glass Pane: window and partition glass");
+            ImGui.SetTooltip("Video Screen: synced video + audio · Poster / Sign: images, neon & notices · Music Player: room audio · Sound Dampener: 3D quiet zone · House Light: dimmable room light & lasers · Prop Swap: replace vanilla housing props · Glass Pane: window and partition glass · Exterior Sky: live vanilla skybox · Whiteboard: drawable board");
 
         ImGui.SameLine(0f, gap);
-        var roomAtCap = isSharedDraft && draftScreens.Count >= RoomService.MaxScreensPerRoom;
+        var roomAtCap = isSharedDraft && draftScreens.Count >= plugin.Rooms.ServerMaxScreensPerRoom;
         if (Chrome.IconPill("##copy_dev", FontAwesomeIcon.Clone, copyW, Neon.Accent, disabled: roomAtCap))
             DuplicateDevice(s, isSharedDraft);
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip(roomAtCap
-                ? $"Room limit reached ({RoomService.MaxScreensPerRoom} devices)"
+                ? $"Room limit reached ({plugin.Rooms.ServerMaxScreensPerRoom} devices)"
                 : "Copy Device: create a new device with all settings from this one");
 
         ImGui.Spacing();
@@ -1263,6 +1267,87 @@ public sealed class BuildWindow : Window
             }
             if (ImGui.IsItemHovered())
                 ImGui.SetTooltip("0% keeps indoor air clear; raise to blend outdoor atmospheric fog into the room.");
+
+            Chrome.EndCard();
+        }
+        else if (s.Kind == ScreenPlacement.EmitterKind.Whiteboard)
+        {
+            Chrome.BeginCard();
+            Chrome.SectionLabel("Whiteboard");
+
+            var surfaces = new[] { "Matte White", "Chalkboard", "Dark Slate" };
+            var surfIdx = (int)s.BoardStyle;
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.Combo("Surface##wb_surf", ref surfIdx, surfaces, surfaces.Length))
+            {
+                var prevSurf = s.BoardStyle;
+                var nextSurf = (ScreenPlacement.BoardSurface)Math.Clamp(surfIdx, 0, surfaces.Length - 1);
+                s.BoardStyle = nextSurf;
+                if (nextSurf == ScreenPlacement.BoardSurface.Chalkboard)
+                    s.BoardSheen = 0f;
+                else if (prevSurf == ScreenPlacement.BoardSurface.Chalkboard && s.BoardSheen < 0.01f)
+                    s.BoardSheen = 0.55f;
+                dirty = true;
+            }
+
+            var frames = new[] { "None (Frameless)", "Aluminum", "Matte Black", "Wood" };
+            var frameIdx = Math.Clamp((int)s.BoardFrame, 0, frames.Length - 1);
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.Combo("Frame##wb_frame", ref frameIdx, frames, frames.Length))
+            {
+                s.BoardFrame = (ScreenPlacement.BoardFrameStyle)frameIdx;
+                dirty = true;
+            }
+
+            if (s.BoardFrame != ScreenPlacement.BoardFrameStyle.None)
+            {
+                var showTray = s.BoardTray;
+                if (ImGui.Checkbox("Marker Tray##wb_tray", ref showTray))
+                {
+                    s.BoardTray = showTray;
+                    dirty = true;
+                }
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Show lower tray with markers and eraser (or chalk on Chalkboard)");
+            }
+
+            var sheenPct = Math.Clamp(s.BoardSheen, 0f, 1.5f) * 100f;
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.SliderFloat("Glare / Sheen##wb_sheen", ref sheenPct, 0f, 150f, "%.0f%%"))
+            {
+                s.BoardSheen = Math.Clamp(sheenPct / 100f, 0f, 1.5f);
+                dirty = true;
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Surface reflection and overhead glare (0% = dead matte, 100%+ = glossy glass board)");
+
+            var shared = s.BoardShared;
+            if (ImGui.Checkbox("Shared with room##wb_shared", ref shared))
+            {
+                s.BoardShared = shared;
+                dirty = true;
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("On: everyone sees the same strokes live. Off: local only to each viewer.");
+
+            var perms = new[] { "Off", "Editors Only", "Everyone" };
+            var permIdx = (int)s.DrawMode;
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.Combo("Who Can Draw##wb_perm", ref permIdx, perms, perms.Length))
+            {
+                s.DrawMode = (ScreenPlacement.DrawPermission)Math.Clamp(permIdx, 0, 2);
+                plugin.Cast.SetDrawMode(s.BoardStateKey(), s.DrawMode);
+                dirty = true;
+            }
+
+            ImGui.Spacing();
+            if (Chrome.NeonButton("Draw Now##wb_draw", Neon.Green))
+            {
+                plugin.Focus.TryFocus(s, plugin.Game.GetLocation(), Plugin.ClientState.TerritoryType, plugin.Game.GetCamera(), out _);
+            }
+            ImGui.SameLine(0f, 8f * scale);
+            if (Chrome.NeonButton("Clear Board##wb_clr", Neon.Red))
+                plugin.Boards.ClearBoard(s, plugin.Cast);
 
             Chrome.EndCard();
         }
@@ -2614,7 +2699,7 @@ public sealed class BuildWindow : Window
                 dirty = true;
             }
         }
-        else if (s.Kind == ScreenPlacement.EmitterKind.GlassPane)
+        else if (s.Kind is ScreenPlacement.EmitterKind.GlassPane or ScreenPlacement.EmitterKind.Whiteboard)
         {
             ImGui.Spacing();
             BeginTwoCol("##glass_wh", halfW, gap);
@@ -2795,6 +2880,67 @@ public sealed class BuildWindow : Window
         Chrome.EndCard();
         }
 
+        if (s.Kind == ScreenPlacement.EmitterKind.Video)
+        {
+            Chrome.BeginCard();
+            Chrome.SectionLabel("Telestrator (TV Drawing)");
+            var perms = new[] { "Off", "Editors Only", "Everyone" };
+            var permIdx = (int)s.DrawMode;
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.Combo("Default Drawing##tv_dperm", ref permIdx, perms, perms.Length))
+            {
+                s.DrawMode = (ScreenPlacement.DrawPermission)Math.Clamp(permIdx, 0, 2);
+                plugin.Cast.SetDrawMode(s.BoardStateKey(), s.DrawMode);
+                dirty = true;
+            }
+            var clearOnTrack = s.ClearDrawingOnTrackChange;
+            if (ImGui.Checkbox("Clear drawings when video changes##tv_dclr", ref clearOnTrack))
+            {
+                s.ClearDrawingOnTrackChange = clearOnTrack;
+                dirty = true;
+            }
+            Chrome.EndCard();
+        }
+
+        if (s.Kind is ScreenPlacement.EmitterKind.Video or ScreenPlacement.EmitterKind.Info or ScreenPlacement.EmitterKind.Whiteboard)
+        {
+            Chrome.BeginCard();
+            Chrome.SectionLabel("Focus Camera");
+            ImGui.TextColored(
+                s.HasFocusCameraPreset ? Neon.Green : Neon.Dim,
+                s.HasFocusCameraPreset ? "Custom angle saved" : "Auto (straight-on)");
+
+            if (Chrome.NeonButton("Save Current Camera##fc_save", Neon.Accent))
+            {
+                if (FocusCamera.TryCaptureCurrentCamera(out var cPos, out var cLook))
+                {
+                    s.HasFocusCameraPreset = true;
+                    s.FocusCameraPos = cPos;
+                    s.FocusCameraLookAt = cLook;
+                    dirty = true;
+                }
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Position your camera where you want viewers to look from, then click Save.");
+
+            ImGui.SameLine(0f, 6f * scale);
+            if (Chrome.NeonButton("Preview##fc_prev", Neon.Green))
+                plugin.Focus.TryFocus(s, plugin.Game.GetLocation(), Plugin.ClientState.TerritoryType, plugin.Game.GetCamera(), out _);
+
+            if (s.HasFocusCameraPreset)
+            {
+                ImGui.SameLine(0f, 6f * scale);
+                if (Chrome.NeonButton("Reset Auto##fc_rst", Neon.Amber))
+                {
+                    s.HasFocusCameraPreset = false;
+                    s.FocusCameraPos = Vector3.Zero;
+                    s.FocusCameraLookAt = Vector3.Zero;
+                    dirty = true;
+                }
+            }
+            Chrome.EndCard();
+        }
+
         if (s.Kind is ScreenPlacement.EmitterKind.Video
                 or ScreenPlacement.EmitterKind.Music
                 or ScreenPlacement.EmitterKind.Info)
@@ -2845,6 +2991,15 @@ public sealed class BuildWindow : Window
                     }
                     if (ImGui.IsItemHovered())
                         ImGui.SetTooltip("What this screen displays when powered on with nothing playing");
+
+                    var autoOff = s.IdleAutoOff;
+                    if (ImGui.Checkbox("Auto-off when idle (1h)", ref autoOff))
+                    {
+                        s.IdleAutoOff = autoOff;
+                        dirty = true;
+                    }
+                    if (ImGui.IsItemHovered())
+                        ImGui.SetTooltip("Automatically switch this TV off after 1 hour with nothing playing");
                 }
                 else if (s.Kind == ScreenPlacement.EmitterKind.Music)
                 {
@@ -3313,6 +3468,8 @@ public sealed class BuildWindow : Window
         if (!s.Powered) return ("Off", Neon.Dim);
         return s.Kind switch
         {
+            ScreenPlacement.EmitterKind.Whiteboard =>
+                (s.BoardShared ? "Shared Board" : "Local Board", Neon.Green),
             ScreenPlacement.EmitterKind.GlassPane =>
                 s.GlassRain > 0.05f ? ("Rainy Glass", Neon.Dim)
                 : s.GlassFrost > 0.05f ? ("Frosted Glass", Neon.Dim)
@@ -3428,6 +3585,23 @@ public sealed class BuildWindow : Window
             s.FitToImage = false;
             s.Fit = ScreenPlacement.Fitting.Letterbox;
             s.AmbientLight = true;
+        }
+        else if (nextKind == ScreenPlacement.EmitterKind.Whiteboard && prevKind != ScreenPlacement.EmitterKind.Whiteboard)
+        {
+            s.AmbientLight = false;
+            s.FitToImage = false;
+            s.BoardStyle = ScreenPlacement.BoardSurface.MatteWhite;
+            s.BoardFrame = ScreenPlacement.BoardFrameStyle.Aluminum;
+            s.BoardTray = true;
+            s.BoardSheen = 0.55f;
+            s.BoardShared = true;
+            s.DrawMode = ScreenPlacement.DrawPermission.Everyone;
+            s.Thickness = 0.028f;
+            if (MathF.Abs(s.Width - 3.0f) < 0.01f && MathF.Abs(s.Height - 1.6875f) < 0.01f)
+            {
+                s.Width = 2.2f;
+                s.Height = 1.3f;
+            }
         }
         else if (nextKind == ScreenPlacement.EmitterKind.GlassPane && prevKind != ScreenPlacement.EmitterKind.GlassPane)
         {
@@ -3796,7 +3970,8 @@ public sealed class BuildWindow : Window
             plugin.Config.Save();
         }
         gizmo.Reset();
-        kindExpanded[(int)screen.Kind] = true;
+        if ((uint)(int)screen.Kind < (uint)kindExpanded.Length)
+            kindExpanded[(int)screen.Kind] = true;
     }
 
     private static string NextDeviceName(string prefix, IReadOnlyList<ScreenPlacement> existing, ulong houseId)
@@ -3951,7 +4126,7 @@ public sealed class BuildWindow : Window
     private void DuplicateDevice(ScreenPlacement source, bool isSharedDraft)
     {
         var list = isSharedDraft ? draftScreens : plugin.Config.Screens;
-        if (isSharedDraft && list.Count >= RoomService.MaxScreensPerRoom) return;
+        if (isSharedDraft && list.Count >= plugin.Rooms.ServerMaxScreensPerRoom) return;
 
         var clone = ManifestScreen.From(source, string.Empty).ToPlacement();
         if (clone is null) return;
@@ -3987,7 +4162,8 @@ public sealed class BuildWindow : Window
             plugin.Config.Save();
         }
         gizmo.Reset();
-        kindExpanded[(int)clone.Kind] = true;
+        if ((uint)(int)clone.Kind < (uint)kindExpanded.Length)
+            kindExpanded[(int)clone.Kind] = true;
     }
 
     private static string NextCopyName(string baseName, IReadOnlyList<ScreenPlacement> existing, ulong houseId)

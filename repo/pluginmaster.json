@@ -3,8 +3,8 @@
     "Author": "deserokk",
     "Name": "DesHome",
     "InternalName": "DesCast",
-    "AssemblyVersion": "0.7.44.0",
-    "Description": "World-space screens, signage, frosted/rainy glass, interactive sliding and swinging doors, volumetric lighting, skybox overrides, acoustic rooms, and synced video/audio for FFXIV housing — hidden cleanly behind walls and players with automatic room sharing.",
+    "AssemblyVersion": "0.7.45.0",
+    "Description": "World-space screens, signage, interactive whiteboards with drawing and text, TV telestrator drawing, frosted/rainy glass, interactive sliding and swinging doors, volumetric lighting, skybox overrides, acoustic rooms, and synced video/audio for FFXIV housing — hidden cleanly behind walls and players with automatic room sharing.",
     "ApplicableVersion": "any",
     "RepoUrl": "https://github.com/deserokk/DesCast",
     "Tags": [
@@ -15,7 +15,7 @@
       "free company"
     ],
     "DalamudApiLevel": 15,
-    "Punchline": "Screens, architectural glass, doors, lighting, and synced media for your house",
+    "Punchline": "Screens, whiteboards, architectural glass, doors, lighting, and synced media for your house",
     "DownloadLinkInstall": "https://raw.githubusercontent.com/deserokk/DesCast/main/repo/DesCast/latest.zip",
     "DownloadLinkUpdate": "https://raw.githubusercontent.com/deserokk/DesCast/main/repo/DesCast/latest.zip",
     "DownloadLinkTesting": "https://raw.githubusercontent.com/deserokk/DesCast/main/repo/DesCast/latest.zip",

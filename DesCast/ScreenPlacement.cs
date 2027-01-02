@@ -21,6 +21,29 @@ public class ScreenPlacement
         PropSwap = 5,
         GlassPane = 6,
         SkySwap = 7,
+        Whiteboard = 8,
+    }
+
+    public enum BoardSurface
+    {
+        MatteWhite = 0,
+        Chalkboard = 1,
+        DarkSlate = 2,
+    }
+
+    public enum BoardFrameStyle
+    {
+        None = 0,
+        Aluminum = 1,
+        MatteBlack = 2,
+        Wood = 3,
+    }
+
+    public enum DrawPermission
+    {
+        Off = 0,
+        Editors = 1,
+        Everyone = 2,
     }
 
     public enum IdleScreenMode
@@ -104,6 +127,8 @@ public class ScreenPlacement
     public EmitterKind Kind { get; set; } = EmitterKind.Video;
 
     public IdleScreenMode IdleMode { get; set; } = IdleScreenMode.NoSource;
+
+    public bool IdleAutoOff { get; set; } = true;
 
     public string Channel { get; set; } = string.Empty;
 
@@ -376,6 +401,25 @@ public class ScreenPlacement
 
     internal string DoorStateKey()
         => !string.IsNullOrWhiteSpace(DoorGroup) ? "grp:" + NormaliseChannel(DoorGroup) : Name.Trim();
+
+    public BoardSurface BoardStyle { get; set; } = BoardSurface.MatteWhite;
+    public BoardFrameStyle BoardFrame { get; set; } = BoardFrameStyle.Aluminum;
+    public bool BoardTray { get; set; } = true;
+    public float BoardSheen { get; set; } = 0.55f;
+    public bool BoardShared { get; set; } = true;
+    public DrawPermission DrawMode { get; set; } = DrawPermission.Off;
+    public bool ClearDrawingOnTrackChange { get; set; } = true;
+    public bool HasFocusCameraPreset { get; set; }
+    public Vector3 FocusCameraPos { get; set; }
+    public Vector3 FocusCameraLookAt { get; set; }
+
+    internal string BoardStateKey()
+    {
+        var trimmed = Name?.Trim() ?? string.Empty;
+        return trimmed.Length > 0
+            ? trimmed
+            : $"board_{Position.X:F2}_{Position.Y:F2}_{Position.Z:F2}";
+    }
 
     public float EdgeSoftness { get; set; } = 0f;
 

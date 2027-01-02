@@ -176,11 +176,31 @@ public sealed class CastSync
     private long remoteId;
 
     private readonly Dictionary<string, bool> powerStates = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, long> powerTimestamps = new(StringComparer.OrdinalIgnoreCase);
     private long powerStampMs;
     private long powerId;
     private readonly Dictionary<string, bool> doorStates = new(StringComparer.OrdinalIgnoreCase);
     private long doorStampMs;
     private long doorId;
+
+    private readonly Dictionary<string, (int Rev, JArray Strokes)> boardStates = new(StringComparer.OrdinalIgnoreCase);
+    private long boardStampMs;
+    private long boardId;
+
+    private readonly Dictionary<string, int> drawModes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, HashSet<string>> drawGrants = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Dictionary<string, long>> drawRequests = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, long> lastDrawRequestSentMs = new(StringComparer.OrdinalIgnoreCase);
+    private long drawPermStampMs;
+    private long drawPermId;
+
+    public static int MaxPublishBytes { get; set; } = 8192;
+    public long LastPlaybackActivityMs { get; private set; }
+    public long RelayNowMs() => relay.NowMs();
+
+    public string LocalTag => relay.Tag;
+    public Action<string, JArray, int>? OnBoardStateReceived;
+    public Action<string>? OnCastSourceChanged;
 
     public bool BarrierActive => barrierSeq is not null;
     public int BarrierTotalCount => roster.Count;
@@ -568,6 +588,7 @@ public sealed class CastSync
             case "stop":
                 if (!Supersedes(ev)) return;
                 Accept(ev);
+                LastPlaybackActivityMs = ev.Data.Value<long?>("pst") ?? ev.RelayStampMs;
                 Clear("the holder stopped it");
                 return;
 
@@ -581,6 +602,18 @@ public sealed class CastSync
 
             case "door":
                 OnDoor(ev);
+                return;
+
+            case "board":
+                OnBoard(ev);
+                return;
+
+            case "draw_perm":
+                OnDrawPerm(ev);
+                return;
+
+            case "draw_req":
+                OnDrawReq(ev);
                 return;
         }
     }
@@ -612,10 +645,17 @@ public sealed class CastSync
         return powerStates.TryGetValue(screenName, out var on) ? on : null;
     }
 
+    public long? PowerUpdatedAt(string screenName)
+    {
+        if (powerTimestamps.Count == 0 || screenName.Length == 0) return null;
+        return powerTimestamps.TryGetValue(screenName, out var ts) ? ts : null;
+    }
+
     public void SetScreenPower(string screenName, bool on)
     {
         if (screenName.Length == 0) return;
         powerStates[screenName] = on;
+        powerTimestamps[screenName] = relay.NowMs();
         if (!relay.Live) return;
 
         PublishPowerStates();
@@ -625,13 +665,21 @@ public sealed class CastSync
     private void PublishPowerStates()
     {
         var states = new JObject();
-        foreach (var (k, v) in powerStates) states[k] = v;
+        var times = new JObject();
+        foreach (var (k, v) in powerStates)
+        {
+            states[k] = v;
+            if (powerTimestamps.TryGetValue(k, out var ts) && ts > 0)
+                times[k] = ts;
+        }
 
         relay.Send("power", new JObject
         {
             ["n"] = Nonce(),
             ["by"] = relay.Tag,
+            ["persist"] = true,
             ["states"] = states,
+            ["at"] = times,
         });
     }
 
@@ -641,12 +689,17 @@ public sealed class CastSync
 
         if (ev.Data["states"] is JObject states)
         {
+            var fallbackTs = ev.Data.Value<long?>("pst") ?? ev.RelayStampMs;
+            var times = ev.Data["at"] as JObject;
             powerStates.Clear();
+            powerTimestamps.Clear();
             foreach (var prop in states.Properties())
             {
                 if (prop.Name.Length == 0) continue;
                 powerStates[prop.Name] = prop.Value.Value<bool>();
-                if (powerStates.Count >= 64) break;
+                var ts = times?.Value<long?>(prop.Name) ?? fallbackTs;
+                if (ts > 0) powerTimestamps[prop.Name] = ts;
+                if (powerStates.Count >= 128) break;
             }
             log("cast: synced screen power state from room");
         }
@@ -677,6 +730,7 @@ public sealed class CastSync
         {
             ["n"] = Nonce(),
             ["by"] = relay.Tag,
+            ["persist"] = true,
             ["states"] = states,
         });
     }
@@ -692,10 +746,278 @@ public sealed class CastSync
             {
                 if (prop.Name.Length == 0) continue;
                 doorStates[prop.Name] = prop.Value.Value<bool>();
-                if (doorStates.Count >= 64) break;
+                if (doorStates.Count >= 128) break;
             }
             log("cast: synced door state from room");
         }
+    }
+
+    public bool TryGetBoardState(string key, out JArray strokes, out int rev)
+    {
+        if (key.Length > 0 && boardStates.TryGetValue(key, out var entry))
+        {
+            strokes = (JArray)entry.Strokes.DeepClone();
+            rev = entry.Rev;
+            return true;
+        }
+        strokes = new JArray();
+        rev = 0;
+        return false;
+    }
+
+    public void PublishBoardState(string key, JArray strokes, int rev)
+    {
+        if (key.Length == 0) return;
+
+        var copy = (JArray)strokes.DeepClone();
+        TrimBoardToBudget(copy);
+        boardStates[key] = (rev, copy);
+
+        if (!relay.Live) return;
+        PublishAllBoards(key);
+    }
+
+    private void PublishAllBoards(string priorityKey)
+    {
+
+        var maxPayloadBytes = Math.Max(7000, MaxPublishBytes - 4096);
+
+        JObject BuildPayload()
+        {
+            var map = new JObject();
+            var hasAnyStrokes = false;
+            foreach (var (k, v) in boardStates)
+            {
+                if (v.Strokes.Count > 0) hasAnyStrokes = true;
+                map[k] = new JObject
+                {
+                    ["r"] = v.Rev,
+                    ["s"] = v.Strokes,
+                };
+            }
+            return new JObject
+            {
+                ["n"] = Nonce(),
+                ["by"] = relay.Tag,
+                ["persist"] = hasAnyStrokes,
+                ["b"] = map,
+            };
+        }
+
+        var payload = BuildPayload();
+        var guard = 0;
+        while (guard++ < 1600
+               && System.Text.Encoding.UTF8.GetByteCount(payload.ToString(Newtonsoft.Json.Formatting.None)) > maxPayloadBytes)
+        {
+            var trimmed = false;
+            foreach (var (k, v) in boardStates)
+            {
+                if (string.Equals(k, priorityKey, StringComparison.OrdinalIgnoreCase)) continue;
+                if (v.Strokes.Count > 0)
+                {
+                    v.Strokes.RemoveAt(0);
+                    trimmed = true;
+                    break;
+                }
+            }
+
+            if (!trimmed && boardStates.TryGetValue(priorityKey, out var prio) && prio.Strokes.Count > 0)
+            {
+                prio.Strokes.RemoveAt(0);
+                trimmed = true;
+            }
+
+            if (!trimmed) break;
+            payload = BuildPayload();
+        }
+
+        relay.Send("board", payload);
+    }
+
+    private static void TrimBoardToBudget(JArray strokes)
+    {
+        while (strokes.Count > 400)
+            strokes.RemoveAt(0);
+    }
+
+    private void OnBoard(RelayEvent ev)
+    {
+        if (!AcceptStamp(ev, ref boardStampMs, ref boardId)) return;
+
+        if (ev.Data["b"] is not JObject map) return;
+        foreach (var prop in map.Properties())
+        {
+            if (prop.Name.Length == 0 || prop.Value is not JObject entry) continue;
+            var rev = entry.Value<int?>("r") ?? 0;
+            var strokes = entry["s"] as JArray ?? new JArray();
+            boardStates[prop.Name] = (rev, (JArray)strokes.DeepClone());
+            OnBoardStateReceived?.Invoke(prop.Name, strokes, rev);
+            if (boardStates.Count >= 64) break;
+        }
+    }
+
+    public ScreenPlacement.DrawPermission EffectiveDrawMode(ScreenPlacement s)
+    {
+        var key = s.BoardStateKey();
+        if (key.Length > 0 && drawModes.TryGetValue(key, out var raw))
+            return (ScreenPlacement.DrawPermission)Math.Clamp(raw, 0, 2);
+        return s.DrawMode;
+    }
+
+    public bool HasDrawGrant(string key, string tag)
+    {
+        if (key.Length == 0 || string.IsNullOrEmpty(tag)) return false;
+        return drawGrants.TryGetValue(key, out var set) && set.Contains(tag);
+    }
+
+    public void SetDrawMode(string key, ScreenPlacement.DrawPermission mode)
+    {
+        if (key.Length == 0) return;
+        drawModes[key] = (int)mode;
+        if (mode == ScreenPlacement.DrawPermission.Off)
+        {
+            drawGrants.Remove(key);
+            drawRequests.Remove(key);
+        }
+        if (relay.Live) PublishDrawPerms();
+    }
+
+    public void GrantDrawAccess(string key, string tag)
+    {
+        if (key.Length == 0 || string.IsNullOrEmpty(tag)) return;
+        if (!drawGrants.TryGetValue(key, out var set))
+        {
+            set = new HashSet<string>(StringComparer.Ordinal);
+            drawGrants[key] = set;
+        }
+        set.Add(tag);
+        if (drawRequests.TryGetValue(key, out var reqs))
+            reqs.Remove(tag);
+        if (relay.Live) PublishDrawPerms();
+    }
+
+    public void DenyDrawAccess(string key, string tag)
+    {
+        if (key.Length == 0 || string.IsNullOrEmpty(tag)) return;
+        if (drawRequests.TryGetValue(key, out var reqs))
+            reqs.Remove(tag);
+        if (drawGrants.TryGetValue(key, out var set) && set.Remove(tag) && relay.Live)
+            PublishDrawPerms();
+    }
+
+    public bool RequestDrawAccess(string key)
+    {
+        if (key.Length == 0 || !relay.Live) return false;
+        var now = relay.NowMs();
+        if (lastDrawRequestSentMs.TryGetValue(key, out var prev) && now - prev < 10_000)
+            return false;
+        lastDrawRequestSentMs[key] = now;
+
+        relay.Send("draw_req", new JObject
+        {
+            ["n"] = Nonce(),
+            ["by"] = relay.Tag,
+            ["transient"] = true,
+            ["k"] = key,
+        });
+        return true;
+    }
+
+    public IReadOnlyList<string> PendingDrawRequests(string key)
+    {
+        if (key.Length == 0 || !drawRequests.TryGetValue(key, out var reqs) || reqs.Count == 0)
+            return Array.Empty<string>();
+
+        var now = relay.NowMs();
+        List<string>? expired = null;
+        List<string>? active = null;
+        foreach (var (tag, ts) in reqs)
+        {
+            if (now - ts > 90_000)
+            {
+                expired ??= new List<string>();
+                expired.Add(tag);
+            }
+            else
+            {
+                active ??= new List<string>();
+                active.Add(tag);
+            }
+        }
+        if (expired is not null)
+            foreach (var t in expired) reqs.Remove(t);
+
+        return active is not null ? active : Array.Empty<string>();
+    }
+
+    private void PublishDrawPerms()
+    {
+        var modesObj = new JObject();
+        foreach (var (k, v) in drawModes) modesObj[k] = v;
+
+        var grantsObj = new JObject();
+        foreach (var (k, set) in drawGrants)
+        {
+            if (set.Count == 0) continue;
+            var arr = new JArray();
+            foreach (var t in set) arr.Add(t);
+            grantsObj[k] = arr;
+        }
+
+        relay.Send("draw_perm", new JObject
+        {
+            ["n"] = Nonce(),
+            ["by"] = relay.Tag,
+            ["m"] = modesObj,
+            ["g"] = grantsObj,
+        });
+    }
+
+    private void OnDrawPerm(RelayEvent ev)
+    {
+        if (!AcceptStamp(ev, ref drawPermStampMs, ref drawPermId)) return;
+
+        if (ev.Data["m"] is JObject modesObj)
+        {
+            drawModes.Clear();
+            foreach (var prop in modesObj.Properties())
+            {
+                if (prop.Name.Length == 0) continue;
+                drawModes[prop.Name] = Math.Clamp(prop.Value.Value<int>(), 0, 2);
+                if (drawModes.Count >= 32) break;
+            }
+        }
+
+        if (ev.Data["g"] is JObject grantsObj)
+        {
+            drawGrants.Clear();
+            foreach (var prop in grantsObj.Properties())
+            {
+                if (prop.Name.Length == 0 || prop.Value is not JArray arr) continue;
+                var set = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var item in arr)
+                {
+                    var t = item.Value<string>();
+                    if (!string.IsNullOrEmpty(t)) set.Add(t);
+                }
+                if (set.Count > 0) drawGrants[prop.Name] = set;
+                if (drawGrants.Count >= 32) break;
+            }
+        }
+    }
+
+    private void OnDrawReq(RelayEvent ev)
+    {
+        var key = ev.Data.Value<string>("k") ?? string.Empty;
+        var by = ev.Data.Value<string>("by") ?? string.Empty;
+        if (key.Length == 0 || by.Length == 0) return;
+
+        if (!drawRequests.TryGetValue(key, out var reqs))
+        {
+            reqs = new Dictionary<string, long>(StringComparer.Ordinal);
+            drawRequests[key] = reqs;
+        }
+        reqs[by] = relay.NowMs();
     }
 
     private static bool AcceptStamp(RelayEvent ev, ref long lastStampMs, ref long lastId)
@@ -766,6 +1088,7 @@ public sealed class CastSync
         if (seq.Length == 0 || src.Length == 0) return;
 
         Accept(ev);
+        LastPlaybackActivityMs = ev.RelayStampMs;
 
         var next = new CastState
         {
@@ -798,7 +1121,11 @@ public sealed class CastSync
         Adopt(next);
         State = Phase.Loading;
 
-        if (moved && previous is { Length: > 0 }) dropContent?.Invoke(previous);
+        if (moved && previous is { Length: > 0 })
+        {
+            dropContent?.Invoke(previous);
+            OnCastSourceChanged?.Invoke(src);
+        }
         else if (!moved && heldPlayer is { Finished: true })
         {
             dropContent?.Invoke(src);
@@ -849,6 +1176,11 @@ public sealed class CastSync
         if (seq.Length == 0 || src.Length == 0 || t <= 0) return;
 
         Accept(ev);
+        var relNow = relay.NowMs();
+        var relTotal = ev.Data.Value<long?>("total") ?? 0;
+        LastPlaybackActivityMs = relTotal > 0 && relNow >= epoch + relTotal
+            ? epoch + relTotal
+            : relNow;
 
         var next = new CastState
         {
@@ -858,7 +1190,7 @@ public sealed class CastSync
             House = ParseHouse(ev.Data.Value<string>("house")),
             EpochMs = epoch,
             HeldAtMs = null,
-            TotalMs = ev.Data.Value<long?>("total") ?? 0,
+            TotalMs = relTotal,
             ReleaseAtMs = t,
             By = ev.Data.Value<string>("by") ?? string.Empty,
         };
@@ -876,7 +1208,11 @@ public sealed class CastSync
         lastAutoplayTriggerMs = 0;
         wasPriorityDucked = false;
         Adopt(next);
-        if (moved && previous is { Length: > 0 }) dropContent?.Invoke(previous);
+        if (moved && previous is { Length: > 0 })
+        {
+            dropContent?.Invoke(previous);
+            OnCastSourceChanged?.Invoke(src);
+        }
         else if (!moved && heldPlayer is { Finished: true })
         {
             dropContent?.Invoke(src);
@@ -934,6 +1270,7 @@ public sealed class CastSync
         if (src.Length == 0) return;
 
         Accept(ev);
+        LastPlaybackActivityMs = ev.Data.Value<long?>("pst") ?? ev.RelayStampMs;
 
         var next = new CastState
         {
@@ -1510,6 +1847,10 @@ public sealed class CastSync
             PublishPowerStates();
         if (doorStates.Count > 0 && relay.Live)
             PublishDoorStates();
+        if (boardStates.Count > 0 && relay.Live)
+            PublishAllBoards(string.Empty);
+        if ((drawModes.Count > 0 || drawGrants.Count > 0) && relay.Live)
+            PublishDrawPerms();
 
         if (state is not { } s) return;
         if (!s.Seq.StartsWith(Cid, StringComparison.Ordinal)) return;
@@ -1578,12 +1919,25 @@ public sealed class CastSync
         remoteId = 0;
 
         powerStates.Clear();
+        powerTimestamps.Clear();
         powerStampMs = 0;
         powerId = 0;
 
         doorStates.Clear();
         doorStampMs = 0;
         doorId = 0;
+
+        boardStates.Clear();
+        boardStampMs = 0;
+        boardId = 0;
+
+        drawModes.Clear();
+        drawGrants.Clear();
+        drawRequests.Clear();
+        lastDrawRequestSentMs.Clear();
+        drawPermStampMs = 0;
+        drawPermId = 0;
+        LastPlaybackActivityMs = 0;
 
         if (state is not null) Clear("the room changed");
     }

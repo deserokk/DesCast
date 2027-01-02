@@ -176,7 +176,7 @@ internal sealed unsafe class CollisionManager : IDisposable
         {
             var s = devices[i];
             if (!s.Enabled || !s.Powered || !s.Collision) continue;
-            if (s.Kind is not (ScreenPlacement.EmitterKind.GlassPane or ScreenPlacement.EmitterKind.Video or ScreenPlacement.EmitterKind.Info))
+            if (s.Kind is not (ScreenPlacement.EmitterKind.GlassPane or ScreenPlacement.EmitterKind.Video or ScreenPlacement.EmitterKind.Info or ScreenPlacement.EmitterKind.Whiteboard))
                 continue;
             if (editingSelected is not null && ReferenceEquals(s, editingSelected))
                 continue;

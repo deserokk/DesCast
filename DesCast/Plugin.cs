@@ -100,6 +100,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly RemoteWindow remoteWindow;
     private readonly RadioWindow radioWindow;
     private readonly SourcesHelpWindow sourcesHelpWindow;
+    private readonly FocusHudWindow focusHudWindow;
     private bool onboardingDismissed;
 
     internal bool SettingsWindowOpen
@@ -391,6 +392,16 @@ public sealed class Plugin : IDalamudPlugin
         Identity = new RelayIdentity(Config);
 
         Casts = new CastManager(Relay, LogVideo, DropCastContent);
+        Boards.WarmUpAsync();
+        Cast.OnBoardStateReceived = (key, strokes, rev) => Boards.ApplyRemoteBoard(key, strokes, rev);
+        Cast.OnCastSourceChanged = _ =>
+        {
+            if (Game.GetLocation() is { } loc)
+            {
+                FillScreensHere(loc, updateScreensScratch);
+                Boards.OnTrackChanged(updateScreensScratch, Cast);
+            }
+        };
         Probe = new VideoProbe(Game, PluginInterface.ConfigDirectory.FullName);
         preUi = new PreUiComposite(GameInterop, Game, Renderer);
         propSwap = new PropSwapManager(GameInterop, Data);
@@ -408,12 +419,15 @@ public sealed class Plugin : IDalamudPlugin
         remoteWindow = new RemoteWindow(this);
         radioWindow = new RadioWindow(this);
         sourcesHelpWindow = new SourcesHelpWindow(this);
+        focusHudWindow = new FocusHudWindow(this, Focus);
         windows.AddWindow(placementWindow);
         windows.AddWindow(buildWindow);
         windows.AddWindow(settingsWindow);
         windows.AddWindow(remoteWindow);
         windows.AddWindow(radioWindow);
         windows.AddWindow(sourcesHelpWindow);
+        windows.AddWindow(focusHudWindow);
+        Focus.OnFocusChanged = open => focusHudWindow.IsOpen = open;
 
         Commands.AddHandler(CommandName, new CommandInfo(OnCommand)
         {
@@ -803,6 +817,76 @@ public sealed class Plugin : IDalamudPlugin
             }
         }
 
+        if (args.Trim().StartsWith("camprobe", StringComparison.OrdinalIgnoreCase))
+        {
+            var cpTrim = args.Trim();
+            var cpSub = cpTrim.Length > "camprobe".Length
+                ? cpTrim["camprobe".Length..].Trim().ToLowerInvariant()
+                : string.Empty;
+
+            if (cpSub == "arm")
+            {
+                Focus.ProbeArmed = !Focus.ProbeArmed;
+                Chat.Print($"DesHome: camprobe hold-ring {(Focus.ProbeArmed ? "ARMED (hold LMB 0.75s on any screen)" : "DISARMED")}.");
+                return;
+            }
+
+            if (cpSub == "off")
+            {
+                Focus.ProbeArmed = false;
+                Focus.Exit("command-off");
+                Chat.Print("DesHome: camprobe off.");
+                return;
+            }
+
+            if (cpSub == "dump")
+            {
+                var dump = Focus.DumpDiagnostics(Game.GetCamera());
+                Chat.Print("DesHome: " + dump);
+                return;
+            }
+
+            var cam = Game.GetCamera();
+            var loc = Game.GetLocation();
+            if (cam is null || loc is null)
+            {
+                Chat.Print("DesHome: camprobe requires being inside a house.");
+                return;
+            }
+
+            FillScreensHere(loc.Value, updateScreensScratch);
+            var picked = ScreenAim.Pick(cam.Value, updateScreensScratch);
+            if (picked is null || picked.IsDoor || picked.Kind is not (ScreenPlacement.EmitterKind.Video or ScreenPlacement.EmitterKind.Info))
+            {
+                var bestDist = float.MaxValue;
+                ScreenPlacement? nearest = null;
+                for (var i = 0; i < updateScreensScratch.Count; i++)
+                {
+                    var s = updateScreensScratch[i];
+                    if (!s.Enabled || !s.Powered || s.IsDoor
+                        || s.Kind is not (ScreenPlacement.EmitterKind.Video or ScreenPlacement.EmitterKind.Info))
+                        continue;
+                    var d = Vector3.Distance(cam.Value.Position, s.Position);
+                    if (d < bestDist)
+                    {
+                        bestDist = d;
+                        nearest = s;
+                    }
+                }
+                picked = nearest;
+            }
+
+            if (picked is null)
+            {
+                Chat.Print("DesHome: camprobe found no Video/Info screen in this house.");
+                return;
+            }
+
+            Focus.TryFocus(picked, loc, ClientState.TerritoryType, cam, out var focusMsg);
+            Chat.Print("DesHome: " + focusMsg);
+            return;
+        }
+
         if (args.Trim().Equals("ui", StringComparison.OrdinalIgnoreCase))
         {
             var size = ImGui.GetMainViewport().Size;
@@ -957,10 +1041,14 @@ public sealed class Plugin : IDalamudPlugin
     private void RefreshVolumeTarget()
     {
 
+        var focusLoc = ClientState.IsLoggedIn ? Game.GetLocation() : null;
+        var focusCam = ClientState.IsLoggedIn ? Game.GetCamera() : null;
+        Focus.TickFramework(Config.Enabled, ClientState.IsLoggedIn, focusLoc, ClientState.TerritoryType, Condition, ClientState.IsGPosing, focusCam);
+
         if (!Config.Enabled || !ClientState.IsLoggedIn) { Unaim(); return; }
 
-        if (Game.GetLocation() is not { } location) { Unaim(); return; }
-        if (Game.GetCamera() is not { } camera) { Unaim(); return; }
+        if (focusLoc is not { } location) { Unaim(); return; }
+        if (focusCam is not { } camera) { Unaim(); return; }
 
         try
         {
@@ -1036,7 +1124,16 @@ public sealed class Plugin : IDalamudPlugin
         screen.Powered = on;
         Config.Save();
 
-        if (on) RetryGivenUpSources(screen);
+        if (on)
+        {
+            RetryGivenUpSources(screen);
+            if (screen.Kind == ScreenPlacement.EmitterKind.Video)
+            {
+                tvLastActiveMs[VolumeControl.KeyFor(screen)] = Relay.Live
+                    ? Cast.RelayNowMs()
+                    : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            }
+        }
 
         if (Relay.Live && RelayRoomForHere.Length > 0
             && Game.GetLocation() is { } loc && loc.Matches(screen))
@@ -1157,6 +1254,7 @@ public sealed class Plugin : IDalamudPlugin
         else if (Relay.State != RelayClient.Status.Off) Relay.Disconnect();
 
         Rooms.Tick(Game.GetLocation()?.Id.ToString());
+        CastSync.MaxPublishBytes = Rooms.ServerMaxPublishBytes;
 
         if (Relay.Room != castRoom)
         {
@@ -1188,6 +1286,7 @@ public sealed class Plugin : IDalamudPlugin
         {
             FillScreensHere(hereLoc, relayScreensScratch);
             EvaluatePriorityGroups(relayScreensScratch);
+            TickIdleTvAutoOff(hereLoc, relayScreensScratch);
         }
         else
         {
@@ -1213,6 +1312,78 @@ public sealed class Plugin : IDalamudPlugin
     private readonly HashSet<string> priorityPausedSources = new(StringComparer.Ordinal);
     private readonly HashSet<string> activeVideoChannels = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ScreenPlacement> primaryVideoByChannel = new(StringComparer.Ordinal);
+
+    private const long TvIdleAutoOffMs = 3_600_000L;
+    private readonly Dictionary<string, long> tvLastActiveMs = new(StringComparer.Ordinal);
+    private ulong tvIdleHouseId;
+    private long nextTvIdleCheckTick;
+
+    private void TickIdleTvAutoOff(GameView.HouseLocation here, List<ScreenPlacement> screens)
+    {
+        if (tvIdleHouseId != here.Id)
+        {
+            tvLastActiveMs.Clear();
+            tvIdleHouseId = here.Id;
+        }
+
+        var nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (nowTicks < nextTvIdleCheckTick) return;
+        nextTvIdleCheckTick = nowTicks + System.Diagnostics.Stopwatch.Frequency;
+
+        var nowMs = Relay.Live ? Cast.RelayNowMs() : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var jitterMs = Math.Abs(StringComparer.Ordinal.GetHashCode(Relay.Tag ?? string.Empty)) % 5000;
+
+        for (var i = 0; i < screens.Count; i++)
+        {
+            var s = screens[i];
+            if (!s.Enabled || !s.Powered || s.Kind != ScreenPlacement.EmitterKind.Video || !s.IdleAutoOff)
+                continue;
+
+            var ch = ScreenPlacement.NormaliseChannel(s.Channel);
+            var cs = Casts.ForChannel(ch);
+            var isActive = cs.State is CastSync.Phase.Waiting or CastSync.Phase.Loading
+                || (cs.State == CastSync.Phase.Running
+                    && cs.Current is { HeldAtMs: null } cur
+                    && (cur.TotalMs <= 0 || nowMs < cur.EpochMs + cur.TotalMs))
+                || ReferenceEquals(Focus.FocusedScreen, s);
+
+            if (!isActive)
+            {
+                var slides = ExpandSources(s);
+                for (var j = 0; j < slides.Count; j++)
+                {
+                    if (content.TryGetValue(NormalisePath(slides[j]), out var ce)
+                        && ce.Video is { Running: true, Finished: false })
+                    {
+                        isActive = true;
+                        break;
+                    }
+                }
+            }
+
+            var key = VolumeControl.KeyFor(s);
+            if (isActive)
+            {
+                tvLastActiveMs[key] = nowMs;
+                continue;
+            }
+
+            if (!tvLastActiveMs.TryGetValue(key, out var lastActive))
+            {
+                var seeded = Math.Max(Cast.PowerUpdatedAt(s.Name) ?? 0L, cs.LastPlaybackActivityMs);
+                if (seeded <= 0 || seeded > nowMs) seeded = nowMs;
+                tvLastActiveMs[key] = seeded;
+                lastActive = seeded;
+            }
+
+            if (nowMs - lastActive >= TvIdleAutoOffMs + jitterMs)
+            {
+                SetPower(s, false);
+                tvLastActiveMs.Remove(key);
+                Log.Information($"[tv] auto-off after 1h idle: \"{s.Name}\"");
+            }
+        }
+    }
 
     private void RefreshVideoChannelIndex(List<ScreenPlacement> screens)
     {
@@ -1274,7 +1445,8 @@ public sealed class Plugin : IDalamudPlugin
                     or ScreenPlacement.EmitterKind.HouseLight
                     or ScreenPlacement.EmitterKind.PropSwap
                     or ScreenPlacement.EmitterKind.GlassPane
-                    or ScreenPlacement.EmitterKind.SkySwap) continue;
+                    or ScreenPlacement.EmitterKind.SkySwap
+                    or ScreenPlacement.EmitterKind.Whiteboard) continue;
 
             var ch = ScreenPlacement.NormaliseChannel(s.Channel);
             var cs = Casts.ForChannel(ch);
@@ -1318,7 +1490,8 @@ public sealed class Plugin : IDalamudPlugin
                     or ScreenPlacement.EmitterKind.HouseLight
                     or ScreenPlacement.EmitterKind.PropSwap
                     or ScreenPlacement.EmitterKind.GlassPane
-                    or ScreenPlacement.EmitterKind.SkySwap)
+                    or ScreenPlacement.EmitterKind.SkySwap
+                    or ScreenPlacement.EmitterKind.Whiteboard)
             {
                 s.PriorityDucked = false;
                 s.PriorityGain = 1f;
@@ -1347,7 +1520,8 @@ public sealed class Plugin : IDalamudPlugin
                     or ScreenPlacement.EmitterKind.HouseLight
                     or ScreenPlacement.EmitterKind.PropSwap
                     or ScreenPlacement.EmitterKind.GlassPane
-                    or ScreenPlacement.EmitterKind.SkySwap) continue;
+                    or ScreenPlacement.EmitterKind.SkySwap
+                    or ScreenPlacement.EmitterKind.Whiteboard) continue;
             if (!string.Equals(ScreenPlacement.NormaliseChannel(s.Channel), ch, StringComparison.Ordinal))
                 continue;
 
@@ -1848,7 +2022,8 @@ public sealed class Plugin : IDalamudPlugin
                         or ScreenPlacement.EmitterKind.HouseLight
                         or ScreenPlacement.EmitterKind.PropSwap
                         or ScreenPlacement.EmitterKind.GlassPane
-                        or ScreenPlacement.EmitterKind.SkySwap) continue;
+                        or ScreenPlacement.EmitterKind.SkySwap
+                        or ScreenPlacement.EmitterKind.Whiteboard) continue;
                     if (!p.MatchesHouseId(s.HouseId)) continue;
                     if (checkOwned && Rooms.HasOwnedRoomFor(s.HouseId.ToString())) continue;
 
@@ -1957,6 +2132,8 @@ public sealed class Plugin : IDalamudPlugin
     internal readonly WorldLightManager Lights = new();
     internal readonly CollisionManager Collisions = new();
     internal readonly DoorManager Doors = new();
+    internal readonly FocusCamera Focus = new();
+    internal readonly WhiteboardManager Boards = new();
     private readonly List<ScreenPlacement> collisionScreensScratch = new(32);
 
     internal void ToggleDoor(ScreenPlacement? s)
@@ -2049,6 +2226,7 @@ public sealed class Plugin : IDalamudPlugin
         Lights.ClearAll();
         Collisions.ClearAll();
         Doors.Clear();
+        Boards.ClearHouse();
         ResetEntryTracking();
     }
 
@@ -2057,6 +2235,7 @@ public sealed class Plugin : IDalamudPlugin
         Lights.ClearAll();
         Collisions.ClearAll();
         Doors.Clear();
+        Boards.ClearHouse();
         ResetEntryTracking();
     }
 
@@ -2350,6 +2529,7 @@ public sealed class Plugin : IDalamudPlugin
                     Deps.Begin();
             });
 
+            Focus.DrawCaptureSurface();
             windows.Draw();
             remoteWindow.DrawQueueManager();
             settingsWindow.DrawOverlays();
@@ -2493,7 +2673,7 @@ public sealed class Plugin : IDalamudPlugin
                 + $"panels={entryPeakPanels} loads={entryLoadsStarted}");
         }
 
-        if (!GameGui.GameUiHidden && drawScreensScratch.Count > 0)
+        if (!GameGui.GameUiHidden && drawScreensScratch.Count > 0 && !Focus.IsFocused)
         {
             Doors.TickClickAndHover(
                 Game.GetCamera(),
@@ -2502,6 +2682,20 @@ public sealed class Plugin : IDalamudPlugin
                 buildWindow.IsOpen ? buildWindow.SelectedScreen : null,
                 GameGui.GameUiHidden,
                 ToggleDoor);
+        }
+
+        if (drawScreensScratch.Count > 0 || Focus.IsFocused)
+        {
+            Focus.DrawOverlay(
+                Game.GetCamera(),
+                location,
+                ClientState.TerritoryType,
+                drawScreensScratch,
+                buildWindow.IsOpen ? buildWindow.SelectedScreen : null,
+                GameGui.GameUiHidden,
+                Boards,
+                Cast,
+                IsHostOrEditorHere(location));
         }
 
         if (!GameGui.GameUiHidden)
@@ -2514,6 +2708,23 @@ public sealed class Plugin : IDalamudPlugin
                 DrawHouseLightMarkers(location.Value);
             }
         }
+    }
+
+    internal bool IsHostOrEditorHere(GameView.HouseLocation? loc)
+    {
+        if (Game.CanPlaceHere()) return true;
+        if (loc is { } here)
+        {
+            var hid = here.Id.ToString();
+            var list = Rooms.Rooms;
+            for (var i = 0; i < list.Count; i++)
+            {
+                var r = list[i];
+                if ((r.Mine || r.CanEdit) && string.Equals(r.HouseId, hid, StringComparison.Ordinal))
+                    return true;
+            }
+        }
+        return false;
     }
 
     private void DrawHouseLightMarkers(GameView.HouseLocation location)
@@ -2813,7 +3024,8 @@ public sealed class Plugin : IDalamudPlugin
                     or ScreenPlacement.EmitterKind.HouseLight
                     or ScreenPlacement.EmitterKind.PropSwap
                     or ScreenPlacement.EmitterKind.GlassPane
-                    or ScreenPlacement.EmitterKind.SkySwap) continue;
+                    or ScreenPlacement.EmitterKind.SkySwap
+                    or ScreenPlacement.EmitterKind.Whiteboard) continue;
             ApplySyncedPower(ps);
         }
         RefreshVideoChannelIndex(drawScreensScratch);
@@ -2990,6 +3202,46 @@ public sealed class Plugin : IDalamudPlugin
 
             if (s.Kind is ScreenPlacement.EmitterKind.Dampener or ScreenPlacement.EmitterKind.PropSwap or ScreenPlacement.EmitterKind.SkySwap) continue;
 
+            if (s.Kind == ScreenPlacement.EmitterKind.Whiteboard)
+            {
+                var wbHandle = Boards.GetTextureHandle(s, isStandaloneWhiteboard: true);
+                if (wbHandle == 0) continue;
+                var wbEdgeCol = s.BoardFrame switch
+                {
+                    ScreenPlacement.BoardFrameStyle.Aluminum => new Vector3(0.68f, 0.71f, 0.75f),
+                    ScreenPlacement.BoardFrameStyle.MatteBlack => new Vector3(0.11f, 0.12f, 0.14f),
+                    ScreenPlacement.BoardFrameStyle.Wood => new Vector3(0.38f, 0.24f, 0.13f),
+                    _ => s.EdgeColour,
+                };
+                var wbReceiveLight = !s.AmbientLight;
+                if (wbReceiveLight) anyReceiveLightingThisFrame = true;
+                drawList.Add(new ScreenRenderer.Panel(
+                    s.Position,
+                    s.AxisX,
+                    s.AxisY,
+                    s.Opacity * entryFade,
+                    s.Brightness,
+                    s.Contrast,
+                    s.Saturation,
+                    s.Tint,
+                    s.EdgeSoftness,
+                    Vector2.One,
+                    false,
+                    s.Thickness,
+                    wbEdgeCol,
+                    wbHandle,
+                    0,
+                    Vector2.One,
+                    0f,
+                    (int)ScreenPlacement.Transition.Cut,
+                    BlackBacking: true,
+                    ReceiveLighting: wbReceiveLight,
+                    OffGlassSheen: wbReceiveLight && Math.Clamp(s.BoardSheen, 0f, 1.5f) > 0.005f,
+                    CurveDegrees: Math.Clamp(s.CurveDegrees, -180f, 180f),
+                    SheenStrength: Math.Clamp(s.BoardSheen, 0f, 1.5f)));
+                continue;
+            }
+
             var isNeonTubes = s.Kind == ScreenPlacement.EmitterKind.Info
                 && s.Thickness > 0.0005f
                 && s.EdgeStyle == ScreenPlacement.ThicknessStyle.NeonRelief;
@@ -3058,7 +3310,8 @@ public sealed class Plugin : IDalamudPlugin
                     PowerAnim: offPowerAnim,
                     ReceiveLighting: receiveLight,
                     OffGlassSheen: offGlassSheen,
-                    CurveDegrees: Math.Clamp(s.CurveDegrees, -180f, 180f)));
+                    CurveDegrees: Math.Clamp(s.CurveDegrees, -180f, 180f),
+                    OverlaySrv: s.Kind == ScreenPlacement.EmitterKind.Video ? Boards.GetTextureHandle(s, isStandaloneWhiteboard: false) : 0));
                 continue;
             }
 
@@ -3115,7 +3368,8 @@ public sealed class Plugin : IDalamudPlugin
                     UvOffset: dvdOffset,
                     Screensaver: true,
                     PowerAnim: onPowerAnim,
-                    CurveDegrees: Math.Clamp(s.CurveDegrees, -180f, 180f)));
+                    CurveDegrees: Math.Clamp(s.CurveDegrees, -180f, 180f),
+                    OverlaySrv: s.Kind == ScreenPlacement.EmitterKind.Video ? Boards.GetTextureHandle(s, isStandaloneWhiteboard: false) : 0));
                 continue;
             }
 
@@ -3176,7 +3430,8 @@ public sealed class Plugin : IDalamudPlugin
                         BlackBacking: false,
                         LoadBar: new Vector4(loadProgress, 1f, loadTime, blankAspect),
                         PowerAnim: onPowerAnim,
-                        CurveDegrees: Math.Clamp(s.CurveDegrees, -180f, 180f)));
+                        CurveDegrees: Math.Clamp(s.CurveDegrees, -180f, 180f),
+                        OverlaySrv: s.Kind == ScreenPlacement.EmitterKind.Video ? Boards.GetTextureHandle(s, isStandaloneWhiteboard: false) : 0));
                     continue;
                 }
             }
@@ -3284,7 +3539,8 @@ public sealed class Plugin : IDalamudPlugin
                     && s.Thickness > 0.0005f
                     && s.EdgeStyle != ScreenPlacement.ThicknessStyle.Box)
                     ? 0f
-                    : Math.Clamp(s.CurveDegrees, -180f, 180f)));
+                    : Math.Clamp(s.CurveDegrees, -180f, 180f),
+                OverlaySrv: s.Kind == ScreenPlacement.EmitterKind.Video ? Boards.GetTextureHandle(s, isStandaloneWhiteboard: false) : 0));
         }
 
         PublishLightRequests(location.Id, drawScreensScratch);
@@ -3295,6 +3551,7 @@ public sealed class Plugin : IDalamudPlugin
     private void Composite()
     {
         var timeSec = (float)(RelayNow().ToUnixTimeMilliseconds() % 3_600_000L) / 1000f;
+        var roomAmbient = SkyManager.SampleRoomAmbient();
         var wantPreUi = Config.AvoidGameUi && preUi.Available && preUi.Error is null;
         var curCam = Game.GetCamera();
         var fallbackCam = Game.StepCompositeCamera(curCam);
@@ -3305,7 +3562,7 @@ public sealed class Plugin : IDalamudPlugin
                 preUi.PublishFrame(
                     drawList, beamList, sceneLightsScratch,
                     curCam.Value, anyReceiveLightingThisFrame,
-                    Config.DisableOcclusion, timeSec);
+                    Config.DisableOcclusion, timeSec, roomAmbient);
             }
             if (preUi.ConsumeDidCompositeThisFrame())
                 return;
@@ -3336,7 +3593,8 @@ public sealed class Plugin : IDalamudPlugin
                 Config.AvoidGameUi && !GameGui.GameUiHidden,
                 System.Runtime.InteropServices.CollectionsMarshal.AsSpan(beamList),
                 System.Runtime.InteropServices.CollectionsMarshal.AsSpan(sceneLightsScratch),
-                timeSec))
+                timeSec,
+                envAmbient: roomAmbient))
             return;
 
         var output = Renderer.OutputHandle;
@@ -5505,7 +5763,8 @@ public sealed class Plugin : IDalamudPlugin
                             or ScreenPlacement.EmitterKind.Dampener
                             or ScreenPlacement.EmitterKind.HouseLight
                             or ScreenPlacement.EmitterKind.PropSwap
-                            or ScreenPlacement.EmitterKind.GlassPane) continue;
+                            or ScreenPlacement.EmitterKind.GlassPane
+                            or ScreenPlacement.EmitterKind.Whiteboard) continue;
                     if (s.Audio is not { Sampled: true } aim) continue;
 
                     var slides = ExpandSources(s);
@@ -6029,6 +6288,8 @@ public sealed class Plugin : IDalamudPlugin
         ClientState.TerritoryChanged -= OnTerritoryChanged;
         ClientState.Logout -= OnLogout;
         try { Lights.ClearAll(); } catch { }
+        try { Focus.Dispose(); } catch { }
+        try { Boards.Dispose(); } catch { }
         try { Collisions.Dispose(); } catch { }
         preUi.ClearFrameAndDeactivate();
         preUi.Dispose();

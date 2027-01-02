@@ -172,7 +172,7 @@ public sealed class RemoteWindow : Window
         float Col0, float Col1, float Col2,
         float Line, float StripH, float BezelPad, float BezelH,
         float YPower, float YBezel, float YTransport, float YAdd,
-        float YRule, float YVol, float YHand, float YStatus,
+        float YRule, float YVol, float YHand, float YDraw, float YStatus,
         float TotalW, float TotalH);
 
     private static RemoteLayout ComputeLayout()
@@ -199,14 +199,15 @@ public sealed class RemoteWindow : Window
         var yRule = yAdd + unit + MathF.Round(gap * 0.75f);
         var yVol = yRule + MathF.Round(gap * 0.75f);
         var yHand = yVol + unit + gap;
-        var yStatus = yHand + unit + MathF.Round(gap * 0.75f);
+        var yDraw = yHand + unit + gap;
+        var yStatus = yDraw + unit + MathF.Round(gap * 0.75f);
         var totalW = pad * 2f + inner;
         var totalH = yStatus + line + pad;
 
         return new RemoteLayout(
             unit, gap, pad, inner, col0, col1, col2,
             line, stripH, bezelPad, bezelH,
-            yPower, yBezel, yTransport, yAdd, yRule, yVol, yHand, yStatus,
+            yPower, yBezel, yTransport, yAdd, yRule, yVol, yHand, yDraw, yStatus,
             totalW, totalH);
     }
 
@@ -261,6 +262,8 @@ public sealed class RemoteWindow : Window
         Chrome.Rule(new Vector2(at.X + l.Pad, at.Y + l.YRule), l.Inner);
         DrawVolumeRow(l, at, draw, accent);
         DrawHandRow(l, passed, canDrive, isHost, accent);
+        var isDrawHost = plugin.IsHostOrEditorHere(location);
+        DrawTelestratorRow(l, location, isDrawHost, accent);
 
         DrawStatus(l, at, draw, location, devicesHereCount);
         DrawBodyMenu(location);
@@ -276,7 +279,8 @@ public sealed class RemoteWindow : Window
                 or ScreenPlacement.EmitterKind.HouseLight
                 or ScreenPlacement.EmitterKind.PropSwap
                 or ScreenPlacement.EmitterKind.GlassPane
-                or ScreenPlacement.EmitterKind.SkySwap)
+                or ScreenPlacement.EmitterKind.SkySwap
+                or ScreenPlacement.EmitterKind.Whiteboard)
             && !IsMusicDevice(aimed))
         {
             SelectDevice(aimed);
@@ -290,7 +294,8 @@ public sealed class RemoteWindow : Window
                 or ScreenPlacement.EmitterKind.HouseLight
                 or ScreenPlacement.EmitterKind.PropSwap
                 or ScreenPlacement.EmitterKind.GlassPane
-                or ScreenPlacement.EmitterKind.SkySwap)
+                or ScreenPlacement.EmitterKind.SkySwap
+                or ScreenPlacement.EmitterKind.Whiteboard)
             && !IsMusicDevice(device)
             && here.Matches(device))
         {
@@ -325,7 +330,8 @@ public sealed class RemoteWindow : Window
                     or ScreenPlacement.EmitterKind.HouseLight
                     or ScreenPlacement.EmitterKind.PropSwap
                     or ScreenPlacement.EmitterKind.GlassPane
-                    or ScreenPlacement.EmitterKind.SkySwap) continue;
+                    or ScreenPlacement.EmitterKind.SkySwap
+                    or ScreenPlacement.EmitterKind.Whiteboard) continue;
             if (!includeMusic && IsMusicDevice(s)) continue;
 
             var dup = false;
@@ -604,6 +610,109 @@ public sealed class RemoteWindow : Window
 
         Tip(!canDrive ? "Ask the house owner to pass the remote"
             : ctrl ? "Clear the queue and stop" : "Hold Ctrl to clear the queue");
+    }
+
+    private void DrawTelestratorRow(RemoteLayout l, GameView.HouseLocation? location, bool isHost, Vector4 accent)
+    {
+        var tv = device;
+        var hasTv = tv is not null && tv.Kind == ScreenPlacement.EmitterKind.Video;
+        var boardCast = plugin.Cast;
+        var key = hasTv ? tv!.BoardStateKey() : string.Empty;
+        var canDraw = hasTv && plugin.Boards.CanDraw(tv!, isHost, boardCast);
+        var mode = hasTv ? boardCast.EffectiveDrawMode(tv!) : ScreenPlacement.DrawPermission.Off;
+        var hasInk = hasTv && plugin.Boards.HasStrokes(tv!);
+        var reqs = hasTv && isHost ? boardCast.PendingDrawRequests(key) : Array.Empty<string>();
+
+        ImGui.SetCursorPos(new Vector2(l.Col0, l.YDraw));
+        if (canDraw || isHost)
+        {
+            var penColor = canDraw ? accent : Neon.Dim;
+            var penLit = hasInk || (canDraw && mode != ScreenPlacement.DrawPermission.Off);
+            if (Chrome.IconPill("draw", FontAwesomeIcon.Pen, l.Unit, penColor, disabled: !hasTv, lit: penLit))
+            {
+                if (hasTv)
+                {
+                    if (!canDraw && isHost)
+                        boardCast.SetDrawMode(key, ScreenPlacement.DrawPermission.Editors);
+                    plugin.Focus.TryFocus(tv!, location, Plugin.ClientState.TerritoryType, plugin.Game.GetCamera(), out _);
+                }
+            }
+            Tip(!hasTv ? "Point at a TV first"
+                : !canDraw ? "Draw on this TV (enables Editors Only)"
+                : "Draw on this TV (Telestrator)");
+        }
+        else
+        {
+            if (Chrome.IconPill("draw-req", FontAwesomeIcon.HandPaper, l.Unit, Neon.Amber, disabled: !hasTv || !plugin.Relay.Live))
+            {
+                if (hasTv && !boardCast.RequestDrawAccess(key))
+                    problem = "Draw request already sent — wait a moment.";
+                else
+                    problem = "Asked the host for drawing access.";
+            }
+            Tip(!hasTv ? "Point at a TV first"
+                : !plugin.Relay.Live ? "Not connected"
+                : "Request drawing access from the host");
+        }
+
+        ImGui.SetCursorPos(new Vector2(l.Col1, l.YDraw));
+        var modeIcon = mode switch
+        {
+            ScreenPlacement.DrawPermission.Everyone => FontAwesomeIcon.Users,
+            ScreenPlacement.DrawPermission.Editors => FontAwesomeIcon.UserEdit,
+            _ => FontAwesomeIcon.Lock,
+        };
+        var modeColor = reqs.Count > 0 ? Neon.Amber
+            : mode == ScreenPlacement.DrawPermission.Everyone ? Neon.Green
+            : mode == ScreenPlacement.DrawPermission.Editors ? accent
+            : Neon.Dim;
+        if (Chrome.IconPill("draw-perm", modeIcon, l.Unit, modeColor, disabled: !hasTv || !isHost, lit: mode != ScreenPlacement.DrawPermission.Off || reqs.Count > 0))
+        {
+            if (reqs.Count > 0)
+            {
+                var rTag = reqs[0];
+                boardCast.GrantDrawAccess(key, rTag);
+                var rName = plugin.NameForTag(rTag);
+                problem = $"Allowed {(string.IsNullOrWhiteSpace(rName) ? "guest" : rName)} to draw.";
+            }
+            else
+            {
+                var next = mode switch
+                {
+                    ScreenPlacement.DrawPermission.Off => ScreenPlacement.DrawPermission.Editors,
+                    ScreenPlacement.DrawPermission.Editors => ScreenPlacement.DrawPermission.Everyone,
+                    _ => ScreenPlacement.DrawPermission.Off,
+                };
+                boardCast.SetDrawMode(key, next);
+            }
+        }
+        if (reqs.Count > 0)
+        {
+            var rName = plugin.NameForTag(reqs[0]);
+            Tip($"Click to ALLOW {(string.IsNullOrWhiteSpace(rName) ? "guest" : rName)} to draw ({reqs.Count} pending)");
+        }
+        else
+        {
+            var modeLabel = mode switch
+            {
+                ScreenPlacement.DrawPermission.Everyone => "Everyone",
+                ScreenPlacement.DrawPermission.Editors => "Editors Only",
+                _ => "Off",
+            };
+            Tip(isHost
+                ? $"Drawing access: {modeLabel} (click to cycle)"
+                : $"Drawing access: {modeLabel}");
+        }
+
+        ImGui.SetCursorPos(new Vector2(l.Col2, l.YDraw));
+        if (Chrome.IconPill("draw-clr", FontAwesomeIcon.Eraser, l.Unit, Neon.Red, disabled: !hasTv || !hasInk || (!canDraw && !isHost)))
+        {
+            if (hasTv) plugin.Boards.ClearBoard(tv!, boardCast);
+        }
+        Tip(!hasTv ? "Point at a TV first"
+            : !canDraw && !isHost ? "Drawing is locked"
+            : !hasInk ? "No drawings on this TV"
+            : "Clear TV drawings");
     }
 
     private void DrawStatus(

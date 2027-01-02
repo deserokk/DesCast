@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -73,6 +74,7 @@ internal sealed unsafe class PreUiComposite : IDisposable
     private bool pendingAnyReceiveLighting;
     private bool pendingDisableOcclusion;
     private float pendingTimeSec;
+    private Vector3 pendingEnvAmbient = new(0.42f, 0.42f, 0.44f);
     private long publishedAtTicks;
     private bool hasWork;
 
@@ -131,7 +133,8 @@ internal sealed unsafe class PreUiComposite : IDisposable
         GameView.CameraState cam,
         bool anyReceiveLighting,
         bool disableOcclusion,
-        float timeSec)
+        float timeSec,
+        Vector3 envAmbient)
     {
         var active = Error is null && Available && (panels.Count > 0 || beams.Count > 0);
         lock (frameLock)
@@ -149,6 +152,7 @@ internal sealed unsafe class PreUiComposite : IDisposable
                 pendingAnyReceiveLighting = anyReceiveLighting;
                 pendingDisableOcclusion = disableOcclusion;
                 pendingTimeSec = timeSec;
+                pendingEnvAmbient = envAmbient;
                 publishedAtTicks = Stopwatch.GetTimestamp();
             }
 
@@ -619,6 +623,7 @@ internal sealed unsafe class PreUiComposite : IDisposable
             bool anyReceiveLighting;
             bool disableOcclusion;
             float timeSec;
+            Vector3 envAmbient;
 
             lock (frameLock)
             {
@@ -643,6 +648,7 @@ internal sealed unsafe class PreUiComposite : IDisposable
                 anyReceiveLighting = pendingAnyReceiveLighting;
                 disableOcclusion = pendingDisableOcclusion;
                 timeSec = pendingTimeSec;
+                envAmbient = pendingEnvAmbient;
             }
 
             if (execPanels.Count == 0 && execBeams.Count == 0)
@@ -710,7 +716,8 @@ internal sealed unsafe class PreUiComposite : IDisposable
                     CollectionsMarshal.AsSpan(execBeams),
                     CollectionsMarshal.AsSpan(execLights),
                     timeSec,
-                    directTargetRtv: targetRtv);
+                    directTargetRtv: targetRtv,
+                    envAmbient: envAmbient);
 
                 if (drew)
                 {

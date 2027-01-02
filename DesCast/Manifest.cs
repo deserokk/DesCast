@@ -154,6 +154,33 @@ public sealed class ManifestScreen
     [JsonProperty("doorSound", NullValueHandling = NullValueHandling.Ignore)]
     public string? DoorSound { get; set; }
 
+    [JsonProperty("boardStyle", NullValueHandling = NullValueHandling.Ignore)]
+    public string? BoardStyle { get; set; }
+
+    [JsonProperty("boardFrame", NullValueHandling = NullValueHandling.Ignore)]
+    public string? BoardFrame { get; set; }
+
+    [JsonProperty("boardTray", NullValueHandling = NullValueHandling.Ignore)]
+    public bool? BoardTray { get; set; }
+
+    [JsonProperty("boardSheen", NullValueHandling = NullValueHandling.Ignore)]
+    public float? BoardSheen { get; set; }
+
+    [JsonProperty("boardShared", NullValueHandling = NullValueHandling.Ignore)]
+    public bool? BoardShared { get; set; }
+
+    [JsonProperty("drawMode", NullValueHandling = NullValueHandling.Ignore)]
+    public string? DrawMode { get; set; }
+
+    [JsonProperty("clearDrawTrack", NullValueHandling = NullValueHandling.Ignore)]
+    public bool? ClearDrawTrack { get; set; }
+
+    [JsonProperty("focusCamPos", NullValueHandling = NullValueHandling.Ignore)]
+    public float[]? FocusCamPos { get; set; }
+
+    [JsonProperty("focusCamLook", NullValueHandling = NullValueHandling.Ignore)]
+    public float[]? FocusCamLook { get; set; }
+
     [JsonProperty("tint")] public float[]? Tint { get; set; }
 
     [JsonProperty("fitting")] public string Fitting { get; set; } = "letterbox";
@@ -266,6 +293,9 @@ public sealed class ManifestScreen
     [JsonProperty("idleMode", NullValueHandling = NullValueHandling.Ignore)]
     public string? IdleMode { get; set; }
 
+    [JsonProperty("idleAutoOff", NullValueHandling = NullValueHandling.Ignore)]
+    public bool? IdleAutoOff { get; set; }
+
     [JsonProperty("boostChannel", NullValueHandling = NullValueHandling.Ignore)]
     public string? BoostChannel { get; set; }
 
@@ -307,6 +337,7 @@ public sealed class ManifestScreen
             "propswap" => ScreenPlacement.EmitterKind.PropSwap,
             "glasspane" or "glass" => ScreenPlacement.EmitterKind.GlassPane,
             "skyswap" or "sky" => ScreenPlacement.EmitterKind.SkySwap,
+            "whiteboard" or "board" => ScreenPlacement.EmitterKind.Whiteboard,
             "video" => ScreenPlacement.EmitterKind.Video,
             _ => AllMusicSources(srcs) ? ScreenPlacement.EmitterKind.Music : ScreenPlacement.EmitterKind.Video,
         };
@@ -323,6 +354,7 @@ public sealed class ManifestScreen
                 "dvd" or "dvdbounce" => ScreenPlacement.IdleScreenMode.DvdBounce,
                 _ => ScreenPlacement.IdleScreenMode.NoSource,
             },
+            IdleAutoOff = IdleAutoOff ?? true,
             Channel = ScreenPlacement.NormaliseChannel(Channel),
             BoostChannel = ScreenPlacement.NormaliseChannel(BoostChannel),
             Depth = Depth is > 0.1f ? Depth.Value : 4.0f,
@@ -335,6 +367,7 @@ public sealed class ManifestScreen
             AmbientLight = parsedKind is ScreenPlacement.EmitterKind.PropSwap
                 or ScreenPlacement.EmitterKind.GlassPane
                 or ScreenPlacement.EmitterKind.SkySwap
+                or ScreenPlacement.EmitterKind.Whiteboard
                 ? false
                 : (AmbientLight ?? (parsedKind == ScreenPlacement.EmitterKind.Video || (isInfo && Brightness >= 0.95f))),
             LightColor = LightColor is { Length: >= 3 } lc
@@ -473,6 +506,37 @@ public sealed class ManifestScreen
                 "scifi" or "scifislide" => ScreenPlacement.DoorSoundStyle.SciFiSlide,
                 _ => ScreenPlacement.DoorSoundStyle.None,
             },
+            BoardStyle = BoardStyle?.Trim().ToLowerInvariant() switch
+            {
+                "chalk" or "chalkboard" => ScreenPlacement.BoardSurface.Chalkboard,
+                "dark" or "slate" or "darkslate" => ScreenPlacement.BoardSurface.DarkSlate,
+                _ => ScreenPlacement.BoardSurface.MatteWhite,
+            },
+            BoardFrame = BoardFrame?.Trim().ToLowerInvariant() switch
+            {
+                "none" => ScreenPlacement.BoardFrameStyle.None,
+                "black" or "matteblack" => ScreenPlacement.BoardFrameStyle.MatteBlack,
+                "wood" => ScreenPlacement.BoardFrameStyle.Wood,
+                _ => ScreenPlacement.BoardFrameStyle.Aluminum,
+            },
+            BoardTray = BoardTray ?? true,
+            BoardSheen = BoardSheen is { } bs
+                ? Math.Clamp(bs, 0f, 1.5f)
+                : (BoardStyle?.Trim().ToLowerInvariant() is "chalk" or "chalkboard" ? 0f : 0.55f),
+            BoardShared = BoardShared ?? true,
+            DrawMode = DrawMode?.Trim().ToLowerInvariant() switch
+            {
+                "all" or "everyone" => ScreenPlacement.DrawPermission.Everyone,
+                "editors" or "editor" => ScreenPlacement.DrawPermission.Editors,
+                "off" => ScreenPlacement.DrawPermission.Off,
+                _ => parsedKind == ScreenPlacement.EmitterKind.Whiteboard
+                    ? ScreenPlacement.DrawPermission.Everyone
+                    : ScreenPlacement.DrawPermission.Off,
+            },
+            ClearDrawingOnTrackChange = ClearDrawTrack ?? true,
+            HasFocusCameraPreset = FocusCamPos is { Length: >= 3 } && FocusCamLook is { Length: >= 3 },
+            FocusCameraPos = FocusCamPos is { Length: >= 3 } fcp ? new Vector3(fcp[0], fcp[1], fcp[2]) : Vector3.Zero,
+            FocusCameraLookAt = FocusCamLook is { Length: >= 3 } fcl ? new Vector3(fcl[0], fcl[1], fcl[2]) : Vector3.Zero,
             Tint = Tint is { Length: >= 3 } t ? new Vector3(t[0], t[1], t[2]) : Vector3.One,
             Fit = isLegacyVideoFit
                 ? ScreenPlacement.Fitting.Letterbox
@@ -575,13 +639,52 @@ public sealed class ManifestScreen
             GlassFrameColor = s.Kind == ScreenPlacement.EmitterKind.GlassPane && (s.GlassFrameSides & 15) != 0
                 ? new[] { Math.Clamp(s.GlassFrameColor.X, 0f, 1f), Math.Clamp(s.GlassFrameColor.Y, 0f, 1f), Math.Clamp(s.GlassFrameColor.Z, 0f, 1f) }
                 : null,
-            Curve = s.Kind is ScreenPlacement.EmitterKind.Video or ScreenPlacement.EmitterKind.Info or ScreenPlacement.EmitterKind.GlassPane
+            Curve = s.Kind is ScreenPlacement.EmitterKind.Video or ScreenPlacement.EmitterKind.Info or ScreenPlacement.EmitterKind.GlassPane or ScreenPlacement.EmitterKind.Whiteboard
                 && MathF.Abs(s.CurveDegrees) > 0.05f
                 ? Math.Clamp(s.CurveDegrees, -180f, 180f)
                 : null,
-            Collision = s.Kind is ScreenPlacement.EmitterKind.GlassPane or ScreenPlacement.EmitterKind.Video or ScreenPlacement.EmitterKind.Info
+            Collision = s.Kind is ScreenPlacement.EmitterKind.GlassPane or ScreenPlacement.EmitterKind.Video or ScreenPlacement.EmitterKind.Info or ScreenPlacement.EmitterKind.Whiteboard
                 && s.Collision
                 ? true
+                : null,
+            BoardStyle = s.Kind == ScreenPlacement.EmitterKind.Whiteboard
+                ? s.BoardStyle switch
+                {
+                    ScreenPlacement.BoardSurface.Chalkboard => "chalk",
+                    ScreenPlacement.BoardSurface.DarkSlate => "dark",
+                    _ => "white",
+                }
+                : null,
+            BoardFrame = s.Kind == ScreenPlacement.EmitterKind.Whiteboard
+                ? s.BoardFrame switch
+                {
+                    ScreenPlacement.BoardFrameStyle.None => "none",
+                    ScreenPlacement.BoardFrameStyle.MatteBlack => "black",
+                    ScreenPlacement.BoardFrameStyle.Wood => "wood",
+                    _ => null,
+                }
+                : null,
+            BoardTray = s.Kind == ScreenPlacement.EmitterKind.Whiteboard && !s.BoardTray ? false : null,
+            BoardSheen = s.Kind == ScreenPlacement.EmitterKind.Whiteboard
+                         && MathF.Abs(s.BoardSheen - (s.BoardStyle == ScreenPlacement.BoardSurface.Chalkboard ? 0f : 0.55f)) > 0.005f
+                ? MathF.Round(Math.Clamp(s.BoardSheen, 0f, 1.5f), 3)
+                : null,
+            BoardShared = s.Kind == ScreenPlacement.EmitterKind.Whiteboard && !s.BoardShared ? false : null,
+            DrawMode = s.Kind is ScreenPlacement.EmitterKind.Whiteboard or ScreenPlacement.EmitterKind.Video
+                ? s.DrawMode switch
+                {
+                    ScreenPlacement.DrawPermission.Everyone => s.Kind == ScreenPlacement.EmitterKind.Whiteboard ? null : "all",
+                    ScreenPlacement.DrawPermission.Editors => "editors",
+                    ScreenPlacement.DrawPermission.Off => s.Kind == ScreenPlacement.EmitterKind.Video ? null : "off",
+                    _ => null,
+                }
+                : null,
+            ClearDrawTrack = s.Kind == ScreenPlacement.EmitterKind.Video && !s.ClearDrawingOnTrackChange ? false : null,
+            FocusCamPos = s.HasFocusCameraPreset && s.Kind is ScreenPlacement.EmitterKind.Whiteboard or ScreenPlacement.EmitterKind.Video or ScreenPlacement.EmitterKind.Info
+                ? new[] { s.FocusCameraPos.X, s.FocusCameraPos.Y, s.FocusCameraPos.Z }
+                : null,
+            FocusCamLook = s.HasFocusCameraPreset && s.Kind is ScreenPlacement.EmitterKind.Whiteboard or ScreenPlacement.EmitterKind.Video or ScreenPlacement.EmitterKind.Info
+                ? new[] { s.FocusCameraLookAt.X, s.FocusCameraLookAt.Y, s.FocusCameraLookAt.Z }
                 : null,
             DoorMode = s.IsDoor ? (s.DoorMode == ScreenPlacement.DoorMotion.Swing ? "swing" : "slide") : null,
             DoorTrigger = s.IsDoor && s.DoorTrigger == ScreenPlacement.DoorTriggerMode.Proximity ? "proximity" : null,
@@ -632,6 +735,7 @@ public sealed class ManifestScreen
             ChangeSeconds = s.ChangeSeconds,
             Kind = s.Kind == ScreenPlacement.EmitterKind.Video ? null : s.Kind.ToString().ToLowerInvariant(),
             IdleMode = s.Kind == ScreenPlacement.EmitterKind.Video && s.IdleMode == ScreenPlacement.IdleScreenMode.DvdBounce ? "dvd" : null,
+            IdleAutoOff = s.Kind == ScreenPlacement.EmitterKind.Video && !s.IdleAutoOff ? false : null,
             Channel = string.IsNullOrEmpty(s.Channel) ? null : ScreenPlacement.NormaliseChannel(s.Channel),
             BoostChannel = s.Kind == ScreenPlacement.EmitterKind.Music && !string.IsNullOrEmpty(s.BoostChannel)
                 ? ScreenPlacement.NormaliseChannel(s.BoostChannel)

@@ -940,6 +940,39 @@ internal sealed unsafe class SkyManager : IDisposable
         return ret;
     }
 
+    internal static unsafe Vector3 SampleRoomAmbient()
+    {
+        var fallback = new Vector3(0.42f, 0.42f, 0.44f);
+        try
+        {
+            var env = EnvManager.Instance();
+            if (env == null) return fallback;
+            var st = (RawEnvState*)((nint)env + 0x58);
+            var scale = float.IsFinite(st->Lighting.AmbientLightScale)
+                ? Math.Clamp(st->Lighting.AmbientLightScale, 0.25f, 2.5f)
+                : 1.0f;
+            var amb = st->Lighting.AmbientColor * scale;
+            var sun = st->Lighting.SunlightColor;
+            if (float.IsFinite(sun.X) && float.IsFinite(sun.Y) && float.IsFinite(sun.Z))
+                amb += sun * 0.15f;
+
+            if (!float.IsFinite(amb.X) || !float.IsFinite(amb.Y) || !float.IsFinite(amb.Z)
+                || amb.X < 0f || amb.Y < 0f || amb.Z < 0f)
+                return fallback;
+
+            var luma = Vector3.Dot(amb, new Vector3(0.2126f, 0.7152f, 0.0722f));
+            var targetLuma = Math.Clamp(0.30f + luma * 0.25f, 0.30f, 0.62f);
+            var rawTint = amb / MathF.Max(luma, 0.05f);
+            var clampedTint = Vector3.Clamp(rawTint, new Vector3(0.80f), new Vector3(1.20f));
+            var tint = Vector3.Lerp(Vector3.One, clampedTint, 0.45f);
+            return tint * targetLuma;
+        }
+        catch
+        {
+            return fallback;
+        }
+    }
+
     private static void RestoreEorzeaTime()
     {
         try

@@ -34,6 +34,7 @@ internal static class ScreenAim
                     or ScreenPlacement.EmitterKind.PropSwap
                     or ScreenPlacement.EmitterKind.GlassPane
                     or ScreenPlacement.EmitterKind.SkySwap
+                    or ScreenPlacement.EmitterKind.Whiteboard
                 || Plugin.IsSilentSpeaker(s))
                 continue;
             var axisX = s.AxisX;

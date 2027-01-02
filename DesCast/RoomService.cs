@@ -84,9 +84,13 @@ public sealed class RoomService
         Timeout = TimeSpan.FromSeconds(20),
     };
 
-    public const int MaxScreensPerRoom = 64;
+    public const int MaxScreensPerRoom = 128;
 
-    public const int MaxScreenBytes = 4096;
+    public const int MaxScreenBytes = 65536;
+
+    public int ServerMaxScreensPerRoom { get; private set; } = 64;
+    public int ServerMaxScreenBytes { get; private set; } = 8192;
+    public int ServerMaxPublishBytes { get; private set; } = 8192;
 
     public const int MaxNameChars = 64;
 
@@ -278,19 +282,22 @@ public sealed class RoomService
     public IReadOnlyList<ChamberSummary>? ChambersFor(string estateRoomId)
         => chambersByEstate.TryGetValue(estateRoomId, out var list) ? list : null;
 
-    public static string? WhyUnpublishable(IReadOnlyList<ManifestScreen> screens)
+    public static string? WhyUnpublishable(
+        IReadOnlyList<ManifestScreen> screens,
+        int maxScreens = MaxScreensPerRoom,
+        int maxScreenBytes = MaxScreenBytes)
     {
-        if (screens.Count > MaxScreensPerRoom)
+        if (screens.Count > maxScreens)
             return $"This room has {screens.Count} screens and the server takes at most "
-                   + $"{MaxScreensPerRoom}. Nothing was sent.";
+                   + $"{maxScreens}. Nothing was sent.";
 
         foreach (var screen in screens)
         {
             var size = PayloadBytes(screen);
-            if (size <= MaxScreenBytes) continue;
+            if (size <= maxScreenBytes) continue;
 
             var label = string.IsNullOrWhiteSpace(screen.Name) ? "A screen" : $"\"{screen.Name}\"";
-            return $"{label} is {size} bytes and the server takes at most {MaxScreenBytes} per "
+            return $"{label} is {size} bytes and the server takes at most {maxScreenBytes} per "
                    + "screen — usually too many picture links on one screen. Nothing was sent.";
         }
 
@@ -319,7 +326,7 @@ public sealed class RoomService
             return;
         }
 
-        if (WhyUnpublishable(screens) is { } problem)
+        if (WhyUnpublishable(screens, ServerMaxScreensPerRoom, ServerMaxScreenBytes) is { } problem)
         {
             Fail(problem);
             onDone?.Invoke(false);
@@ -347,7 +354,7 @@ public sealed class RoomService
         }
 
         var payload = screens ?? room.Screens;
-        if (WhyUnpublishable(payload) is { } problem)
+        if (WhyUnpublishable(payload, ServerMaxScreensPerRoom, ServerMaxScreenBytes) is { } problem)
         {
             Fail(problem);
             return;
@@ -379,7 +386,7 @@ public sealed class RoomService
             return;
         }
 
-        if (WhyUnpublishable(screens) is { } problem)
+        if (WhyUnpublishable(screens, ServerMaxScreensPerRoom, ServerMaxScreenBytes) is { } problem)
         {
             Fail(problem);
             onDone?.Invoke(false, false, 0);
@@ -473,6 +480,15 @@ public sealed class RoomService
             CanCreateRooms = root.Value<bool?>("can_create") ?? true;
             IsServerAdmin = root.Value<bool?>("is_admin") ?? false;
             InviteOnlyCreate = root.Value<bool?>("invite_only_create") ?? false;
+            if (root["quotas"] is JObject quotas)
+            {
+                if (quotas.Value<int?>("screens_per_room") is { } sq)
+                    ServerMaxScreensPerRoom = Math.Max(16, sq);
+                if (quotas.Value<int?>("screen_bytes") is { } sb)
+                    ServerMaxScreenBytes = Math.Max(4096, sb);
+                if (quotas.Value<int?>("publish_bytes") is { } pb)
+                    ServerMaxPublishBytes = Math.Max(4096, pb);
+            }
             if (!IsServerAdmin)
             {
                 ServerCreators = Array.Empty<string>();
