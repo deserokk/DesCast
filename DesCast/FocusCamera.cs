@@ -42,6 +42,7 @@ internal sealed unsafe class FocusCamera : IDisposable
     private Hook<CameraUpdateDelegate>? cameraUpdateHook;
     private nint hookedUpdateAddress;
     private string? hookError;
+    private bool hookPrewarmed;
 
     private readonly Stopwatch clock = Stopwatch.StartNew();
 
@@ -88,6 +89,7 @@ internal sealed unsafe class FocusCamera : IDisposable
     private bool hudHovered;
 
     public bool IsFocused => isFocused;
+    public bool HoveringInteractable { get; private set; }
     public ScreenPlacement? FocusedScreen => focusedScreen;
     public bool ProbeArmed { get; set; }
     public ImGuiKey ExitKey { get; set; } = ImGuiKey.Escape;
@@ -211,6 +213,7 @@ internal sealed unsafe class FocusCamera : IDisposable
         hasHoverUv = false;
         hudHovered = false;
         nativeUiHovered = false;
+        HoveringInteractable = false;
         ClearHoldState();
         OnFocusChanged?.Invoke(false);
     }
@@ -233,6 +236,17 @@ internal sealed unsafe class FocusCamera : IDisposable
 
         if (!isFocused)
         {
+            if (pluginEnabled && loggedIn && !hookPrewarmed
+                && !condition[ConditionFlag.BetweenAreas] && !condition[ConditionFlag.BetweenAreas51])
+            {
+                var mgr = CameraManager.Instance();
+                if (mgr != null && mgr->GetActiveCamera() != null)
+                {
+                    hookPrewarmed = true;
+                    EnsureCameraHook();
+                }
+            }
+
             if (swallowEscAfterExit)
             {
                 if (escDown || clock.Elapsed.TotalSeconds < swallowEscUntilSec)
@@ -489,7 +503,8 @@ internal sealed unsafe class FocusCamera : IDisposable
         bool uiHidden,
         WhiteboardManager boards,
         CastSync cast,
-        bool isHostOrEditor)
+        bool isHostOrEditor,
+        Vector3? playerPos)
     {
         boundBoards = boards;
         var fw = Framework.Instance();
@@ -503,6 +518,7 @@ internal sealed unsafe class FocusCamera : IDisposable
 
         if (isFocused && focusedScreen is { } target)
         {
+            HoveringInteractable = false;
             if (ExitKey != ImGuiKey.Escape
                 && !windowInactive
                 && !ImGui.GetIO().WantTextInput
@@ -526,13 +542,14 @@ internal sealed unsafe class FocusCamera : IDisposable
 
         if (uiHidden || windowInactive || cam is not { } c)
         {
+            HoveringInteractable = false;
             if (holdTarget is not null) ClearHoldState();
             return;
         }
 
         DrawHoldRingOverlay(
             c, location, territoryType, screens, editingSelected,
-            lmbDown, lmbJustPressed, lmbJustReleased, boards, cast, isHostOrEditor);
+            lmbDown, lmbJustPressed, lmbJustReleased, boards, cast, isHostOrEditor, playerPos);
     }
 
     private void DrawFocusedBoardInput(
@@ -884,13 +901,15 @@ internal sealed unsafe class FocusCamera : IDisposable
         bool lmbJustReleased,
         WhiteboardManager boards,
         CastSync cast,
-        bool isHostOrEditor)
+        bool isHostOrEditor,
+        Vector3? playerPos)
     {
         if (ImGui.IsWindowHovered(ImGuiHoveredFlags.AnyWindow)
             || ImGui.IsAnyItemHovered()
             || ImGui.IsAnyItemActive()
             || ImGui.GetIO().WantCaptureMouse)
         {
+            HoveringInteractable = false;
             ClearHoldState();
             return;
         }
@@ -898,44 +917,37 @@ internal sealed unsafe class FocusCamera : IDisposable
         var mouse = ImGui.GetMousePos();
         if (!float.IsFinite(mouse.X) || mouse.X <= -10000f || !float.IsFinite(mouse.Y) || mouse.Y <= -10000f)
         {
+            HoveringInteractable = false;
             ClearHoldState();
             return;
         }
 
         var vp = ImGui.GetMainViewport();
-        if (vp.Size.X < 1f || vp.Size.Y < 1f) return;
+        if (vp.Size.X < 1f || vp.Size.Y < 1f)
+        {
+            HoveringInteractable = false;
+            return;
+        }
 
         if (lmbJustReleased)
         {
             ClearHoldState();
+            HoveringInteractable = FindHoldTarget(
+                cam, screens, editingSelected, mouse, vp, boards, cast, isHostOrEditor, playerPos) is not null;
             return;
         }
 
-        if (lmbJustPressed)
-        {
-            ScreenPlacement? best = null;
-            var bestDist = float.MaxValue;
-            for (var i = 0; i < screens.Count; i++)
-            {
-                var s = screens[i];
-                if (!CanHoldFocus(s, boards, cast, isHostOrEditor)) continue;
-                if (editingSelected is not null && ReferenceEquals(s, editingSelected)) continue;
-                if (!TryRaycastScreenUv(cam, s, mouse, vp, out _, out _, out var hitWorld)) continue;
-                var d = Vector3.Distance(cam.Position, hitWorld);
-                if (d < bestDist)
-                {
-                    bestDist = d;
-                    best = s;
-                }
-            }
+        var hovered = FindHoldTarget(
+            cam, screens, editingSelected, mouse, vp, boards, cast, isHostOrEditor, playerPos);
 
-            if (best is not null)
-            {
-                holdTarget = best;
-                holdStartPos = mouse;
-                holdStartedSec = clock.Elapsed.TotalSeconds;
-            }
+        if (lmbJustPressed && hovered is not null)
+        {
+            holdTarget = hovered;
+            holdStartPos = mouse;
+            holdStartedSec = clock.Elapsed.TotalSeconds;
         }
+
+        HoveringInteractable = holdTarget is not null || hovered is not null;
 
         if (holdTarget is null) return;
         if (!lmbDown)
@@ -971,6 +983,58 @@ internal sealed unsafe class FocusCamera : IDisposable
             ClearHoldState();
             TryFocus(picked, location, territoryType, cam, out _);
         }
+    }
+
+    private ScreenPlacement? FindHoldTarget(
+        GameView.CameraState cam,
+        IReadOnlyList<ScreenPlacement> screens,
+        ScreenPlacement? editingSelected,
+        Vector2 mouse,
+        ImGuiViewportPtr vp,
+        WhiteboardManager boards,
+        CastSync cast,
+        bool isHostOrEditor,
+        Vector3? playerPos)
+    {
+        ScreenPlacement? best = null;
+        var bestDist = float.MaxValue;
+        for (var i = 0; i < screens.Count; i++)
+        {
+            var s = screens[i];
+            if (!CanHoldFocus(s, boards, cast, isHostOrEditor)) continue;
+            if (editingSelected is not null && ReferenceEquals(s, editingSelected)) continue;
+            if (!TryRaycastScreenUv(cam, s, mouse, vp, out _, out _, out var hitWorld)) continue;
+            if ((s.Kind == ScreenPlacement.EmitterKind.Whiteboard || s.Thickness > 0.0005f)
+                && Vector3.Dot(cam.Position - hitWorld, s.Normal) <= 0f) continue;
+            var maxRange = s.EffectiveEngageRange();
+            if (maxRange > 0f && playerPos is { } pPos && DistanceToScreenSurface(pPos, s, hitWorld) > maxRange)
+                continue;
+            var d = Vector3.Distance(cam.Position, hitWorld);
+            if (d < bestDist)
+            {
+                bestDist = d;
+                best = s;
+            }
+        }
+        return best;
+    }
+
+    private static float DistanceToScreenSurface(Vector3 p, ScreenPlacement s, Vector3 hitWorld)
+    {
+        var ax = s.AxisX;
+        var ay = s.AxisY;
+        var halfW = ax.Length();
+        var halfH = ay.Length();
+        if (halfW <= 1e-4f || halfH <= 1e-4f)
+            return Vector3.Distance(p, hitWorld);
+
+        var ux = ax / halfW;
+        var uy = ay / halfH;
+        var rel = p - s.Position;
+        var lx = Math.Clamp(Vector3.Dot(rel, ux), -halfW, halfW);
+        var ly = Math.Clamp(Vector3.Dot(rel, uy), -halfH, halfH);
+        var closest = s.Position + ux * lx + uy * ly;
+        return MathF.Min(Vector3.Distance(p, closest), Vector3.Distance(p, hitWorld));
     }
 
     private bool CanHoldFocus(ScreenPlacement s, WhiteboardManager boards, CastSync cast, bool isHostOrEditor)

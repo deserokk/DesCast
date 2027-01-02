@@ -166,6 +166,9 @@ public sealed class ManifestScreen
     [JsonProperty("boardSheen", NullValueHandling = NullValueHandling.Ignore)]
     public float? BoardSheen { get; set; }
 
+    [JsonProperty("engageRange", NullValueHandling = NullValueHandling.Ignore)]
+    public float? EngageRange { get; set; }
+
     [JsonProperty("boardShared", NullValueHandling = NullValueHandling.Ignore)]
     public bool? BoardShared { get; set; }
 
@@ -523,6 +526,7 @@ public sealed class ManifestScreen
             BoardSheen = BoardSheen is { } bs
                 ? Math.Clamp(bs, 0f, 1.5f)
                 : (BoardStyle?.Trim().ToLowerInvariant() is "chalk" or "chalkboard" ? 0f : 0.55f),
+            EngageRange = EngageRange is { } er ? Math.Clamp(er, 0f, 15f) : -1f,
             BoardShared = BoardShared ?? true,
             DrawMode = DrawMode?.Trim().ToLowerInvariant() switch
             {
@@ -668,6 +672,10 @@ public sealed class ManifestScreen
             BoardSheen = s.Kind == ScreenPlacement.EmitterKind.Whiteboard
                          && MathF.Abs(s.BoardSheen - (s.BoardStyle == ScreenPlacement.BoardSurface.Chalkboard ? 0f : 0.55f)) > 0.005f
                 ? MathF.Round(Math.Clamp(s.BoardSheen, 0f, 1.5f), 3)
+                : null,
+            EngageRange = s.Kind is ScreenPlacement.EmitterKind.Whiteboard or ScreenPlacement.EmitterKind.Video
+                          && MathF.Abs(s.EffectiveEngageRange() - (s.Kind == ScreenPlacement.EmitterKind.Whiteboard ? 5.0f : 0f)) > 0.01f
+                ? MathF.Round(Math.Clamp(s.EffectiveEngageRange(), 0f, 15f), 2)
                 : null,
             BoardShared = s.Kind == ScreenPlacement.EmitterKind.Whiteboard && !s.BoardShared ? false : null,
             DrawMode = s.Kind is ScreenPlacement.EmitterKind.Whiteboard or ScreenPlacement.EmitterKind.Video

@@ -273,6 +273,9 @@ internal sealed unsafe class PropSwapManager : IDisposable
 
             syncHook = gameInterop.HookFromAddress<GetResourceSyncDelegate>(syncAddr, DetourGetResourceSync);
             asyncHook = gameInterop.HookFromAddress<GetResourceAsyncDelegate>(asyncAddr, DetourGetResourceAsync);
+            syncHook.Enable();
+            asyncHook.Enable();
+            hooksEnabled = true;
         }
         catch (Exception ex)
         {
@@ -495,20 +498,14 @@ internal sealed unsafe class PropSwapManager : IDisposable
 
     private void UpdateHookState(bool wantHooks)
     {
-        if (wantHooks == hooksEnabled) return;
+        if (!wantHooks || hooksEnabled) return;
         lock (hookLock)
         {
-            if (wantHooks && !hooksEnabled)
+            if (!hooksEnabled && syncHook != null && asyncHook != null)
             {
-                syncHook?.Enable();
-                asyncHook?.Enable();
+                syncHook.Enable();
+                asyncHook.Enable();
                 hooksEnabled = true;
-            }
-            else if (!wantHooks && hooksEnabled)
-            {
-                syncHook?.Disable();
-                asyncHook?.Disable();
-                hooksEnabled = false;
             }
         }
     }

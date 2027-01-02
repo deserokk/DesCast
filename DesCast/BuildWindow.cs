@@ -1340,6 +1340,16 @@ public sealed class BuildWindow : Window
                 dirty = true;
             }
 
+            var wbRange = s.EffectiveEngageRange();
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.SliderFloat("Engage Range##wb_er", ref wbRange, 0f, 15f, wbRange < 0.05f ? "Unlimited" : "%.1f y"))
+            {
+                s.EngageRange = wbRange < 0.25f ? 0f : MathF.Round(wbRange, 1);
+                dirty = true;
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Max distance from your character to hold-click into Focus Mode (0 = unlimited).");
+
             ImGui.Spacing();
             if (Chrome.NeonButton("Draw Now##wb_draw", Neon.Green))
             {
@@ -2899,6 +2909,17 @@ public sealed class BuildWindow : Window
                 s.ClearDrawingOnTrackChange = clearOnTrack;
                 dirty = true;
             }
+
+            var tvRange = s.EffectiveEngageRange();
+            ImGui.SetNextItemWidth(controlW);
+            if (ImGui.SliderFloat("Engage Range##tv_er", ref tvRange, 0f, 15f, tvRange < 0.05f ? "Unlimited" : "%.1f y"))
+            {
+                s.EngageRange = tvRange < 0.25f ? 0f : MathF.Round(tvRange, 1);
+                dirty = true;
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Max distance from your character to hold-click onto the TV (0 = unlimited; Remote Pen always works from anywhere).");
+
             Chrome.EndCard();
         }
 
@@ -3595,6 +3616,7 @@ public sealed class BuildWindow : Window
             s.BoardTray = true;
             s.BoardSheen = 0.55f;
             s.BoardShared = true;
+            s.EngageRange = 5.0f;
             s.DrawMode = ScreenPlacement.DrawPermission.Everyone;
             s.Thickness = 0.028f;
             if (MathF.Abs(s.Width - 3.0f) < 0.01f && MathF.Abs(s.Height - 1.6875f) < 0.01f)

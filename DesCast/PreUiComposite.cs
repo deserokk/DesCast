@@ -118,6 +118,8 @@ internal sealed unsafe class PreUiComposite : IDisposable
             atkDrawHook = gameInterop.HookFromAddress<AtkServerDrawDelegate>(atkDrawAddr, DetourAtkServerDraw);
             doSetTargetHook = gameInterop.HookFromAddress<DoSetTargetDelegate>(doSetTargetAddr, DetourDoSetTarget);
             processCommandsHook = gameInterop.HookFromAddress<ProcessCommandsDelegate>(processCmdsAddr, DetourProcessCommands);
+            processCommandsHook.Enable();
+            doSetTargetHook.Enable();
         }
         catch (Exception ex)
         {
@@ -422,30 +424,21 @@ internal sealed unsafe class PreUiComposite : IDisposable
 
     private void SetRenderActive(bool active)
     {
-        if (renderActive == active) return;
         renderActive = active;
-        lock (hookLock)
-        {
-            SyncHooksLocked();
-        }
     }
 
     private void SyncHooksLocked()
     {
         if (!Available) return;
         var needProbe = probeState != 0;
-        var needRender = renderActive || needProbe;
 
         try
         {
             if (needProbe && !atkDrawHook!.IsEnabled) atkDrawHook.Enable();
             else if (!needProbe && atkDrawHook!.IsEnabled) atkDrawHook.Disable();
 
-            if (needRender && !processCommandsHook!.IsEnabled) processCommandsHook.Enable();
-            else if (!needRender && processCommandsHook!.IsEnabled) processCommandsHook.Disable();
-
-            if (needRender && !doSetTargetHook!.IsEnabled) doSetTargetHook.Enable();
-            else if (!needRender && doSetTargetHook!.IsEnabled) doSetTargetHook.Disable();
+            if (needProbe && !processCommandsHook!.IsEnabled) processCommandsHook.Enable();
+            if (needProbe && !doSetTargetHook!.IsEnabled) doSetTargetHook.Enable();
         }
         catch (Exception ex)
         {
@@ -508,6 +501,12 @@ internal sealed unsafe class PreUiComposite : IDisposable
 
     private void DetourProcessCommands(ImmediateContext* self, RenderCommandBufferGroup* group, uint count)
     {
+        if (!renderActive && probeState == 0 && Volatile.Read(ref processDepth) == 0)
+        {
+            processCommandsHook!.Original(self, group, count);
+            return;
+        }
+
         var depth = Interlocked.Increment(ref processDepth);
         if (depth == 1)
         {
@@ -548,6 +547,12 @@ internal sealed unsafe class PreUiComposite : IDisposable
 
     private void DetourDoSetTarget(ImmediateContext* self, RenderCommandSetTarget* cmd)
     {
+        if (!renderActive && probeState == 0)
+        {
+            doSetTargetHook!.Original(self, cmd);
+            return;
+        }
+
         var rtm = SafeRtm();
         var swapBb = rtm != null ? rtm->SwapChainBackBuffer : null;
         var toneSrc = rtm != null ? rtm->ToneAdjustSource : null;

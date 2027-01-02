@@ -1044,6 +1044,8 @@ public sealed class Plugin : IDalamudPlugin
         var focusLoc = ClientState.IsLoggedIn ? Game.GetLocation() : null;
         var focusCam = ClientState.IsLoggedIn ? Game.GetCamera() : null;
         Focus.TickFramework(Config.Enabled, ClientState.IsLoggedIn, focusLoc, ClientState.TerritoryType, Condition, ClientState.IsGPosing, focusCam);
+        if (wantInteractCursor && Config.Enabled && ClientState.IsLoggedIn && !GameGui.GameUiHidden && !Focus.IsFocused)
+            ApplyInteractCursor(true);
 
         if (!Config.Enabled || !ClientState.IsLoggedIn) { Unaim(); return; }
 
@@ -2167,6 +2169,8 @@ public sealed class Plugin : IDalamudPlugin
     private double entryWorstRenderMs;
     private int entryPeakPanels;
     private int entryLoadsStarted;
+    private int entryWarmStep;
+    private int preUiMissStreak;
 
     private int plateBuildInFlight;
     private readonly ConcurrentQueue<((int Aspect, string Label) Key, IDalamudTextureWrap? Wrap)> loadingPlateReady = new();
@@ -2200,6 +2204,8 @@ public sealed class Plugin : IDalamudPlugin
         entryWorstRenderMs = 0.0;
         entryPeakPanels = 0;
         entryLoadsStarted = 0;
+        entryWarmStep = 0;
+        preUiMissStreak = 0;
     }
 
     private void SyncCollisions()
@@ -2219,6 +2225,36 @@ public sealed class Plugin : IDalamudPlugin
 
         FillScreensHere(loc, collisionScreensScratch, poweredOnly: true);
         Collisions.Sync(collisionScreensScratch, buildWindow.IsOpen ? buildWindow.SelectedScreen : null, SpatialAudio.Ear());
+    }
+
+    private bool interactCursorActive;
+    private bool wantInteractCursor;
+
+    private unsafe void ApplyInteractCursor(bool want)
+    {
+        try
+        {
+            var stage = FFXIVClientStructs.FFXIV.Component.GUI.AtkStage.Instance();
+            if (stage == null) return;
+            var cur = stage->AtkCursor.Type;
+            if (want)
+            {
+                if (cur is FFXIVClientStructs.FFXIV.Component.GUI.AtkCursor.CursorType.Arrow
+                    or FFXIVClientStructs.FFXIV.Component.GUI.AtkCursor.CursorType.Clickable)
+                {
+                    if (cur != FFXIVClientStructs.FFXIV.Component.GUI.AtkCursor.CursorType.Clickable)
+                        stage->AtkCursor.SetCursorType(FFXIVClientStructs.FFXIV.Component.GUI.AtkCursor.CursorType.Clickable, true);
+                    interactCursorActive = true;
+                }
+            }
+            else if (interactCursorActive)
+            {
+                interactCursorActive = false;
+                if (cur == FFXIVClientStructs.FFXIV.Component.GUI.AtkCursor.CursorType.Clickable)
+                    stage->AtkCursor.SetCursorType(FFXIVClientStructs.FFXIV.Component.GUI.AtkCursor.CursorType.Arrow, true);
+            }
+        }
+        catch { }
     }
 
     private void OnTerritoryChanged(uint _)
@@ -2545,8 +2581,8 @@ public sealed class Plugin : IDalamudPlugin
         FollowLayoutMode();
         FrameCost.Mark(FrameCost.Slot.Layout);
 
-        if (!Config.Enabled) { preUi.ClearFrameAndDeactivate(); return; }
-        if (!ClientState.IsLoggedIn) { preUi.ClearFrameAndDeactivate(); return; }
+        if (!Config.Enabled) { wantInteractCursor = false; ApplyInteractCursor(false); preUi.ClearFrameAndDeactivate(); return; }
+        if (!ClientState.IsLoggedIn) { wantInteractCursor = false; ApplyInteractCursor(false); preUi.ClearFrameAndDeactivate(); return; }
 
         if (Dormancy.Awake
             && !Condition[ConditionFlag.BetweenAreas]
@@ -2574,6 +2610,9 @@ public sealed class Plugin : IDalamudPlugin
         buildWindow.SyncDraftHouse(location?.Id ?? 0);
         if (location is null)
         {
+            wantInteractCursor = false;
+            ApplyInteractCursor(false);
+            preUiMissStreak = 0;
             preUi.ClearFrameAndDeactivate();
             activeEntryHouseId = 0;
             houseEnteredAtTicks = 0;
@@ -2592,6 +2631,9 @@ public sealed class Plugin : IDalamudPlugin
         FrameCost.Mark(FrameCost.Slot.Location);
         if (!screensHere)
         {
+            wantInteractCursor = false;
+            ApplyInteractCursor(false);
+            preUiMissStreak = 0;
             preUi.ClearFrameAndDeactivate();
             activeEntryHouseId = 0;
             houseEnteredAtTicks = 0;
@@ -2616,12 +2658,30 @@ public sealed class Plugin : IDalamudPlugin
             entryWorstRenderMs = 0.0;
             entryPeakPanels = 0;
             entryLoadsStarted = 0;
+            entryWarmStep = 0;
+            preUiMissStreak = 0;
         }
         var entryElapsedMs = (System.Diagnostics.Stopwatch.GetTimestamp() - houseEnteredAtTicks)
                              * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
         if (entryElapsedMs < HouseEntrySettleMs)
         {
+            wantInteractCursor = false;
+            ApplyInteractCursor(false);
+            preUiMissStreak = 0;
             preUi.ClearFrameAndDeactivate();
+            if (Game.Ready)
+            {
+                if (entryWarmStep == 0 && entryElapsedMs >= 100.0)
+                {
+                    entryWarmStep = 1;
+                    if (!Game.HasDepthCopy) Game.CaptureDepth();
+                }
+                else if (entryWarmStep == 1 && entryElapsedMs >= 220.0)
+                {
+                    entryWarmStep = 2;
+                    if (!Game.HasSceneColorCopy) Game.CaptureSceneColor();
+                }
+            }
             lock (lightRequestsLock)
             {
                 lightRequestsHouseId = 0;
@@ -2633,15 +2693,17 @@ public sealed class Plugin : IDalamudPlugin
 
         var trackEntry = !entryDiagLogged && entryElapsedMs <= 3000.0;
         var built = FrameCost.Open();
+        var entryBuildStart = trackEntry ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         var anyPanels = BuildPanels(location.Value, entryFade);
-        var buildElapsedTicks = System.Diagnostics.Stopwatch.GetTimestamp() - built.Ticks;
+        var buildElapsedTicks = trackEntry ? System.Diagnostics.Stopwatch.GetTimestamp() - entryBuildStart : 0;
         FrameCost.Span(FrameCost.Slot.BuildPanels, built.Ticks, built.Bytes);
         long renderElapsedTicks = 0;
         if (anyPanels)
         {
             var composed = FrameCost.Open();
+            var entryRenderStart = trackEntry ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             Composite();
-            renderElapsedTicks = System.Diagnostics.Stopwatch.GetTimestamp() - composed.Ticks;
+            renderElapsedTicks = trackEntry ? System.Diagnostics.Stopwatch.GetTimestamp() - entryRenderStart : 0;
             FrameCost.Span(FrameCost.Slot.Render, composed.Ticks, composed.Bytes);
         }
         else
@@ -2673,9 +2735,10 @@ public sealed class Plugin : IDalamudPlugin
                 + $"panels={entryPeakPanels} loads={entryLoadsStarted}");
         }
 
+        var doorInteract = false;
         if (!GameGui.GameUiHidden && drawScreensScratch.Count > 0 && !Focus.IsFocused)
         {
-            Doors.TickClickAndHover(
+            doorInteract = Doors.TickClickAndHover(
                 Game.GetCamera(),
                 drawScreensScratch,
                 SpatialAudio.Ear(),
@@ -2695,8 +2758,12 @@ public sealed class Plugin : IDalamudPlugin
                 GameGui.GameUiHidden,
                 Boards,
                 Cast,
-                IsHostOrEditorHere(location));
+                IsHostOrEditorHere(location),
+                SpatialAudio.Ear());
         }
+
+        wantInteractCursor = !GameGui.GameUiHidden && !Focus.IsFocused && (doorInteract || Focus.HoveringInteractable);
+        ApplyInteractCursor(wantInteractCursor);
 
         if (!GameGui.GameUiHidden)
         {
@@ -3565,10 +3632,17 @@ public sealed class Plugin : IDalamudPlugin
                     Config.DisableOcclusion, timeSec, roomAmbient);
             }
             if (preUi.ConsumeDidCompositeThisFrame())
+            {
+                preUiMissStreak = 0;
+                return;
+            }
+            preUiMissStreak++;
+            if (preUiMissStreak <= 2)
                 return;
         }
         else
         {
+            preUiMissStreak = 0;
             preUi.ClearFrameAndDeactivate();
         }
 
@@ -5855,6 +5929,8 @@ public sealed class Plugin : IDalamudPlugin
 
     private readonly Dictionary<int, IDalamudTextureWrap?> noSourcePlates = new();
     private IDalamudTextureWrap? dvdLogo;
+    private IDalamudTextureWrap? dvdLogoReady;
+    private int dvdLogoBuildInFlight;
     private bool dvdLogoFailed;
 
     private const int MaxNoSourcePlates = 6;
@@ -5864,19 +5940,30 @@ public sealed class Plugin : IDalamudPlugin
         if (dvdLogo is not null) return (nint)dvdLogo.Handle.Handle;
         if (dvdLogoFailed) return 0;
 
-        try
+        if (System.Threading.Interlocked.CompareExchange(ref dvdLogoBuildInFlight, 1, 0) == 0)
         {
-            var px = IdleSplash.RenderDvdLogo(out var w, out var h);
-            dvdLogo = Textures.CreateFromRaw(
-                RawImageSpecification.Bgra32(w, h), px, $"DesCast dvd logo {w}x{h}");
-            return (nint)dvdLogo.Handle.Handle;
+            _ = System.Threading.Tasks.Task.Run(() =>
+            {
+                try
+                {
+                    var px = IdleSplash.RenderDvdLogo(out var w, out var h);
+                    var built = Textures.CreateFromRaw(
+                        RawImageSpecification.Bgra32(w, h), px, $"DesCast dvd logo {w}x{h}");
+                    var old = System.Threading.Interlocked.Exchange(ref dvdLogoReady, built);
+                    old?.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    dvdLogoFailed = true;
+                    Log.Error($"Could not build the DVD logo texture: {ex.Message}");
+                }
+                finally
+                {
+                    System.Threading.Interlocked.Exchange(ref dvdLogoBuildInFlight, 0);
+                }
+            });
         }
-        catch (Exception ex)
-        {
-            dvdLogoFailed = true;
-            Log.Error($"Could not build the DVD logo texture: {ex.Message}");
-            return 0;
-        }
+        return 0;
     }
 
     private nint NoSourceHandle(
@@ -5890,6 +5977,7 @@ public sealed class Plugin : IDalamudPlugin
         {
             var dvd = DvdLogoHandle();
             if (dvd != 0) return dvd;
+            if (!dvdLogoFailed) return IdleHandle(waiting: true);
         }
 
         var aspect = panelAspect > 0.01f && panelAspect < 100f ? panelAspect : 1f;
@@ -6061,6 +6149,12 @@ public sealed class Plugin : IDalamudPlugin
 
     private void DrainReadyPlates()
     {
+        var readyDvd = System.Threading.Interlocked.Exchange(ref dvdLogoReady, null);
+        if (readyDvd is not null)
+        {
+            dvdLogo?.Dispose();
+            dvdLogo = readyDvd;
+        }
         if (noSourcePlateReady.TryDequeue(out var ns))
         {
             noSourcePlatesPending.Remove(ns.Key);
@@ -6283,6 +6377,8 @@ public sealed class Plugin : IDalamudPlugin
     {
 
         try { videoShutdown.Cancel(); } catch { }
+        wantInteractCursor = false;
+        ApplyInteractCursor(false);
         CancelYardPrefetch();
 
         ClientState.TerritoryChanged -= OnTerritoryChanged;
@@ -6325,6 +6421,7 @@ public sealed class Plugin : IDalamudPlugin
         loadingPlates.Clear();
         dvdLogo?.Dispose();
         dvdLogo = null;
+        System.Threading.Interlocked.Exchange(ref dvdLogoReady, null)?.Dispose();
 
         foreach (var notice in textPlates.Values) notice.Wrap?.Dispose();
         textPlates.Clear();

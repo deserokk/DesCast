@@ -409,6 +409,15 @@ public class ScreenPlacement
     public bool BoardShared { get; set; } = true;
     public DrawPermission DrawMode { get; set; } = DrawPermission.Off;
     public bool ClearDrawingOnTrackChange { get; set; } = true;
+
+    public float EngageRange { get; set; } = -1f;
+
+    public float EffectiveEngageRange()
+    {
+        if (EngageRange >= 0f) return Math.Clamp(EngageRange, 0f, 15f);
+        return Kind == EmitterKind.Whiteboard ? 5.0f : 0f;
+    }
+
     public bool HasFocusCameraPreset { get; set; }
     public Vector3 FocusCameraPos { get; set; }
     public Vector3 FocusCameraLookAt { get; set; }

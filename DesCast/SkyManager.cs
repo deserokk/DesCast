@@ -726,6 +726,7 @@ internal sealed unsafe class SkyManager : IDisposable
             {
                 SigAddress = addr;
                 updateHook = gameInterop.HookFromAddress<UpdateEnvironmentDelegate>(addr, DetourUpdateEnvironment);
+                updateHook.Enable();
             }
             else
             {
@@ -780,7 +781,6 @@ internal sealed unsafe class SkyManager : IDisposable
             if (!active || updateHook == null)
             {
                 activeConfig = null;
-                DisableHookLocked();
                 if (wasTimeLocked)
                 {
                     wasTimeLocked = false;
@@ -798,7 +798,6 @@ internal sealed unsafe class SkyManager : IDisposable
                 if (timeline == null)
                 {
                     activeConfig = null;
-                    DisableHookLocked();
                     if (wasTimeLocked)
                     {
                         wasTimeLocked = false;
@@ -1002,16 +1001,6 @@ internal sealed unsafe class SkyManager : IDisposable
         {
             if (updateHook != null && !updateHook.IsEnabled)
                 updateHook.Enable();
-        }
-        catch { }
-    }
-
-    private void DisableHookLocked()
-    {
-        try
-        {
-            if (updateHook != null && updateHook.IsEnabled)
-                updateHook.Disable();
         }
         catch { }
     }

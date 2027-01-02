@@ -14,8 +14,9 @@ namespace DesCast;
 internal sealed class DoorManager
 {
     private const float ClickRangeYalms = 3.5f;
-    private const float ClickDragTolerancePx = 18f;
-    private const long ClickMaxDurationMs = 450;
+    private const float HoldDurationSeconds = 0.50f;
+    private const float HoldCancelDragPx1x = 10f;
+    private const float HoldRingRadius1x = 15f;
     private const float ClickMaxCamCos = 0.9985f;
     private const int VkLButton = 0x01;
 
@@ -29,11 +30,11 @@ internal sealed class DoorManager
     private readonly Stopwatch clock = Stopwatch.StartNew();
     private long lastTickTicks;
 
-    private string pressedDoorKey = string.Empty;
-    private Vector2 pressedMousePos;
-    private Vector3 pressedCamForward;
-    private long pressedAtMs;
-    private bool pressedDoorActive;
+    private string holdDoorKey = string.Empty;
+    private Vector2 holdStartPos;
+    private Vector3 holdCamForward;
+    private double holdStartedSec;
+    private bool holdActive;
     private bool prevLmbDown;
 
     public void Clear()
@@ -43,9 +44,17 @@ internal sealed class DoorManager
         proximityHoldUntil.Clear();
         playerPosScratch.Clear();
         lastTickTicks = 0;
-        pressedDoorKey = string.Empty;
-        pressedDoorActive = false;
+        ClearHoldState();
         prevLmbDown = false;
+    }
+
+    private void ClearHoldState()
+    {
+        holdDoorKey = string.Empty;
+        holdStartPos = Vector2.Zero;
+        holdCamForward = Vector3.Zero;
+        holdStartedSec = 0;
+        holdActive = false;
     }
 
     public bool GetDoorOpen(ScreenPlacement s, CastSync cast)
@@ -293,7 +302,7 @@ internal sealed class DoorManager
         return true;
     }
 
-    public void TickClickAndHover(
+    public bool TickClickAndHover(
         GameView.CameraState? cam,
         IReadOnlyList<ScreenPlacement> screens,
         Vector3? ear,
@@ -310,9 +319,8 @@ internal sealed class DoorManager
         if (windowInactive)
         {
             prevLmbDown = false;
-            pressedDoorActive = false;
-            pressedDoorKey = string.Empty;
-            return;
+            ClearHoldState();
+            return false;
         }
 
         var lmbDown = ImGui.IsMouseDown(ImGuiMouseButton.Left) || (GetAsyncKeyState(VkLButton) & 0x8000) != 0;
@@ -342,51 +350,86 @@ internal sealed class DoorManager
         var mouseValid = float.IsFinite(mouse.X) && mouse.X > -10000f
                       && float.IsFinite(mouse.Y) && mouse.Y > -10000f;
 
-        if (pressedDoorActive && lmbJustReleased)
-        {
-            var elapsedMs = clock.ElapsedMilliseconds - pressedAtMs;
-            var camDot = hasCamForward ? Vector3.Dot(camForward, pressedCamForward) : 1f;
-            var dragOk = !mouseValid || Vector2.Distance(mouse, pressedMousePos) < ClickDragTolerancePx;
-            if (!uiHidden && elapsedMs <= ClickMaxDurationMs && camDot > ClickMaxCamCos && dragOk)
-            {
-                for (var i = 0; i < screens.Count; i++)
-                {
-                    var s = screens[i];
-                    if (!s.Enabled || !s.Powered || !s.IsDoor || s.DoorTrigger != ScreenPlacement.DoorTriggerMode.Manual)
-                        continue;
-                    if (editingSelected is not null && ReferenceEquals(s, editingSelected))
-                        continue;
-                    if (string.Equals(s.DoorStateKey(), pressedDoorKey, StringComparison.OrdinalIgnoreCase))
-                    {
-                        onToggle(s);
-                        break;
-                    }
-                }
-            }
-            pressedDoorActive = false;
-            pressedDoorKey = string.Empty;
-        }
-
         if (uiHidden || cam is not { } c || ear is not { } e)
-            return;
+        {
+            ClearHoldState();
+            return false;
+        }
 
         if (ImGui.IsWindowHovered(ImGuiHoveredFlags.AnyWindow)
             || ImGui.IsAnyItemHovered()
             || ImGui.IsAnyItemActive()
             || ImGui.GetIO().WantCaptureMouse)
-            return;
+        {
+            ClearHoldState();
+            return false;
+        }
 
         var vp = ImGui.GetMainViewport();
-        if (vp.Size.X < 1f || vp.Size.Y < 1f || !mouseValid) return;
+        if (vp.Size.X < 1f || vp.Size.Y < 1f || !mouseValid)
+        {
+            ClearHoldState();
+            return false;
+        }
+
+        if (holdActive)
+        {
+            var camDot = hasCamForward ? Vector3.Dot(camForward, holdCamForward) : 1f;
+            var scale = Chrome.Scale;
+            if (!lmbDown || lmbJustReleased
+                || Vector2.Distance(mouse, holdStartPos) > HoldCancelDragPx1x * scale
+                || camDot < ClickMaxCamCos)
+            {
+                ClearHoldState();
+            }
+            else
+            {
+                var progress = Math.Clamp((float)((clock.Elapsed.TotalSeconds - holdStartedSec) / HoldDurationSeconds), 0f, 1f);
+                var fg = ImGui.GetForegroundDrawList();
+                var radius = HoldRingRadius1x * scale;
+                var stroke = MathF.Max(2.5f, 3.0f * scale);
+
+                fg.AddCircle(holdStartPos, radius, ImGui.ColorConvertFloat4ToU32(new Vector4(0f, 0f, 0f, 0.55f)), 32, stroke + 2f);
+                fg.AddCircle(holdStartPos, radius, ImGui.ColorConvertFloat4ToU32(new Vector4(1f, 1f, 1f, 0.25f)), 32, stroke);
+
+                const float startAng = -MathF.PI * 0.5f;
+                var endAng = startAng + MathF.PI * 2f * progress;
+                fg.PathClear();
+                fg.PathArcTo(holdStartPos, radius, startAng, endAng, 32);
+                fg.PathStroke(Neon.U(Neon.Accent), ImDrawFlags.None, stroke);
+
+                if (progress >= 1f)
+                {
+                    var key = holdDoorKey;
+                    ClearHoldState();
+                    for (var i = 0; i < screens.Count; i++)
+                    {
+                        var s = screens[i];
+                        if (!s.Enabled || !s.Powered || !s.IsDoor || s.DoorTrigger != ScreenPlacement.DoorTriggerMode.Manual)
+                            continue;
+                        if (editingSelected is not null && ReferenceEquals(s, editingSelected))
+                            continue;
+                        if (!string.Equals(s.DoorStateKey(), key, StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        ComputeTransform(s, s.Position, s.AxisX, s.AxisY, out var dPos, out _, out _);
+                        if (Vector3.Distance(e, s.Position) > ClickRangeYalms && Vector3.Distance(e, dPos) > ClickRangeYalms)
+                            continue;
+                        onToggle(s);
+                        break;
+                    }
+                }
+                return true;
+            }
+        }
 
         var ndcX = ((mouse.X - vp.Pos.X) / vp.Size.X) * 2f - 1f;
         var ndcY = 1f - ((mouse.Y - vp.Pos.Y) / vp.Size.Y) * 2f;
         var mid4 = Vector4.Transform(new Vector4(ndcX, ndcY, 0.5f, 1f), c.InverseViewProjection);
-        if (MathF.Abs(mid4.W) <= 1e-9f || !float.IsFinite(mid4.W)) return;
+        if (MathF.Abs(mid4.W) <= 1e-9f || !float.IsFinite(mid4.W)) return false;
         var worldMid = new Vector3(mid4.X, mid4.Y, mid4.Z) / mid4.W;
         var dir = worldMid - c.Position;
         var dirLen = dir.Length();
-        if (dirLen <= 1e-6f || !float.IsFinite(dirLen)) return;
+        if (dirLen <= 1e-6f || !float.IsFinite(dirLen)) return false;
         dir /= dirLen;
 
         ScreenPlacement? hovered = null;
@@ -430,42 +473,21 @@ internal sealed class DoorManager
 
         if (hovered is not null)
         {
-            ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
-            DrawHoverLabel(vp, mouse, hovered.DoorIsOpen ? $"Close {hovered.Name}" : $"Open {hovered.Name}");
-
             if (lmbJustPressed)
             {
                 var key = hovered.DoorStateKey();
                 if (key.Length > 0)
                 {
-                    pressedDoorKey = key;
-                    pressedMousePos = mouse;
-                    pressedCamForward = hasCamForward ? camForward : Vector3.UnitZ;
-                    pressedAtMs = clock.ElapsedMilliseconds;
-                    pressedDoorActive = true;
+                    holdDoorKey = key;
+                    holdStartPos = mouse;
+                    holdCamForward = hasCamForward ? camForward : Vector3.UnitZ;
+                    holdStartedSec = clock.Elapsed.TotalSeconds;
+                    holdActive = true;
                 }
             }
+            return true;
         }
-    }
-
-    private static void DrawHoverLabel(ImGuiViewportPtr vp, Vector2 mouse, string text)
-    {
-        var padX = 8f * Chrome.Scale;
-        var padY = 4f * Chrome.Scale;
-        var textSize = ImGui.CalcTextSize(text);
-        var boxSize = new Vector2(textSize.X + padX * 2f, textSize.Y + padY * 2f);
-        var pos = mouse + new Vector2(16f, 16f);
-        var maxX = vp.Pos.X + vp.Size.X - boxSize.X - 6f;
-        var maxY = vp.Pos.Y + vp.Size.Y - boxSize.Y - 6f;
-        pos.X = Math.Clamp(pos.X, vp.Pos.X + 6f, MathF.Max(vp.Pos.X + 6f, maxX));
-        pos.Y = Math.Clamp(pos.Y, vp.Pos.Y + 6f, MathF.Max(vp.Pos.Y + 6f, maxY));
-
-        var dl = ImGui.GetForegroundDrawList();
-        var end = pos + boxSize;
-        var rnd = 4f * Chrome.Scale;
-        dl.AddRectFilled(pos, end, Neon.U(new Vector4(0.05f, 0.06f, 0.08f, 0.88f)), rnd);
-        dl.AddRect(pos, end, Neon.U(new Vector4(1f, 1f, 1f, 0.20f)), rnd, ImDrawFlags.None, 1f);
-        dl.AddText(pos + new Vector2(padX, padY), Neon.U(new Vector4(0.95f, 0.97f, 1f, 0.96f)), text);
+        return false;
     }
 
     private static ScreenRenderer.Panel MakeMetalBox(

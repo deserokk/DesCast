@@ -33,6 +33,8 @@ public sealed unsafe class GameView : IDisposable
     public ID3D11ShaderResourceView? DepthSrv => depthSrv;
     public ID3D11ShaderResourceView? SceneColorSrv => sceneColorSrv;
     public ID3D11RenderTargetView? SceneColorRtv => sceneColorRtv;
+    internal bool HasDepthCopy => depthCopy != null;
+    internal bool HasSceneColorCopy => sceneColorCopy != null;
     public uint SceneColorWidth => sceneColorWidth;
     public uint SceneColorHeight => sceneColorHeight;
     public string SceneColorStatus { get; private set; } = "none";
