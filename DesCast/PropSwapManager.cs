@@ -191,6 +191,10 @@ internal sealed unsafe class PropSwapManager : IDisposable
     private long syncedHouseIdLong;
     private uint syncedPresetMask;
     private long lastModelSwappedHouseId;
+    private long yardHintHouseId;
+    private long yardHintUntilMs;
+    private uint yardHintMask;
+    private volatile CompiledRule[] yardHintRules = Array.Empty<CompiledRule>();
     private ulong pendingRedrawHouseId;
     private uint pendingRedrawMask;
     private long pendingRedrawDeadlineMs;
@@ -408,9 +412,37 @@ internal sealed unsafe class PropSwapManager : IDisposable
         houseRulesMap = next.Count == 0 ? EmptyHouseMap : next;
     }
 
+    internal void SetYardHint(ulong houseId, uint mask)
+    {
+        if (houseId == 0 || mask == 0)
+        {
+            Interlocked.Exchange(ref yardHintHouseId, 0L);
+            Interlocked.Exchange(ref yardHintUntilMs, 0L);
+            if (yardHintMask != 0)
+            {
+                yardHintMask = 0;
+                yardHintRules = Array.Empty<CompiledRule>();
+            }
+            return;
+        }
+
+        if (mask != yardHintMask || yardHintRules.Length == 0)
+        {
+            yardHintRules = BuildRulesForMask(mask);
+            yardHintMask = mask;
+        }
+        Interlocked.Exchange(ref yardHintHouseId, unchecked((long)houseId));
+        Interlocked.Exchange(ref yardHintUntilMs, clock.ElapsedMilliseconds + 15000);
+    }
+
     internal void SyncHouseSwaps(ulong currentHouseId, IReadOnlyList<string> activePresetIds, bool keepHooksArmed)
     {
         if (disposed || !Available) return;
+        if (currentHouseId != 0)
+        {
+            Interlocked.Exchange(ref yardHintHouseId, 0L);
+            Interlocked.Exchange(ref yardHintUntilMs, 0L);
+        }
 
         uint mask = 0;
         for (var i = 0; i < activePresetIds.Count; i++)
@@ -801,7 +833,7 @@ internal sealed unsafe class PropSwapManager : IDisposable
         var logProbe = probeLogging;
         var sndProbe = soundProbeEnabled;
         var isScdForProbe = sndProbe && type != null && *type == 0x00736364u;
-        if (path != null && (rules.Length > 0 || map.Count > 0 || logProbe || isScdForProbe)
+        if (path != null && (rules.Length > 0 || map.Count > 0 || yardHintRules.Length > 0 || logProbe || isScdForProbe)
             && (isScdForProbe || StartsWithAsciiIgnoreCase(path, FastPrefix) || (logProbe && StartsWithAsciiIgnoreCase(path, SoundPrefix))))
         {
             if (TryHandleResource(
@@ -841,7 +873,7 @@ internal sealed unsafe class PropSwapManager : IDisposable
         var logProbe = probeLogging;
         var sndProbe = soundProbeEnabled;
         var isScdForProbe = sndProbe && type != null && *type == 0x00736364u;
-        if (path != null && (rules.Length > 0 || map.Count > 0 || logProbe || isScdForProbe)
+        if (path != null && (rules.Length > 0 || map.Count > 0 || yardHintRules.Length > 0 || logProbe || isScdForProbe)
             && (isScdForProbe || StartsWithAsciiIgnoreCase(path, FastPrefix) || (logProbe && StartsWithAsciiIgnoreCase(path, SoundPrefix))))
         {
             if (TryHandleResource(
@@ -996,7 +1028,7 @@ internal sealed unsafe class PropSwapManager : IDisposable
         CompiledRule? matched = null;
         ulong matchedHouseId = 0;
 
-        if ((rules.Length > 0 || map.Count > 0) && MatchesAnyKnownRule(path))
+        if ((rules.Length > 0 || map.Count > 0 || yardHintRules.Length > 0) && MatchesAnyKnownRule(path))
         {
             var liveId = ReadLiveHouseId();
             var curSyncedId = unchecked((ulong)Interlocked.Read(ref syncedHouseIdLong));
@@ -1021,10 +1053,21 @@ internal sealed unsafe class PropSwapManager : IDisposable
                     candidateHouseId = liveId;
                 }
             }
-            else if (probeSwapEnabled && rules.Length > 0)
+            else
             {
-                candidateRules = rules;
-                candidateHouseId = curSyncedId;
+                var yhId = unchecked((ulong)Interlocked.Read(ref yardHintHouseId));
+                var yhUntil = Interlocked.Read(ref yardHintUntilMs);
+                var yhRules = yardHintRules;
+                if (yhId != 0 && yhRules.Length > 0 && clock.ElapsedMilliseconds <= yhUntil)
+                {
+                    candidateRules = yhRules;
+                    candidateHouseId = yhId;
+                }
+                else if (probeSwapEnabled && rules.Length > 0)
+                {
+                    candidateRules = rules;
+                    candidateHouseId = curSyncedId;
+                }
             }
 
             if (candidateRules is not null)

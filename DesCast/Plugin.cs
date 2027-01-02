@@ -393,6 +393,7 @@ public sealed class Plugin : IDalamudPlugin
 
         Casts = new CastManager(Relay, LogVideo, DropCastContent);
         Boards.WarmUpAsync();
+        WarmUpJitAsync();
         Cast.OnBoardStateReceived = (key, strokes, rev) => Boards.ApplyRemoteBoard(key, strokes, rev);
         Cast.OnCastSourceChanged = _ =>
         {
@@ -1272,6 +1273,9 @@ public sealed class Plugin : IDalamudPlugin
         var locNow = Config.Enabled && ClientState.IsLoggedIn ? Game.GetLocation() : null;
         Casts.SetHouse(locNow?.Id ?? 0);
 
+        var drainStart = System.Diagnostics.Stopwatch.GetTimestamp();
+        var drainBudgetTicks = (long)(System.Diagnostics.Stopwatch.Frequency * 0.004);
+        var drained = 0;
         while (Relay.TryDequeue(out var ev) && ev is not null)
         {
 
@@ -1279,9 +1283,14 @@ public sealed class Plugin : IDalamudPlugin
             if (ev.Type == "room_updated")
             {
                 Rooms.RefreshNow();
-                continue;
             }
-            Casts.Handle(ev);
+            else
+            {
+                Casts.Handle(ev);
+            }
+            drained++;
+            if (drained >= 2 || System.Diagnostics.Stopwatch.GetTimestamp() - drainStart >= drainBudgetTicks)
+                break;
         }
 
         if (locNow is { } hereLoc)
@@ -1833,6 +1842,9 @@ public sealed class Plugin : IDalamudPlugin
             return;
         }
 
+        if (Condition[ConditionFlag.BetweenAreas] || Condition[ConditionFlag.BetweenAreas51])
+            return;
+
         var hasAnyKnown = Dormancy.Awake
             && CollectKnownPropSwapHouseMasks(buildWindow.ActiveSharedDraftHouseId, propSwapHouseMasksScratch);
         if (!hasAnyKnown)
@@ -1842,6 +1854,29 @@ public sealed class Plugin : IDalamudPlugin
         var loc = Game.GetLocation();
         if (loc is null)
         {
+            if (hasAnyKnown)
+            {
+                var plot = Game.GetOutdoorPlot();
+                if (plot is { } p)
+                {
+                    ulong matchedHouse = 0;
+                    uint matchedMask = 0;
+                    foreach (var kv in propSwapHouseMasksScratch)
+                    {
+                        if (kv.Value != 0 && p.MatchesHouseId(kv.Key))
+                        {
+                            matchedHouse = kv.Key;
+                            matchedMask = kv.Value;
+                            break;
+                        }
+                    }
+                    propSwap.SetYardHint(matchedHouse, matchedMask);
+                }
+            }
+            else
+            {
+                propSwap.SetYardHint(0, 0);
+            }
             propSwap.SyncHouseSwaps(0, Array.Empty<string>(), keepHooksArmed: hasAnyKnown);
             return;
         }
@@ -2171,6 +2206,45 @@ public sealed class Plugin : IDalamudPlugin
     private int entryLoadsStarted;
     private int entryWarmStep;
     private int preUiMissStreak;
+    private static int jitWarmedUp;
+
+    private static void WarmUpJitAsync()
+    {
+        if (System.Threading.Interlocked.Exchange(ref jitWarmedUp, 1) != 0) return;
+        _ = System.Threading.Tasks.Task.Run(() =>
+        {
+            const System.Reflection.BindingFlags flags =
+                System.Reflection.BindingFlags.Public
+                | System.Reflection.BindingFlags.NonPublic
+                | System.Reflection.BindingFlags.Instance
+                | System.Reflection.BindingFlags.Static;
+
+            static void PrepareType(Type t, params string[] names)
+            {
+                for (var i = 0; i < names.Length; i++)
+                {
+                    var methods = t.GetMethods(flags);
+                    for (var m = 0; m < methods.Length; m++)
+                    {
+                        var mi = methods[m];
+                        if (mi.Name != names[i] || mi.IsAbstract || mi.ContainsGenericParameters) continue;
+                        try { System.Runtime.CompilerServices.RuntimeHelpers.PrepareMethod(mi.MethodHandle); }
+                        catch { }
+                    }
+                }
+            }
+
+            try
+            {
+                PrepareType(typeof(Plugin), "BuildPanels", "Composite", "PublishLightRequests", "RelayTick", "GetContentHandle", "SilenceUnwatchedAudio");
+                PrepareType(typeof(DoorManager), "TickClickAndHover", "ComputeTransform", "AppendHandlePanels");
+                PrepareType(typeof(FocusCamera), "DrawOverlay", "DrawHoldRingOverlay");
+                PrepareType(typeof(CastSync), "Handle");
+                PrepareType(typeof(PreUiComposite), "PublishFrame");
+            }
+            catch { }
+        });
+    }
 
     private int plateBuildInFlight;
     private readonly ConcurrentQueue<((int Aspect, string Label) Key, IDalamudTextureWrap? Wrap)> loadingPlateReady = new();

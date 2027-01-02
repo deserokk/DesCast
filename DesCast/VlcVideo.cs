@@ -213,6 +213,17 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
 
     private volatile bool heardSomething;
     private volatile bool isWatched = true;
+    private readonly object audioPumpLock = new();
+    private int desiredWatched = -1;
+    private int appliedWatched = -1;
+    private int desiredVolume = -1;
+    private float desiredPreampDb;
+    private float desiredExtraBoostDb;
+    private float desiredMuffle;
+    private float desiredDull;
+    private bool mixDirty;
+    private int watchedPumpRunning;
+    private long lastWatchedPumpTicks;
 
     private long firstFrameAtMs = -1;
     private volatile bool endReached;
@@ -562,7 +573,7 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
                 if (!init.Primed || focusMuted || VolumeControl.FocusMuted) initVol = 0;
                 player.Volume = initVol;
                 appliedVolume = initVol;
-                ApplyEqualizer(player, initPreampDb, initBoostDb);
+                ApplyEqualizer(player, initPreampDb, initBoostDb, init.Muffle, init.Dull);
             }
             else
             {
@@ -891,47 +902,139 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
     {
         if (focusMuted == muted) return;
         focusMuted = muted;
-        if (stopping) return;
-        var p = player;
-        if (p is null) return;
-        try
+        if (stopping || player is null) return;
+        lock (audioPumpLock)
         {
             if (muted)
             {
-                appliedVolume = 0;
-                p.Volume = 0;
+                desiredVolume = 0;
+                mixDirty = true;
             }
             else
             {
                 appliedVolume = -1;
+                desiredVolume = -1;
             }
         }
-        catch { }
+        if (muted)
+            ScheduleAudioPump();
     }
 
     public void SetWatched(bool watched)
     {
         isWatched = watched;
-        if (stopping) return;
-        var p = player;
-        if (p is null) return;
+        if (stopping || player is null) return;
 
+        var want = watched ? 1 : 0;
+        Interlocked.Exchange(ref desiredWatched, want);
+        var nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (Volatile.Read(ref appliedWatched) == want
+            && (nowTicks - Interlocked.Read(ref lastWatchedPumpTicks)) * 1000.0 / System.Diagnostics.Stopwatch.Frequency < 300.0)
+        {
+            return;
+        }
+
+        Interlocked.Exchange(ref lastWatchedPumpTicks, nowTicks);
+        ScheduleAudioPump();
+    }
+
+    private void ScheduleAudioPump()
+    {
+        if (Interlocked.CompareExchange(ref watchedPumpRunning, 1, 0) != 0)
+            return;
+        _ = System.Threading.Tasks.Task.Run(PumpAudioOnWorker);
+    }
+
+    private void PumpAudioOnWorker()
+    {
         try
         {
-            p.Mute = !watched;
+            while (!stopping)
+            {
+                var p = player;
+                if (p is null) return;
 
-            if (!watched)
-            {
-                if (p.State == VLCState.Playing) p.SetPause(true);
-            }
-            else if (p.State == VLCState.Paused)
-            {
-                p.SetPause(false);
+                var didWork = false;
+                var want = Volatile.Read(ref desiredWatched);
+                if (want >= 0 && want != Volatile.Read(ref appliedWatched))
+                {
+                    var w = want != 0;
+                    try
+                    {
+                        p.Mute = !w;
+                        if (!w)
+                        {
+                            if (p.State == VLCState.Playing) p.SetPause(true);
+                        }
+                        else if (p.State == VLCState.Paused)
+                        {
+                            p.SetPause(false);
+                        }
+                        Volatile.Write(ref appliedWatched, want);
+                        didWork = true;
+                    }
+                    catch
+                    {
+                        return;
+                    }
+                }
+
+                bool doMix;
+                int vol;
+                float preampDb, extraBoostDb, muffle, dull;
+                lock (audioPumpLock)
+                {
+                    doMix = mixDirty || !volumeSyncedPlaying;
+                    vol = desiredVolume;
+                    preampDb = desiredPreampDb;
+                    extraBoostDb = desiredExtraBoostDb;
+                    muffle = desiredMuffle;
+                    dull = desiredDull;
+                    if (doMix) mixDirty = false;
+                }
+
+                if (doMix)
+                {
+                    try
+                    {
+                        var needSync = !volumeSyncedPlaying && p.State == VLCState.Playing;
+                        if (vol >= 0 && (vol != appliedVolume || needSync))
+                        {
+                            appliedVolume = vol;
+                            if (needSync) volumeSyncedPlaying = true;
+                            p.Volume = vol;
+                            volumeWrites++;
+                        }
+                        ApplyEqualizer(p, preampDb, extraBoostDb, muffle, dull);
+                        didWork = true;
+                    }
+                    catch
+                    {
+                        return;
+                    }
+                }
+
+                if (!didWork)
+                    return;
+
+                var wantNow = Volatile.Read(ref desiredWatched);
+                bool moreMix;
+                lock (audioPumpLock) moreMix = mixDirty;
+                if (!moreMix && (wantNow < 0 || wantNow == Volatile.Read(ref appliedWatched)))
+                    return;
             }
         }
-        catch
+        finally
         {
-
+            Interlocked.Exchange(ref watchedPumpRunning, 0);
+            if (!stopping && player is not null)
+            {
+                bool moreMix;
+                lock (audioPumpLock) moreMix = mixDirty;
+                var wantNow = Volatile.Read(ref desiredWatched);
+                if (moreMix || (wantNow >= 0 && wantNow != Volatile.Read(ref appliedWatched)))
+                    ScheduleAudioPump();
+            }
         }
     }
 
@@ -1184,16 +1287,28 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
 
             var baseline = volume;
 
-            var needSync = !volumeSyncedPlaying && p.State == VLCState.Playing;
-            if (volume != appliedVolume || needSync)
+            var wakeWorker = false;
+            lock (audioPumpLock)
             {
-                appliedVolume = volume;
-                if (needSync) volumeSyncedPlaying = true;
-                p.Volume = volume;
-                volumeWrites++;
+                var changed = volume != desiredVolume
+                    || !volumeSyncedPlaying
+                    || MathF.Abs(preampDb - desiredPreampDb) >= AmpEpsilonDb
+                    || MathF.Abs(extraBoostDb - desiredExtraBoostDb) >= AmpEpsilonDb
+                    || MathF.Abs(spatialMuffle - desiredMuffle) >= 0.002f
+                    || MathF.Abs(spatialDull - desiredDull) >= 0.002f;
+                if (changed)
+                {
+                    desiredVolume = volume;
+                    desiredPreampDb = preampDb;
+                    desiredExtraBoostDb = extraBoostDb;
+                    desiredMuffle = spatialMuffle;
+                    desiredDull = spatialDull;
+                    mixDirty = true;
+                    wakeWorker = true;
+                }
             }
-
-            ApplyEqualizer(p, preampDb, extraBoostDb);
+            if (wakeWorker)
+                ScheduleAudioPump();
 
             if (traceTaken < TraceSamples)
             {
@@ -1289,7 +1404,7 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
         }
     }
 
-    private void ApplyEqualizer(MediaPlayer p, float preampDb, float extraBoostDb)
+    private void ApplyEqualizer(MediaPlayer p, float preampDb, float extraBoostDb, float muffle, float dull)
     {
         if (!eqInstalled || eq is null || bandHz is null || appliedAmps is null) return;
 
@@ -1304,7 +1419,7 @@ internal sealed class VlcVideo : IDisposable, ICastPlayer
 
         for (var i = 0; i < bandHz.Length; i++)
         {
-            var want = Math.Clamp(BandCutDb(bandHz[i], spatialMuffle, spatialDull) + extraBoostDb, -20f, 20f);
+            var want = Math.Clamp(BandCutDb(bandHz[i], muffle, dull) + extraBoostDb, -20f, 20f);
             if (MathF.Abs(want - appliedAmps[i]) < AmpEpsilonDb) continue;
             appliedAmps[i] = want;
             eq.SetAmp(want, (uint)i);
